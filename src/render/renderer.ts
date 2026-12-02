@@ -47,7 +47,7 @@ export class Renderer {
 
   private p2d!: Prog; private p3d!: Prog; private pBake!: Prog; private pWater!: Prog; private pSky!: Prog;
   private texH!: WebGLTexture;
-  private tex: Record<'A' | 'B' | 'C' | 'D' | 'E' | 'P' | 'Ref' | 'Alb' | 'Light', WebGLTexture> = {} as any;
+  private tex: Record<'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'P' | 'Ref' | 'Alb' | 'Light', WebGLTexture> = {} as any;
   hasLight = false;
   private vao2d!: WebGLVertexArrayObject;
   private vao3d!: WebGLVertexArrayObject;
@@ -118,7 +118,7 @@ export class Renderer {
     gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
 
     this.texH = this.mkTex(gl.NEAREST);
-    for (const k of ['A', 'B', 'C', 'D', 'E', 'P', 'Ref', 'Alb', 'Light'] as const) this.tex[k] = this.mkTex(gl.LINEAR);
+    for (const k of ['A', 'B', 'C', 'D', 'E', 'F', 'P', 'Ref', 'Alb', 'Light'] as const) this.tex[k] = this.mkTex(gl.LINEAR);
   }
 
   private mkTex(filter: number) {
@@ -186,11 +186,12 @@ export class Renderer {
     this.hasSurface = !!d;
     if (d) {
       this.work = { W: d.W, H: d.H };
-      const up = (k: 'A' | 'B' | 'C' | 'D' | 'E', data: Float32Array) => {
+      const up = (k: 'A' | 'B' | 'C' | 'D' | 'E' | 'F', data: Float32Array) => {
         gl.bindTexture(gl.TEXTURE_2D, this.tex[k]);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, d.W, d.H, 0, gl.RGBA, gl.FLOAT, data);
       };
       up('A', d.A); up('B', d.B); up('C', d.C); up('D', d.D); up('E', d.E);
+      up('F', d.F ?? new Float32Array(d.W * d.H * 4));
     }
     this.surfaceChanged();
   }
@@ -392,7 +393,7 @@ export class Renderer {
 
   private surfaceUniforms(p: Prog) {
     const gl = this.gl, u = p.u, S = this.surface, t = this.t!;
-    const units: ['A' | 'B' | 'P' | 'Ref' | 'C' | 'D' | 'E', string][] = [['A', 'uA'], ['B', 'uB'], ['P', 'uP'], ['Ref', 'uRef'], ['C', 'uC'], ['D', 'uD'], ['E', 'uE']];
+    const units: ['A' | 'B' | 'P' | 'Ref' | 'C' | 'D' | 'E' | 'F', string][] = [['A', 'uA'], ['B', 'uB'], ['P', 'uP'], ['Ref', 'uRef'], ['C', 'uC'], ['D', 'uD'], ['E', 'uE'], ['F', 'uF']];
     units.forEach(([k, name], i) => {
       gl.activeTexture(gl.TEXTURE1 + i);
       gl.bindTexture(gl.TEXTURE_2D, this.tex[k]);
@@ -416,6 +417,8 @@ export class Renderer {
     gl.uniform1f(u.uStrata, S.strata); gl.uniform1f(u.uStrataScale, S.strataScale); gl.uniform1f(u.uBleach, S.bleach);
     gl.uniform1f(u.uTrunk, S.trunk); gl.uniform1f(u.uChanDark, S.chanDark); gl.uniform1f(u.uCorridor, S.corridor);
     gl.uniform1f(u.uSpeck, S.speck); gl.uniform1f(u.uSheet, S.sheet);
+    gl.uniform1i(u.uModel, S.model === 'desert' ? 1 : 0);
+    gl.uniform1f(u.uWorld, t.worldSize);
   }
 
   private bg(): [number, number, number] {
@@ -527,9 +530,9 @@ export class Renderer {
     gl.useProgram(p.p);
     gl.bindVertexArray(this.vao3d);
     this.common(p);
-    gl.activeTexture(gl.TEXTURE8);
+    gl.activeTexture(gl.TEXTURE11);
     gl.bindTexture(gl.TEXTURE_2D, this.tex.Alb);
-    gl.uniform1i(u.uAlbedo, 8);
+    gl.uniform1i(u.uAlbedo, 11);
     gl.uniform1f(u.uUseAlbedo, useAlb ? 1 : 0);
     gl.uniform1i(u.uMode, MODE[this.display] >= 4 ? 1 : MODE[this.display]);
     gl.uniformMatrix4fv(u.uVP, false, vp);

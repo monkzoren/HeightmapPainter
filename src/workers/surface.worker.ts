@@ -381,7 +381,50 @@ function simulate(P) {
   for (let i = 0; i < N; i++) { const o = i * 4; E[o] = lfM[i]; E[o + 1] = lfL[i]; E[o + 2] = Math.min(1.5, rug[i]); E[o + 3] = Math.min(1.5, wetF[i]); }
   CACHE = { W, H, h0, dep, pond, bed };
   const Cb = windPass(P.wind);
-  return { W, H, A, B, C: Cb, D, E, cell, ms: performance.now() - t0 };
+  // 8. rock / sand separation for the Desert colour model:
+  //    R rock (height above the local valley floor, or steep), G nearness to rock (scree, sand ramps),
+  //    B height above floor on sand (sand ramps / dune bodies), A large-scale sand patchiness seed
+  prog('Rock and sand', 0);
+  const F = new Float32Array(N * 4);
+  {
+    const R = Math.max(2, Math.round(180 / cell));
+    const fl = boxBlur(minFilter(minFilter(h0, W, H, R, true), W, H, R, false), W, H, R * 0.6);
+    const rock = new Float32Array(N), above = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      const m = (h0[i] - fl[i]) * cell;                 // metres above the local floor
+      const st = A[i * 4 + 1] * 90;                     // slope in degrees
+      const ss = (x, a, b) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+      // rock = raised AND steep-ish, or well above the floor, or very steep; gentle aprons stay scree / sand
+      rock[i] = Math.max(ss(m, 8, 22) * ss(st, 22, 32), ss(m, 50, 80), ss(st, 36, 46));
+      above[i] = m;
+    }
+    const prox = boxBlur(rock, W, H, Math.max(1, Math.round(70 / cell)));
+    for (let i = 0; i < N; i++) {
+      const o = i * 4;
+      F[o] = rock[i]; F[o + 1] = Math.min(1, prox[i] * 1.4); F[o + 2] = Math.min(1, Math.max(0, above[i] / 40)); F[o + 3] = 0;
+    }
+  }
+  return { W, H, A, B, C: Cb, D, E, F, cell, ms: performance.now() - t0 };
+}
+
+/* separable running minimum (van Herk / Gil-Werman), radius r, along x or y */
+function minFilter(src, W, H, r, alongX) {
+  const out = new Float32Array(src.length), L = alongX ? W : H, M = alongX ? H : W, k = 2 * r + 1;
+  const g = new Float32Array(L + k), hh = new Float32Array(L + k), line = new Float32Array(L + 2 * r);
+  for (let m = 0; m < M; m++) {
+    for (let j = 0; j < L + 2 * r; j++) {
+      const t = Math.min(L - 1, Math.max(0, j - r));
+      line[j] = alongX ? src[m * W + t] : src[t * W + m];
+    }
+    const n = L + 2 * r;
+    for (let j = 0; j < n; j++) g[j] = j % k === 0 ? line[j] : Math.min(g[j - 1], line[j]);
+    for (let j = n - 1; j >= 0; j--) hh[j] = (j % k === k - 1 || j === n - 1) ? line[j] : Math.min(hh[j + 1], line[j]);
+    for (let j = 0; j < L; j++) {
+      const v = Math.min(hh[j], g[j + k - 1]);
+      if (alongX) out[m * W + j] = v; else out[j * W + m] = v;
+    }
+  }
+  return out;
 }
 
 
@@ -392,7 +435,7 @@ self.onmessage = (e) => {
     if (job.cmd === 'analyze') {
       SRC = { w: job.w, h: job.h, data: job.data };
       const r = simulate(job.params);
-      post({ jobId, type: 'done', data: r }, [r.A.buffer, r.B.buffer, r.C.buffer, r.D.buffer, r.E.buffer]);
+      post({ jobId, type: 'done', data: r }, [r.A.buffer, r.B.buffer, r.C.buffer, r.D.buffer, r.E.buffer, r.F.buffer]);
     } else if (job.cmd === 'wind') {
       if (!CACHE) throw new Error('Run the surface analysis first');
       const C = windPass(job.params);

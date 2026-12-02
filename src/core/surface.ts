@@ -11,6 +11,8 @@ export interface SurfaceSettings {
   colors: string[]; tints: string[];
   macro: number; macroBroad: number; relief: number; strata: number; strataScale: number; bleach: number; sheet: number; chanDark: number; corridor: number; trunk: number; speck: number;
   wipe: number; slopeAware: boolean;
+  /** 'sediment': the original painter's model; 'desert': rock / sand model for arid landscapes. */
+  model: 'sediment' | 'desert';
 }
 
 export const DEFAULT_SURFACE: SurfaceSettings = {
@@ -19,7 +21,7 @@ export const DEFAULT_SURFACE: SurfaceSettings = {
   siltAmt: 1, pondAmt: 0.65, debrisAmt: 0.71, flowAmt: 1, flowThr: 0.61, contrast: 1, slopeCut: 2, jitScale: 116, jitAmp: 0.37,
   colors: DEFAULT_COLORS.slice(), tints: DEFAULT_TINTS.slice(),
   macro: 1.04, macroBroad: 0.5, relief: 0.17, strata: 0.95, strataScale: 4, bleach: 0.37, sheet: 1.5, chanDark: 0.49, corridor: 1.35, trunk: 1, speck: 0,
-  wipe: 0.5, slopeAware: true,
+  wipe: 0.5, slopeAware: true, model: 'sediment',
 };
 
 export type Kind = 'sim' | 'wind' | 'live';
@@ -83,6 +85,8 @@ export const SURFACE_SECTIONS: { title: string; note?: string; sliders: SliderDe
 ];
 
 export const LAYER_NAMES = ['Bedrock', 'Flat rock', 'Debris', 'Silt', 'Sand'];
+export const DESERT_NAMES = ['Rock walls', 'Rock tops', 'Scree', 'Pale sand', 'Red sand'];
+export const TINT_NAMES = { sediment: ['Warm tint', 'Cool tint'], desert: ['Wadis', 'Gravel plains'] };
 
 export function hexLin(hex: string): [number, number, number] {
   const v = parseInt(hex.slice(1), 16);
@@ -110,7 +114,7 @@ export function matchColours(px: Uint8ClampedArray): { colors: string[]; tints: 
   };
 }
 
-export interface SurfaceData { W: number; H: number; A: Float32Array; B: Float32Array; C: Float32Array; D: Float32Array; E: Float32Array; cell: number; ms: number }
+export interface SurfaceData { W: number; H: number; A: Float32Array; B: Float32Array; C: Float32Array; D: Float32Array; E: Float32Array; F?: Float32Array; cell: number; ms: number }
 
 /**
  * One-click looks. Only "live" settings, so applying one never re-runs the
@@ -124,14 +128,20 @@ const DUNE_BASE: Partial<SurfaceSettings> = {
   sheet: 0.3, chanDark: 0.15, corridor: 0.1, trunk: 0.15, speck: 0.08,
 };
 export const LOOKS: { id: string; label: string; patch: Partial<SurfaceSettings> }[] = [
-  { id: 'sahara', label: 'Sahara', patch: { ...DUNE_BASE, colors: ['#9a6a45', '#c98f57', '#a4825f', '#d2b38a', '#cf9558'], tints: ['#c8773d', '#a98d72'] } },
-  { id: 'namib', label: 'Namib', patch: { ...DUNE_BASE, colors: ['#7d4b31', '#b8653a', '#7c6150', '#cdb89c', '#bf6d3f'], tints: ['#b0512a', '#94796b'] } },
-  // red sand, dark-varnished sandstone cliffs (slot 0 is "steep", so the cut-off sits below the cliff angle)
-  { id: 'wadirum', label: 'Wadi Rum', patch: { ...DUNE_BASE, slopeCut: 30, relief: 0.35, strata: 0.35, strataScale: 14, colors: ['#7e4630', '#c06a3c', '#8a5a45', '#cfa684', '#c7703f'], tints: ['#b5532b', '#7d6157'] } },
-  { id: 'arabia', label: "Rub' al Khali", patch: { ...DUNE_BASE, colors: ['#94704f', '#c99a6d', '#a08a6c', '#d8c7a8', '#cfa071'], tints: ['#c3834d', '#ab987f'] } },
+  { id: 'sahara', label: 'Sahara', patch: { ...DUNE_BASE, model: 'desert', colors: ['#9a6a45', '#c98f57', '#a4825f', '#d2b38a', '#cf9558'], tints: ['#c8773d', '#a98d72'] } },
+  { id: 'namib', label: 'Namib', patch: { ...DUNE_BASE, model: 'desert', colors: ['#7d4b31', '#b8653a', '#7c6150', '#cdb89c', '#bf6d3f'], tints: ['#b0512a', '#94796b'] } },
+  // Wadi Rum: colours sampled from Landsat 8 (Aug 2021) and converted back to albedo
+  {
+    id: 'wadirum', label: 'Wadi Rum', patch: {
+      model: 'desert', windDir: 25, windStr: 0.45, macro: 1, macroBroad: 0.6, debrisAmt: 0.6, flowAmt: 0.3, flowThr: 0.8,
+      sheet: 0.35, bleach: 0.2, strata: 0.15, strataScale: 10, speck: 0.15,
+      colors: ['#5c3d2d', '#b8946e', '#8a6450', '#c49d74', '#c6683c'], tints: ['#d2b38e', '#a08670'],
+    },
+  },
+  { id: 'arabia', label: "Rub' al Khali", patch: { ...DUNE_BASE, model: 'desert', colors: ['#94704f', '#c99a6d', '#a08a6c', '#d8c7a8', '#cfa071'], tints: ['#c3834d', '#ab987f'] } },
   {
     id: 'painter', label: 'Painter default', patch: {
-      colors: DEFAULT_COLORS.slice(), tints: DEFAULT_TINTS.slice(), slopeCut: 2, windStr: 1, siltAmt: 1, pondAmt: 0.65, debrisAmt: 0.71, flowAmt: 1,
+      model: 'sediment', colors: DEFAULT_COLORS.slice(), tints: DEFAULT_TINTS.slice(), slopeCut: 2, windStr: 1, siltAmt: 1, pondAmt: 0.65, debrisAmt: 0.71, flowAmt: 1,
       flowThr: 0.61, contrast: 1, jitScale: 116, jitAmp: 0.37, macro: 1.04, macroBroad: 0.5, relief: 0.17, strata: 0.95, strataScale: 4,
       bleach: 0.37, sheet: 1.5, chanDark: 0.49, corridor: 1.35, trunk: 1, speck: 0,
     },

@@ -101,6 +101,54 @@ float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
 float fbm(vec2 p){ float a = .5, s = 0.; for(int i=0;i<5;i++){ s += a*vnoise(p); p = p*2.03 + vec2(17.1, 9.2); a *= .5; } return s/.96875; }
 float shapeM(float x){ return smoothstep(0., 1., (x - .5) * uContrast + .5); }
 
+// ---------------------------------------------------------------- Desert model
+// Built against Landsat / astronaut imagery of Wadi Rum, Erg Chebbi and the Namib:
+// varnished dark rock walls and ravines with pale summits, two-tone sand sheets
+// with wind streaks, dark scree at cliff feet, pale wadi floors.
+// Slots: C0 rock varnish, C1 rock pale, C2 scree, C3 sand pale, C4 sand red, T0 wadis, T1 gravel plains.
+uniform sampler2D uF;
+uniform int uModel;
+uniform float uWorld;
+vec3 desert(vec2 uv, out vec4 w, out float idx){
+  vec2 m = uv * vec2(uAspect, 1.) * uWorld;             // metres
+  vec4 A = texture(uA, uv), B = texture(uB, uv), D = texture(uD, uv), F = texture(uF, uv), P = texture(uP, uv);
+  float slope = A.g * 90.;
+  float rock = max(F.r * (1. - P.r), P.a), prox = F.g;
+  vec2 ax = normalize(uWindV + 1e-6), ay = vec2(-ax.y, ax.x);
+  vec2 q = vec2(dot(m, ax), dot(m, ay));
+  // sand: large red / cream sheets, streaked along the wind
+  float patchN = fbm(m / (3600. / max(.15, uMacro)) + 3.);
+  float streak = fbm(vec2(q.x / 900., q.y / 55.) + 7.) - .5;
+  float fineS = fbm(vec2(q.x / 140., q.y / 10.) + 1.) - .5;
+  float red = clamp(smoothstep(.34, .70, patchN + (prox - .25) * .2 * uMacroBroad) + streak * .45 * uWindStr, 0., 1.);
+  vec3 sand = mix(uC3, uC4, red) * (1. + fineS * .025 * uWindStr);
+  // gravel plains on open ground away from rock
+  float grav = smoothstep(.56, .74, fbm(m / 1700. + 17.)) * uSheet * .6 * (1. - prox);
+  sand = mix(sand, uT1, grav);
+  // scree and fallen blocks at cliff feet
+  float scree = max(clamp((prox - .15) * (1. - rock) * 1.2, 0., 1.) * uDebrisAmt, P.g);
+  sand = mix(sand, uC2, scree * .55);
+  // wadis: drainage across the sand
+  float wadi = max(smoothstep(uFlowThr - .04, uFlowThr + .04, B.b) * (1. - rock) * uFlowAmt, P.b);
+  sand = mix(sand, uT0, wadi * .75);
+  // rock: ridges and summits pale, walls and ravines dark with varnish
+  float steep = smoothstep(26., 55., slope);
+  float relief = clamp(.5 + D.r * .6 + D.g * .15, 0., 1.);
+  // walls are only a little darker in albedo: the deep darks in imagery are shadows, which the lighting adds
+  float pale = clamp((1. - .3 * steep) * (.4 + .6 * relief) + uBleach * .25, 0., 1.);
+  vec3 rockC = mix(uC0, uC1, pale);
+  float band = vnoise(vec2((A.r + fbm(m / 400.) * .02) * uStrataScale * 6., 1.7)) - .5;
+  rockC *= 1. + band * uStrata * .35;
+  rockC *= 1. - steep * .15 * fbm(vec2(m.x / 25., m.y / 25.) + 9.);
+  float r = clamp(rock, 0., 1.);
+  vec3 lin = mix(sand, rockC, r);
+  lin *= 1. + (hash(floor(m / 4.)) - .5) * .05 * (1. + uSpeck * 3.);
+  float sandW = 1. - r;
+  w = vec4(sandW * (1. - scree) * (1. - wadi), sandW * scree, sandW * wadi * (1. - scree), r);
+  idx = r > .5 ? (pale < .5 ? 0. : 1.) : scree > .5 ? 2. : red > .5 ? 4. : 3.;
+  return lin;
+}
+
 // sel: 1 albedo, 2 splat, 3/4/5 weights, 6 masks RGBA, 7 sim B raw, 8 sim C raw, 9 index/4, 10 wind view, 11 index colours
 vec4 surface(vec2 uv, int sel){
   vec2 np = uv * vec2(uAspect, 1.) * uJitScale;
@@ -111,6 +159,18 @@ vec4 surface(vec2 uv, int sel){
   vec4 Cw = texture(uC, wuv);
   if (sel == 7) return texture(uB, uv);
   if (sel == 8) return texture(uC, uv);
+  if (uModel == 1 && sel != 10) {
+    vec4 dw; float di;
+    vec3 dl = desert(uv, dw, di);
+    if (sel == 6) return dw;
+    if (sel == 2) return vec4(dw.rgb, 1.);
+    if (sel == 3) return vec4(vec3(dw.r + dw.b), 1.);
+    if (sel == 4) return vec4(vec3(dw.g), 1.);
+    if (sel == 5) return vec4(vec3(dw.a), 1.);
+    if (sel == 9) return vec4(vec3(di / 4.), 1.);
+    if (sel == 11) return vec4(toSRGB(di < .5 ? uC0 : di < 1.5 ? uC1 : di < 2.5 ? uC2 : di < 3.5 ? uC3 : uC4), 1.);
+    return vec4(toSRGB(max(dl, vec3(0.))), 1.);
+  }
 
   float slope = A.g;
   float flatM = 1. - smoothstep(uSlopeCut - .04, uSlopeCut + .04, slope);

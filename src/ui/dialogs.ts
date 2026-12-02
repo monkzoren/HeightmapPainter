@@ -87,12 +87,13 @@ export function openNewTerrain(app: App, asLayer = false) {
   const renderSliders = () => {
     el.querySelector('#gen-sliders')!.innerHTML = g.preset === 'jebels'
       ? slider('cover', 'Rock cover', 0.05, 0.9, 0.01, pct) +
-        slider('scale', 'Massif count', 1, 12, 0.1, v => v.toFixed(1)) +
-        slider('warp', 'Outline warp', 0, 2, 0.01, v => v.toFixed(2)) +
-        slider('roughness', 'Fissuring', 0.2, 0.8, 0.01, v => v.toFixed(2)) +
-        slider('detail', 'Detail', 2, 12, 1) +
+        slider('scale', 'Massif size', 1, 12, 0.1, v => `${(1.5 * v / 4).toFixed(1)} km`) +
+        slider('windDir', 'Grain direction', 0, 179, 1, v => `${v}°`) +
+        slider('detail', 'Joint slots', 0, 12, 1) +
+        slider('roughness', 'Dissection', 0, 1, 0.01, v => v.toFixed(2)) +
+        slider('warp', 'Ragged edges', 0, 2, 0.01, v => v.toFixed(2)) +
         slider('base', 'Valley floor', 0, 1, 0.01, pct) +
-        slider('height', 'Cliff height', 0.05, 1, 0.01, pct)
+        slider('height', 'Wall height', 0.05, 1, 0.01, v => `${Math.round(v * range)} m`)
       : g.preset === 'dunes'
       ? slider('windDir', 'Wind from', 0, 359, 1, v => `${v}°`) +
         slider('scale', 'Dune size', 0.5, 3, 0.05, v => v.toFixed(2)) +

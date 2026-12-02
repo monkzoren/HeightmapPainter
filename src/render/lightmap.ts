@@ -66,7 +66,7 @@ export function computeLightmap(t: Terrain, sun: { azimuth: number; elevation: n
   for (let i = 0; i < N; i++) {
     const depth = sh[i] - hc[i];
     const vis = depth <= 0 ? 1 : Math.max(0, 1 - depth / 0.6); // soft edge over ~0.6 texel of depth
-    const occ = Math.max(0, b1[i] - hc[i]) / r1 * 0.9 + Math.max(0, b2[i] - hc[i]) / r2 * 0.9;
+    const occ = Math.max(0, b1[i] - hc[i]) / r1 * 0.55 + Math.max(0, b2[i] - hc[i]) / r2 * 0.6;
     const ao = Math.max(0.25, 1 - occ);
     out[i * 2] = Math.round(vis * 255);
     out[i * 2 + 1] = Math.round(ao * 255);

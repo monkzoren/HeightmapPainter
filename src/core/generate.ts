@@ -40,7 +40,7 @@ export const PRESETS: { id: Preset; label: string; p: Partial<GenParams> }[] = [
   { id: 'alps', label: 'Alpine peaks', p: { scale: 2.2, detail: 9, roughness: 0.5, kind: 'ridged', warp: 0.8, falloff: 0, terraces: 0, base: 0.02, height: 0.85 } },
   // dunes: scale = dune size, detail = maturity, roughness = sand supply, warp = wind spread (see duneTerrain)
   { id: 'dunes', label: 'Dunes', p: { scale: 1, detail: 6, roughness: 0.55, kind: 'fbm', warp: 0.15, falloff: 0, terraces: 0, base: 0.05, height: 0.25, windDir: 300 } },
-  { id: 'jebels', label: 'Jebels (Wadi Rum)', p: { scale: 4, detail: 7, roughness: 0.55, kind: 'fbm', warp: 0.6, falloff: 0, terraces: 0, base: 0.06, height: 0.55, cover: 0.35 } },
+  { id: 'jebels', label: 'Jebels (Wadi Rum)', p: { scale: 1.9, detail: 4, roughness: 0.75, kind: 'fbm', warp: 0.6, falloff: 0, terraces: 0, base: 0.05, height: 0.45, cover: 0.36, windDir: 350 } },
   { id: 'mesas', label: 'Desert mesas', p: { scale: 3.2, detail: 7, roughness: 0.5, kind: 'fbm', warp: 0.3, falloff: 0, terraces: 0, base: 0.05, height: 0.4 } },
   { id: 'canyons', label: 'Canyons', p: { scale: 2.5, detail: 7, roughness: 0.5, kind: 'billow', warp: 0.9, falloff: 0, terraces: 7, base: 0.1, height: 0.6 } },
   { id: 'islands', label: 'Island', p: { scale: 2.2, detail: 8, roughness: 0.5, kind: 'fbm', warp: 0.7, falloff: 0.32, terraces: 0, base: 0, height: 0.7 } },
@@ -156,40 +156,121 @@ function duneTerrain(w: number, h: number, p: GenParams, prog?: (f: number) => v
 }
 
 /**
- * Sandstone massifs (jebels / inselbergs) like Wadi Rum: a warped noise field
- * is thresholded into islands of rock with near-vertical walls, domed and
- * fissured tops (ridged noise along the joints), standing on a flat valley floor.
- * The threshold follows the requested rock cover, so "cover" is a true share.
+ * Sandstone massifs (jebels) modelled on Wadi Rum. Measured against Landsat
+ * imagery: massifs are long blocks aligned with the regional joint grain
+ * (≈ N–S there), cut across by parallel joint slots, dissected on top by
+ * joint-guided gullies, fringed by detached towers, standing with steep walls
+ * on smooth sand floors, with a small scree apron at their feet.
+ * Everything is in metres, so it keeps its look at any resolution.
+ *
+ * scale = massif size, cover = rock share, warp = ragged edges / towers,
+ * roughness = dissection of the tops, detail = joint slots, windDir = grain direction.
  */
 function jebelTerrain(w: number, h: number, p: GenParams, prog?: (f: number) => void): Float32Array {
   const L = Math.max(w, h), n = w * h, cover = Math.min(0.9, Math.max(0.05, p.cover ?? 0.35));
-  const o = { octaves: Math.max(2, Math.round(p.detail)), lacunarity: 2.03, gain: 0.5, seed: p.seed, kind: 'fbm' as NoiseKind };
-  const ow = { octaves: 4, lacunarity: 2, gain: 0.5, seed: p.seed + 101, kind: 'fbm' as NoiseKind };
-  const joints = { octaves: 5, lacunarity: 2.1, gain: p.roughness, seed: p.seed + 7, kind: 'ridged' as NoiseKind };
-  const mask = new Float32Array(n);
+  const world = p.world ?? 8064, range = p.range ?? 800, cell = world / (L - 1);
+  const H = p.height * range;                       // wall height, metres
+  const size = 1500 * Math.max(0.2, p.scale / 4);    // massif width, metres (scale 4 ≈ 1.5 km)
+  const ang = (((p.windDir ?? 350) * Math.PI) / 180), ca = Math.cos(ang), sa = Math.sin(ang);
+  const f4 = (oct: number, seed: number, gain = 0.5, kind: NoiseKind = 'fbm') => ({ octaves: oct, lacunarity: 2.03, gain, seed, kind });
+  const oM = f4(4, p.seed), oW = f4(3, p.seed + 11), oE = f4(5, p.seed + 23, 0.6), oD = f4(3, p.seed + 31, 0.5, 'ridged'), oJ = f4(2, p.seed + 41), oB = f4(3, p.seed + 53, 0.5, 'billow'), oF = f4(3, p.seed + 61, 0.55, 'ridged');
+
+  // 1. massif field (anisotropic: long along the grain) with ragged, tower-shedding edges
+  const M = new Float32Array(n);
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      let u = (x / L) * p.scale, v = (y / L) * p.scale;
-      const wx = fractal(u * 0.8, v * 0.8, ow) - 0.5, wy = fractal(u * 0.8 + 19.1, v * 0.8 - 7.7, ow) - 0.5;
-      u += wx * p.warp; v += wy * p.warp;
-      // blocky joint pattern cuts the outlines into towers and slots
-      mask[y * w + x] = fractal(u, v, o) - 0.06 * fractal(u * 6, v * 6, joints);
+      const X = x * cell, Y = y * cell;
+      const u = X * ca + Y * sa, v = -X * sa + Y * ca;   // v runs along the grain
+      const wx = fractal(u / (size * 2), v / (size * 4), oW) - 0.5, wy = fractal(u / (size * 2) + 7, v / (size * 4) - 3, oW) - 0.5;
+      const uu = u + wx * size * 0.8, vv = v + wy * size * 1.6;
+      const base = fractal(uu / size, vv / (size * 3.2), oM);
+      const edge = fractal(uu / (size * 0.16), vv / (size * 0.28), oE) - 0.5;
+      // wide joint corridors split massifs into separate blocks (cut into the outline, so they get real walls)
+      const cs = size * 1.1;
+      // oblique to the grain (≈ ±30°), alternating, so blocks taper into lozenges
+      const sgn = fractal(uu / (size * 3), vv / (size * 3), oJ) > 0.5 ? 1 : -1;
+      const ph = (vv * 0.87 + uu * 0.5 * sgn) / cs + (fractal(uu / 600, vv / 900, oJ) - 0.5) * 0.6;
+      const k = Math.round(ph), dC = Math.abs(ph - k) * cs;
+      const cw = size * (0.05 + 0.14 * fractal(k * 3.1, uu / 300, oJ));
+      const reach = smoothstep(0.38, 0.5, fractal(k * 2.3 + 5, uu / 700, oJ));
+      const corridor = (1 - smoothstep(cw * 0.5, cw, dC)) * reach * Math.min(1, p.detail / 6);
+      M[y * w + x] = base + edge * 0.22 * (0.3 + p.warp) - corridor * 0.5;
     }
-    if (prog && (y & 63) === 0) prog(0.5 * y / h);
+    if (prog && (y & 63) === 0) prog((0.4 * y) / h);
   }
-  const sorted = Float32Array.from(mask).sort();
-  const t = sorted[Math.floor((1 - cover) * (n - 1))], top = sorted[n - 1];
+  const sorted = Float32Array.from(M).sort();
+  const t = sorted[Math.floor((1 - cover) * (n - 1))];
+  const inside = new Float32Array(n);
+  for (let i = 0; i < n; i++) inside[i] = M[i] > t ? 1 : 0;
+
+  // 2. distance to the rock edge (inside: dome profile; outside: scree apron)
+  const dIn = chamfer(inside, w, h, true), dOut = chamfer(inside, w, h, false);
+  // 3. compose
   const out = new Float32Array(n);
+  const slotW = 9, slotSpacing = Math.max(60, 420 - p.detail * 25); // metres
+  const apronW = Math.max(20, H * 0.35);
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      const i = y * w + x, m = mask[i];
-      const floor = p.base + (fractal((x / L) * 2.5, (y / L) * 2.5, ow) - 0.5) * 0.02;
-      const wall = smoothstep(t, t + 0.012, m);                        // the cliff
-      const dome = Math.pow(Math.max(0, (m - t) / (top - t)), 0.6);   // rounded summits
-      const fis = fractal((x / L) * p.scale * 10, (y / L) * p.scale * 10, joints); // fissures on top
-      out[i] = clamp(floor + wall * p.height * (0.45 + 0.55 * dome - 0.08 * fis), 0, 1);
+      const i = y * w + x, X = x * cell, Y = y * cell;
+      const u = X * ca + Y * sa, v = -X * sa + Y * ca;
+      const floor = p.base * range + (fractal(X / 6000, Y / 6000, oW) - 0.5) * 14 + (fractal(X / 900, Y / 900, oJ) - 0.5) * 2;
+      let z = floor;
+      if (inside[i]) {
+        const din = dIn[i] * cell;
+        // steep wall over the first ~2 texels, then a broad dome
+        const wall = Math.min(1, din / (cell * 2));
+        // whaleback profile: rises all the way to the crest line instead of a flat plateau
+        const dome = Math.min(1, din / (size * 0.55));
+        let top = H * (0.62 + 0.38 * (1 - Math.pow(1 - dome, 2.2)));
+        // beehive domes (~150 m) and joint-guided ravines at two scales
+        const bee = fractal(u / 170, v / 190, oB);
+        const rav = fractal(u / 160, v / 420, oD) * 0.8 + fractal(u / 60, v / 140, oD) * 0.2;
+        top -= H * p.roughness * (0.4 * rav + 0.2 * (1 - bee)) * (0.35 + 0.65 * dome);
+        // fissure maze between knobs (~40–80 m): narrow, deep, both joint directions
+        const fis = Math.max(fractal(u / 55, v / 130, oF), fractal(u / 120, v / 50, oF) * 0.8);
+        top -= H * 0.22 * p.roughness * smoothstep(0.55, 0.85, fis) * dome;
+        // cross-grain joint slots: irregular spacing, varying width, many die out part-way
+        // (narrow slots, and wide corridors that split massifs into separate blocks)
+        for (const [sp, wob, wid, amp] of [[slotSpacing * 1.3, 1.1, 1.3, 1]] as const) {
+          const ph = v / sp + (fractal(u / 600, v / 900, oJ) - 0.5) * wob + (fractal(u / 150, v / 150, oJ) - 0.5) * 0.15;
+          const k = Math.round(ph), dSlot = Math.abs(ph - k) * sp;
+          const wS = slotW * wid * (0.6 + 0.9 * fractal(k * 3.1, u / 300, oJ));
+          const reach = smoothstep(0.4, 0.55, fractal(k * 2.3 + 5, u / 450, oJ)); // slot only exists along part of the block
+          const slot = (1 - smoothstep(wS * 0.35, wS, dSlot)) * reach * amp;
+          top -= (top - floor) * slot * Math.min(1, p.detail / 6);
+        }
+        z = floor + Math.max(0, top - floor) * (0.25 + 0.75 * wall);
+            } else {
+        const d = dOut[i] * cell;
+        const a = Math.max(0, 1 - d / apronW);
+        z = floor + H * 0.12 * a * a;                     // scree and sand ramp at the foot
+      }
+      out[i] = clamp(z / range, 0, 1);
     }
-    if (prog && (y & 63) === 0) prog(0.5 + 0.5 * y / h);
+    if (prog && (y & 63) === 0) prog(0.5 + (0.5 * y) / h);
   }
   return out;
+}
+
+/** Two-pass chamfer distance (texels) to the nearest cell of the other class. */
+function chamfer(mask: Float32Array, w: number, h: number, fromInside: boolean): Float32Array {
+  const INF = 1e9, d = new Float32Array(w * h), D = Math.SQRT2;
+  for (let i = 0; i < d.length; i++) d[i] = (mask[i] > 0.5) === fromInside ? INF : 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    if (!d[i]) continue;
+    let v = d[i];
+    if (x > 0) v = Math.min(v, d[i - 1] + 1);
+    if (y > 0) { v = Math.min(v, d[i - w] + 1); if (x > 0) v = Math.min(v, d[i - w - 1] + D); if (x < w - 1) v = Math.min(v, d[i - w + 1] + D); }
+    d[i] = v;
+  }
+  for (let y = h - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--) {
+    const i = y * w + x;
+    if (!d[i]) continue;
+    let v = d[i];
+    if (x < w - 1) v = Math.min(v, d[i + 1] + 1);
+    if (y < h - 1) { v = Math.min(v, d[i + w] + 1); if (x < w - 1) v = Math.min(v, d[i + w + 1] + D); if (x > 0) v = Math.min(v, d[i + w - 1] + D); }
+    d[i] = v;
+  }
+  return d;
 }

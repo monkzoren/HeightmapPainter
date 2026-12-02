@@ -85,7 +85,15 @@ export function openNewTerrain(app: App, asLayer = false) {
     </footer>`, 'wide');
   const el = m.el;
   const renderSliders = () => {
-    el.querySelector('#gen-sliders')!.innerHTML = g.preset === 'dunes'
+    el.querySelector('#gen-sliders')!.innerHTML = g.preset === 'jebels'
+      ? slider('cover', 'Rock cover', 0.05, 0.9, 0.01, pct) +
+        slider('scale', 'Massif count', 1, 12, 0.1, v => v.toFixed(1)) +
+        slider('warp', 'Outline warp', 0, 2, 0.01, v => v.toFixed(2)) +
+        slider('roughness', 'Fissuring', 0.2, 0.8, 0.01, v => v.toFixed(2)) +
+        slider('detail', 'Detail', 2, 12, 1) +
+        slider('base', 'Valley floor', 0, 1, 0.01, pct) +
+        slider('height', 'Cliff height', 0.05, 1, 0.01, pct)
+      : g.preset === 'dunes'
       ? slider('windDir', 'Wind from', 0, 359, 1, v => `${v}°`) +
         slider('scale', 'Dune size', 0.5, 3, 0.05, v => v.toFixed(2)) +
         slider('roughness', 'Sand supply', 0.2, 0.8, 0.01, v => (v < 0.35 ? 'barchans ' : v < 0.5 ? 'patchy ' : 'sand sea ') + v.toFixed(2)) +
@@ -101,7 +109,7 @@ export function openNewTerrain(app: App, asLayer = false) {
         slider('terraces', 'Terraces', 0, 24, 1, v => (v ? String(v) : 'off')) +
         slider('base', 'Base height', 0, 1, 0.01, pct) +
         slider('height', 'Height', 0, 1, 0.01, pct);
-    el.querySelector<HTMLElement>('#gen-kind')!.closest('.srow')!.toggleAttribute('hidden', g.preset === 'dunes');
+    el.querySelector<HTMLElement>('#gen-kind')!.closest('.srow')!.toggleAttribute('hidden', g.preset === 'dunes' || g.preset === 'jebels');
   };
   renderSliders();
 

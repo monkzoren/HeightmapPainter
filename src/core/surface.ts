@@ -126,6 +126,8 @@ const DUNE_BASE: Partial<SurfaceSettings> = {
 export const LOOKS: { id: string; label: string; patch: Partial<SurfaceSettings> }[] = [
   { id: 'sahara', label: 'Sahara', patch: { ...DUNE_BASE, colors: ['#9a6a45', '#c98f57', '#a4825f', '#d2b38a', '#cf9558'], tints: ['#c8773d', '#a98d72'] } },
   { id: 'namib', label: 'Namib', patch: { ...DUNE_BASE, colors: ['#7d4b31', '#b8653a', '#7c6150', '#cdb89c', '#bf6d3f'], tints: ['#b0512a', '#94796b'] } },
+  // red sand, dark-varnished sandstone cliffs (slot 0 is "steep", so the cut-off sits below the cliff angle)
+  { id: 'wadirum', label: 'Wadi Rum', patch: { ...DUNE_BASE, slopeCut: 30, relief: 0.35, strata: 0.35, strataScale: 14, colors: ['#7e4630', '#c06a3c', '#8a5a45', '#cfa684', '#c7703f'], tints: ['#b5532b', '#7d6157'] } },
   { id: 'arabia', label: "Rub' al Khali", patch: { ...DUNE_BASE, colors: ['#94704f', '#c99a6d', '#a08a6c', '#d8c7a8', '#cfa071'], tints: ['#c3834d', '#ab987f'] } },
   {
     id: 'painter', label: 'Painter default', patch: {

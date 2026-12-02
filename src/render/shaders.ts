@@ -1,0 +1,322 @@
+// GLSL for the 2D view, the 3D view, and the surface (albedo / splat / index)
+// look. The surface code is the original Sediment & Albedo Painter shader,
+// wrapped in a function so the 2D view, the 3D bake and the exports share it.
+
+export const VS_FULL = `#version 300 es
+in vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
+
+const COMMON = `
+precision highp float;
+precision highp int;
+uniform highp sampler2D uH;     // R32F composite height, texel space
+uniform vec2 uTex;              // heightmap size in texels
+uniform float uK;               // height range / cell: converts height differences per texel into tan(slope)
+uniform vec3 uSun;              // direction to the sun, image frame (x right, y down, z up)
+uniform float uContour;         // contour interval in normalised height (0 = off)
+uniform float uClip, uWater, uWaterLevel;
+uniform vec4 uBrush;            // x, y (sample coords), radius, visible
+uniform vec4 uRampA;            // ramp preview: a.xy, b.xy (sample coords) – used when uRampOn > 0
+uniform vec2 uRampB;
+uniform float uRampOn;
+
+float H(ivec2 p){ p = clamp(p, ivec2(0), ivec2(uTex) - 1); return texelFetch(uH, p, 0).r; }
+float Hs(vec2 s){ // bilinear, s in sample coords (integer = texel centre)
+  vec2 f = floor(s); vec2 t = s - f; ivec2 i = ivec2(f);
+  float a = H(i), b = H(i + ivec2(1,0)), c = H(i + ivec2(0,1)), d = H(i + ivec2(1,1));
+  return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+vec2 grad(vec2 s){ return vec2(Hs(s + vec2(1,0)) - Hs(s - vec2(1,0)), Hs(s + vec2(0,1)) - Hs(s - vec2(0,1))) * .5 * uK; }
+vec3 toSRGB(vec3 c){ return mix(c*12.92, 1.055*pow(max(c, vec3(0.)), vec3(1./2.4)) - .055, step(.0031308, c)); }
+vec3 ramp(float t, vec3 c0, vec3 c1, vec3 c2, vec3 c3, vec3 c4){
+  t = clamp(t, 0., 1.) * 4.;
+  return t < 1. ? mix(c0, c1, t) : t < 2. ? mix(c1, c2, t - 1.) : t < 3. ? mix(c2, c3, t - 2.) : mix(c3, c4, t - 3.);
+}
+vec3 hypso(float h){ return ramp(h, vec3(.20,.36,.22), vec3(.47,.58,.32), vec3(.80,.73,.50), vec3(.58,.45,.36), vec3(.96,.96,.97)); }
+vec3 slopeCol(float deg){ return ramp(deg / 60., vec3(.24,.55,.33), vec3(.75,.80,.30), vec3(.95,.62,.22), vec3(.86,.25,.22), vec3(.45,.20,.55)); }
+
+// colour for the non-surface display modes: 0 height, 1 shaded, 2 slope, 3 elevation
+vec3 terrainColor(int mode, vec2 s, float h, out float shade){
+  vec2 g = grad(s);
+  vec3 n = normalize(vec3(-g, 1.));
+  shade = clamp(dot(n, uSun), 0., 1.);
+  float deg = degrees(atan(length(g)));
+  vec3 c;
+  if (mode == 0) c = vec3(clamp(h, 0., 1.));
+  else if (mode == 2) c = slopeCol(deg) * mix(.55, 1., shade);
+  else if (mode == 3) c = hypso(h) * mix(.45, 1.1, shade);
+  else c = vec3(mix(.22, .92, clamp(h, 0., 1.))) * mix(.38, 1.12, shade);
+  return c;
+}
+
+vec3 overlays(vec3 c, vec2 s, float h){
+  if (uContour > 0.) {
+    float q = h / uContour, w = fwidth(q);
+    float line = 1. - smoothstep(0., w * 1.2, abs(fract(q + .5) - .5));
+    float major = mod(floor(q + .5), 5.) < .5 ? 1. : 0.;
+    c = mix(c, c * .35, line * (.55 + .35 * major));
+  }
+  if (uWater > 0. && h < uWaterLevel) {
+    float d = clamp((uWaterLevel - h) * 12., 0., 1.);
+    c = mix(c, vec3(.10, .28, .42), .45 + .45 * d);
+  }
+  if (uClip > 0. && (h > 1.0001 || h < -.0001)) c = mix(c, h > 1. ? vec3(1., .2, .3) : vec3(.2, .4, 1.), .65);
+  if (uBrush.w > 0.) {
+    float d = length(s - uBrush.xy), w = max(fwidth(d), .5);
+    float ring = 1. - smoothstep(w * .5, w * 1.6, abs(d - uBrush.z));
+    float inner = 1. - smoothstep(w * .5, w * 1.6, abs(d - uBrush.z * .5));
+    c = mix(c, vec3(1.), ring * .85);
+    c = mix(c, vec3(1.), inner * .25);
+    float dot0 = 1. - smoothstep(w, w * 2.5, d);
+    c = mix(c, vec3(1.), dot0 * .8);
+  }
+  if (uRampOn > 0.) {
+    vec2 a = uRampA.xy, b = uRampA.zw, v = b - a;
+    float u = clamp(dot(s - a, v) / max(dot(v, v), 1e-6), 0., 1.);
+    float d = length(s - (a + v * u)), w = max(fwidth(d), .5);
+    c = mix(c, vec3(1., .85, .4), (1. - smoothstep(w * .5, w * 1.6, abs(d - uBrush.z))) * .9);
+    c = mix(c, vec3(1., .85, .4), (1. - smoothstep(w, w * 2., d)) * .6);
+  }
+  return c;
+}
+`;
+
+// ---------------------------------------------------------------- surface (port)
+const SURFACE = `
+uniform sampler2D uA, uB, uP, uRef, uC, uD, uE;
+uniform float uHasRef, uAspect, uHasSurface;
+uniform vec2 uWork;
+uniform float uWindStr;
+uniform float uSiltAmt, uPondAmt, uDebrisAmt, uFlowAmt, uFlowThr, uContrast, uSlopeCut, uJitScale, uJitAmp;
+uniform vec3 uC0, uC1, uC2, uC3, uC4;
+uniform vec3 uT0, uT1;
+uniform vec2 uWindV, uSrc;
+uniform float uTrunk; uniform float uMacro, uMacroBroad, uRelief, uStrata, uStrataScale, uBleach, uChanDark, uCorridor, uSpeck, uSheet;
+
+float hash(vec2 p){ vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
+  return mix(mix(hash(i), hash(i+vec2(1,0)), f.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), f.x), f.y); }
+float fbm(vec2 p){ float a = .5, s = 0.; for(int i=0;i<5;i++){ s += a*vnoise(p); p = p*2.03 + vec2(17.1, 9.2); a *= .5; } return s/.96875; }
+float shapeM(float x){ return smoothstep(0., 1., (x - .5) * uContrast + .5); }
+
+// sel: 1 albedo, 2 splat, 3/4/5 weights, 6 masks RGBA, 7 sim B raw, 8 sim C raw, 9 index/4, 10 wind view, 11 index colours
+vec4 surface(vec2 uv, int sel){
+  vec2 np = uv * vec2(uAspect, 1.) * uJitScale;
+  vec2 warp = (vec2(fbm(np), fbm(np + vec2(31.7, -12.3))) - .5) * uJitAmp * 14. / uWork;
+  float grain = fbm(np * 3.1 + 5.);
+  vec2 wuv = clamp(uv + warp, 0., 1.);
+  vec4 A = texture(uA, wuv), B = texture(uB, wuv), P = texture(uP, wuv);
+  vec4 Cw = texture(uC, wuv);
+  if (sel == 7) return texture(uB, uv);
+  if (sel == 8) return texture(uC, uv);
+
+  float slope = A.g;
+  float flatM = 1. - smoothstep(uSlopeCut - .04, uSlopeCut + .04, slope);
+  float breakup = 1. + (grain - .5) * uJitAmp * 1.6;
+
+  float windSilt = uWindStr * Cw.r * 2.4 * mix(.4, 1., flatM);
+  float scour = min(1., uWindStr * clamp(Cw.g * 1.5, 0., 1.) * .8);
+  float waterTerm = (B.r * uSiltAmt + B.a * uPondAmt) * 2. * mix(.2, 1., flatM) * (1. - scour);
+  float silt = shapeM((waterTerm + windSilt) * breakup);
+  float waterSilt = shapeM(waterTerm * breakup), windSand = shapeM(windSilt * breakup);
+  float debris = shapeM(B.g * uDebrisAmt * 2. * mix(1., .25, flatM) * breakup);
+  float fw = .22 / uContrast + .01;
+  float flow = smoothstep(uFlowThr - fw, uFlowThr + fw, B.b + (grain - .5) * uJitAmp * .06) * uFlowAmt;
+
+  float swell = .85 + .5 * vnoise(uv * uSrc * .018 + 4.);
+  float trunkSize = clamp(Cw.a * uTrunk, 0., 1.);
+  float trunk = smoothstep(.14, .5, Cw.a * uTrunk * breakup * swell) * smoothstep(.3, .6, trunkSize) * min(1., uFlowAmt);
+  flow = max(flow, trunk);
+
+  silt = max(silt * (1. - P.a), P.r); debris = max(debris * (1. - P.a), P.g); flow = max(flow * (1. - P.a), P.b);
+  waterSilt = max(waterSilt * (1. - P.a), P.r); windSand *= 1. - P.a;
+  silt = clamp(silt, 0., 1.); debris = clamp(debris, 0., 1.); flow = clamp(flow, 0., 1.);
+
+  float wS = silt, wD = debris * (1. - silt), wR = 1. - wS - wD;
+  if (sel == 6) return vec4(silt, debris, flow, wR);
+  if (sel == 2) return vec4(silt, debris, flow, 1.);
+  if (sel == 3) return vec4(vec3(wS), 1.);
+  if (sel == 4) return vec4(vec3(wD), 1.);
+  if (sel == 5) return vec4(vec3(wR), 1.);
+  if (sel == 10) return vec4(vec3(Cw.g * 1.4, slope * .9, Cw.r * 1.6) * mix(1., .45, step(.02, Cw.b)), 1.);
+
+  float steep = smoothstep(uSlopeCut - .14, uSlopeCut + .14, slope);
+  float wet = max(waterSilt, flow);
+  float idx = steep > .5 ? 0. : 1.;
+  if (debris > .5) idx = 2.;
+  if (wet > .5) idx = 3.;
+  if (windSand > .5) idx = 4.;
+  if (sel == 9) return vec4(vec3(idx / 4.), 1.);
+  if (sel == 11) return vec4(toSRGB(idx < .5 ? uC0 : idx < 1.5 ? uC1 : idx < 2.5 ? uC2 : idx < 3.5 ? uC3 : uC4), 1.);
+
+  vec4 D = texture(uD, wuv);
+  vec4 E = texture(uE, wuv);
+  float lf = clamp(mix(E.r, E.g, uMacroBroad), -1.5, 1.5), rug = clamp(E.b, 0., 1.), wetR = clamp(E.a, 0., 1.);
+
+  vec3 lin = mix(uC1, uC0, steep);
+  lin = mix(lin, uT0, uMacro * smoothstep(.2, .9, .5 + .42 * lf + .3 * (rug - .4)) * .75);
+  lin = mix(lin, uT1, uMacro * smoothstep(.25, .95, .5 - .42 * lf + .4 * wetR) * .6);
+  float band = vnoise(vec2((A.r + lf * .035) * uStrataScale, 3.7));
+  band = mix(band, vnoise(vec2(A.r * uStrataScale * 3.1, 9.2)), .35);
+  lin *= 1. + uStrata * (band - .5) * mix(.35, .9, steep);
+  lin = mix(lin, mix(lin, uT0, .5), uStrata * smoothstep(.6, .9, band) * .5);
+  lin *= 1. + uRelief * (D.g * .22 + D.r * .12);
+  lin *= 1. + uBleach * dot(A.ba, uWindV) * .45;
+  lin = mix(lin, uC3, min(1., uSheet * clamp(D.a, 0., 1.) * .45) * (1. - steep));
+
+  lin = mix(lin, uC2, debris);
+  float cor = min(1., clamp(D.b, 0., 1.) * uCorridor);
+  lin = mix(lin, mix(lin * vec3(.80, .70, .68), uC2, .22 * uChanDark), cor * (.35 + .65 * uChanDark));
+  lin = mix(lin, uC3, waterSilt);
+  vec2 sq = uv * uSrc;
+  float gravel = vnoise(sq * .35) * .55 + hash(floor(sq * .7)) * .45, bars = smoothstep(.62, .85, vnoise(sq * vec2(.05, .11) + 3.));
+  vec3 bedDark = mix(lin * vec3(.60, .50, .48), uC2 * .7, .25) * (.7 + .6 * gravel);
+  bedDark = mix(bedDark, uT1 * 1.15, step(.72, gravel) * .55);
+  bedDark = mix(bedDark, uC3, bars * .4);
+  float big = trunk * (1. - P.a) * smoothstep(.3, .8, trunkSize);
+  lin = mix(lin, mix(uC3, bedDark, uChanDark * .35), flow * (1. - big));
+  lin = mix(lin, mix(uC3, bedDark, smoothstep(0., .7, uChanDark)), big);
+  lin = mix(lin, uC4 * (1. + lf * .05 * uMacro), windSand);
+
+  lin *= 1. + (E.g * .09 + (A.r - .5) * .12) * uMacro;
+  lin *= 1. + (grain - .5) * uJitAmp * .16;
+  float fine = vnoise(sq * .5) * .6 + hash(floor(sq)) * .4;
+  lin *= 1. + (fine - .5) * uSpeck * .22;
+  lin *= 1. - uSpeck * .55 * step(.992, hash(floor(sq * .5) + 11.3)) * (.3 + .7 * steep + .7 * cor);
+  return vec4(toSRGB(max(lin, vec3(0.))), 1.);
+}
+`;
+
+// ---------------------------------------------------------------- 2D view + exports
+export const FS_2D = `#version 300 es
+${COMMON}
+${SURFACE}
+uniform vec2 uOrigin;      // screen px of texel (0,0) corner
+uniform float uZoom;       // screen px per texel
+uniform float uViewH, uRowOff, uWipe;
+uniform int uMode;         // display: 0 height 1 shaded 2 slope 3 elevation 4 albedo 5 splat 6 wind 7 index 8 compare
+uniform int uExport;       // >0: render a surface layer at source resolution (sel code)
+uniform vec3 uBg;
+out vec4 o;
+
+void main(){
+  if (uExport > 0) {
+    vec2 px = vec2(gl_FragCoord.x, gl_FragCoord.y + uRowOff);
+    o = surface(px / uTex, uExport);
+    return;
+  }
+  vec2 px = vec2(gl_FragCoord.x, uViewH - gl_FragCoord.y);
+  vec2 t = (px - uOrigin) / uZoom;
+  if (t.x < 0. || t.y < 0. || t.x > uTex.x || t.y > uTex.y) {
+    vec2 cb = floor(px / 12.);
+    o = vec4(uBg * (mod(cb.x + cb.y, 2.) < 1. ? 1. : .94), 1.);
+    return;
+  }
+  vec2 s = t - .5, uv = t / uTex;
+  float h = Hs(s), shade;
+  vec3 c;
+  if (uMode >= 4 && uHasSurface > .5) {
+    int sel = uMode == 4 ? 1 : uMode == 5 ? 2 : uMode == 6 ? 10 : 11;
+    if (uMode == 8) {
+      float d = gl_FragCoord.x - uWipe;
+      vec3 other = uHasRef > .5 ? texture(uRef, uv).rgb : terrainColor(1, s, h, shade);
+      c = d < 0. ? surface(uv, 1).rgb : other;
+      if (abs(d) < 1.) c = vec3(1.);
+    } else c = surface(uv, sel).rgb;
+  } else {
+    c = terrainColor(uMode >= 4 ? 1 : uMode, s, h, shade);
+  }
+  o = vec4(overlays(c, s, h), 1.);
+}`;
+
+// Bakes the active surface look into a texture for the 3D view.
+export const FS_BAKE = `#version 300 es
+${COMMON}
+${SURFACE}
+uniform vec2 uOut;
+uniform int uSel;
+out vec4 o;
+void main(){ o = surface(gl_FragCoord.xy / uOut, uSel); }`;
+
+// ---------------------------------------------------------------- 3D
+export const VS_3D = `#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D uH;
+uniform vec2 uTex;
+uniform int uGridW, uGridH;
+uniform mat4 uVP;
+uniform vec2 uSize;        // world size x, z (metres)
+uniform float uHeight;     // metres for height 1, incl. exaggeration
+out vec2 vS;
+out vec3 vW;
+float H(ivec2 p){ p = clamp(p, ivec2(0), ivec2(uTex) - 1); return texelFetch(uH, p, 0).r; }
+float Hs(vec2 s){ vec2 f = floor(s); vec2 t = s - f; ivec2 i = ivec2(f);
+  return mix(mix(H(i), H(i + ivec2(1,0)), t.x), mix(H(i + ivec2(0,1)), H(i + ivec2(1,1)), t.x), t.y); }
+void main(){
+  int ix = gl_VertexID % uGridW, iy = gl_VertexID / uGridW;
+  vec2 uv = vec2(ix, iy) / vec2(uGridW - 1, uGridH - 1);
+  vec2 s = uv * (uTex - 1.);
+  float h = Hs(s);
+  vec3 w = vec3((uv.x - .5) * uSize.x, h * uHeight, (uv.y - .5) * uSize.y);
+  vS = s; vW = w;
+  gl_Position = uVP * vec4(w, 1.);
+}`;
+
+export const FS_3D = `#version 300 es
+${COMMON}
+uniform sampler2D uAlbedo;
+uniform float uUseAlbedo;
+uniform int uMode;
+uniform vec3 uEye, uBg;
+uniform float uFogDist;
+in vec2 vS;
+in vec3 vW;
+out vec4 o;
+void main(){
+  float h = Hs(vS), shade;
+  vec2 g = grad(vS);
+  vec3 n = normalize(vec3(-g.x, 1., -g.y));
+  vec3 sun = normalize(vec3(uSun.x, uSun.z, uSun.y));
+  float diff = clamp(dot(n, sun), 0., 1.);
+  vec3 base;
+  if (uUseAlbedo > .5) {
+    vec3 a = texture(uAlbedo, (vS + .5) / uTex).rgb;
+    base = pow(a, vec3(2.2));
+  } else if (uMode == 1) {
+    float deg = degrees(atan(length(g)));
+    vec3 clay = vec3(.62, .58, .54);
+    base = mix(clay, vec3(.45, .43, .42), smoothstep(25., 50., deg));
+  } else {
+    base = pow(terrainColor(uMode, vS, h, shade), vec3(2.2));
+  }
+  float hemi = .5 + .5 * n.y;
+  vec3 lin = base * (diff * vec3(1., .96, .9) * 1.25 + mix(vec3(.10, .09, .08), vec3(.20, .24, .30), hemi));
+  vec3 c = toSRGB(lin);
+  c = overlays(c, vS, h);
+  float fog = clamp((length(vW - uEye) - uFogDist) / (uFogDist * 3.), 0., .85);
+  o = vec4(mix(c, uBg, fog), 1.);
+}`;
+
+export const VS_WATER = `#version 300 es
+precision highp float;
+uniform mat4 uVP;
+uniform vec2 uSize;
+uniform float uY;
+out vec3 vW;
+void main(){
+  vec2 c = vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1);
+  if (gl_VertexID >= 4) c = vec2(0.); // unused
+  vec3 w = vec3((c.x - .5) * uSize.x, uY, (c.y - .5) * uSize.y);
+  vW = w;
+  gl_Position = uVP * vec4(w, 1.);
+}`;
+export const FS_WATER = `#version 300 es
+precision highp float;
+uniform vec3 uEye;
+in vec3 vW;
+out vec4 o;
+void main(){
+  vec3 v = normalize(uEye - vW);
+  float fres = pow(1. - clamp(v.y, 0., 1.), 3.);
+  o = vec4(mix(vec3(.08, .24, .36), vec3(.55, .68, .78), fres), .55 + .35 * fres);
+}`;

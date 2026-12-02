@@ -1,0 +1,1216 @@
+import { Terrain, type Layer, type Rect } from './core/terrain';
+import { History, layerSnapshot, type Entry } from './core/history';
+import { Stroke, applyRamp, DEFAULT_BRUSH, falloff, type BrushSettings, type SculptTool } from './core/brush';
+import { TileRecorder } from './core/history';
+import { JobRunner, isCancel } from './core/jobs';
+import { DEFAULT_SURFACE, type SurfaceData, type SurfaceSettings } from './core/surface';
+import { smoothstep } from './core/noise';
+import { Renderer, DISPLAYS, type Display } from './render/renderer';
+import type { TerrainJob } from './workers/terrain.worker';
+import type { Platform, ProjectMeta } from './platform';
+import { saveProject, loadProject, metaOf, thumbnail, canvasBlob, type SavedView } from './project';
+import { icon } from './ui/icons';
+import { $, $$, esc, toast, popup } from './ui/dom';
+import { renderLayers, bindLayers, renderInspector, bindInspector, renderCtxbar, bindCtxbar } from './ui/panels';
+import { Library } from './ui/library';
+import { openNewTerrain, openImport, openExport, openProcess, openSettings, openResize, openShortcuts, quickExport, processOpen, cancelProcess } from './ui/dialogs';
+
+export type Workspace = 'sculpt' | 'surface';
+export type SurfaceTool = 'hand' | 'silt' | 'debris' | 'flow' | 'bare' | 'erase';
+export type Tool = 'hand' | SculptTool | SurfaceTool;
+
+interface ToolDef { id: Tool; key: string; label: string; icon: string; tip: string }
+
+export const SCULPT_TOOLS: ToolDef[] = [
+  { id: 'hand', key: 'H', label: 'Navigate', icon: 'hand', tip: 'Drag to pan (orbit in 3D)' },
+  { id: 'raise', key: 'B', label: 'Raise / lower', icon: 'raise', tip: 'Paint to raise, hold Alt to lower' },
+  { id: 'smooth', key: 'S', label: 'Smooth', icon: 'smooth', tip: 'Softens bumps and steps' },
+  { id: 'flatten', key: 'F', label: 'Flatten', icon: 'flatten', tip: 'Levels to the height under the first click · Alt+click picks a height' },
+  { id: 'terrace', key: 'T', label: 'Terrace', icon: 'terrace', tip: 'Cuts terraces into slopes' },
+  { id: 'noise', key: 'N', label: 'Noise', icon: 'noise', tip: 'Adds fractal detail · Alt subtracts' },
+  { id: 'erode', key: 'E', label: 'Erode', icon: 'erode', tip: 'Water erosion under the brush' },
+  { id: 'ramp', key: 'R', label: 'Ramp / road', icon: 'ramp', tip: 'Drag a straight ramp between two heights' },
+  { id: 'pick', key: 'I', label: 'Pick height', icon: 'pick', tip: 'Click to set the Flatten height' },
+];
+export const SURFACE_TOOLS: ToolDef[] = [
+  { id: 'hand', key: 'H', label: 'Navigate', icon: 'hand', tip: 'Drag to pan (orbit in 3D)' },
+  { id: 'silt', key: 'S', label: 'Silt', icon: 'silt', tip: 'Paint water-laid silt' },
+  { id: 'debris', key: 'D', label: 'Debris', icon: 'debris', tip: 'Paint debris / gravel' },
+  { id: 'flow', key: 'W', label: 'Flow', icon: 'flow', tip: 'Paint runoff channels' },
+  { id: 'bare', key: 'K', label: 'Bare rock', icon: 'bare', tip: 'Suppress the procedural layers' },
+  { id: 'erase', key: 'E', label: 'Erase paint', icon: 'eraser', tip: 'Remove painted surface' },
+];
+const TOOL_GROUPS: Record<Workspace, Tool[][]> = {
+  sculpt: [['hand'], ['raise', 'smooth', 'flatten', 'terrace'], ['noise', 'erode', 'ramp'], ['pick']],
+  surface: [['hand'], ['silt', 'debris', 'flow', 'bare'], ['erase']],
+};
+
+export const isMac = /Mac/.test(navigator.platform);
+export const MOD = isMac ? '⌘' : 'Ctrl';
+
+export function load<T>(k: string, d: T): T {
+  try {
+    const v = localStorage.getItem(`hmp.${k}`);
+    if (!v) return d;
+    const parsed = JSON.parse(v);
+    if (d && typeof d === 'object' && !Array.isArray(d) && parsed && typeof parsed === 'object') return { ...d, ...parsed };
+    return parsed;
+  } catch { return d; }
+}
+export function store(k: string, v: unknown) { try { localStorage.setItem(`hmp.${k}`, JSON.stringify(v)); } catch { /* storage unavailable */ } }
+
+export interface PaintBrush { size: number; hardness: number; flow: number }
+
+export class App {
+  t: Terrain | null = null;
+  r!: Renderer;
+  hist = new History();
+  ws: Workspace = load('ws', 'sculpt' as Workspace);
+  sculptTool: Tool = 'raise';
+  surfTool: Tool = 'silt';
+  brush: BrushSettings = { ...load('brush', DEFAULT_BRUSH), target: -1 };
+  paintBrush: PaintBrush = load('paintBrush', { size: 24, hardness: 0.3, flow: 0.6 });
+  S: SurfaceSettings = load('surface', DEFAULT_SURFACE);
+  surf = {
+    data: null as SurfaceData | null, stale: false, running: false, ms: 0,
+    P: null as Uint8ClampedArray | null, W: 0, H: 0, paintDirty: false,
+    windWanted: false, windRunning: false, refPixels: null as Uint8ClampedArray | null,
+  };
+  terrainJobs = new JobRunner<TerrainJob>(() => new Worker(new URL('./workers/terrain.worker.ts', import.meta.url), { type: 'module' }));
+  surfaceJobs = new JobRunner<any>(() => new Worker(new URL('./workers/surface.worker.ts', import.meta.url), { type: 'module' }));
+  projects: ProjectMeta[] = [];
+  library!: Library;
+  lastExport: any = load('lastExport', null);
+  pins = load<Record<string, boolean>>('pins', { side: true, history: false });
+  busy = false;
+
+  private saveTimer = 0;
+  private dirty = false;
+  private saving: Promise<void> | null = null;
+  private stroke: Stroke | null = null;
+  private paintStroke: { last: [number, number]; before: Uint8ClampedArray; dirty: Rect | null } | null = null;
+  private rampStart: [number, number] | null = null;
+  private drag: { kind: 'pan' | 'orbit'; x: number; y: number } | null = null;
+  private spaceDown = false;
+  private lastPointer: { x: number; y: number } | null = null;
+
+  constructor(public p: Platform) {}
+
+  get tool(): Tool { return this.ws === 'sculpt' ? this.sculptTool : this.surfTool; }
+  get tools(): ToolDef[] { return this.ws === 'sculpt' ? SCULPT_TOOLS : SURFACE_TOOLS; }
+
+  // ================================================================== startup
+  async start() {
+    const p = this.p;
+    document.body.classList.add(p.native ? 'native' : 'web');
+    if (isMac) document.body.classList.add('mac');
+    document.body.innerHTML = shell(this);
+    try {
+      this.r = new Renderer($('#canvas-host'));
+    } catch (e: any) {
+      $('#stage').innerHTML = `<div class="empty-state" style="display:grid"><div class="empty-card"><h1>Can't start the 3D renderer</h1><p>${esc(String(e.message || e))}</p></div></div>`;
+      return;
+    }
+    const v = load<Partial<SavedView>>('view', {});
+    this.applyView(v);
+    this.r.surface = this.S;
+    this.r.onDraw = () => this.updateZoomLabel();
+    this.hist.onChange = () => this.refreshChrome();
+
+    this.library = new Library(this);
+    bindLayers($('#layers'), this);
+    bindInspector($('#inspector'), this);
+    bindCtxbar($('#ctxbar'), this);
+    this.bindChrome();
+    this.bindCanvas();
+    this.bindKeys();
+    this.bindPanels();
+    this.bindDrop();
+    this.setWorkspace(this.ws, true);
+
+    this.projects = await p.listProjects().catch(() => []);
+    this.library.refresh();
+    const lastId = load<string | null>('lastProject', null);
+    if (lastId && this.projects.some(x => x.id === lastId)) await this.openProject(lastId);
+    this.refreshAll();
+    p.win.show();
+  }
+
+  // ================================================================== document
+  /** Replaces the current document. */
+  setTerrain(t: Terrain, opts: { surface?: SurfaceSettings; paint?: { P: Uint8ClampedArray; W: number; H: number } | null; view?: SavedView } = {}) {
+    this.t = t;
+    this.hist.clear();
+    if (opts.surface) { this.S = opts.surface; this.r.surface = this.S; }
+    this.surf.data = null; this.surf.stale = false;
+    this.surf.P = opts.paint?.P ?? null; this.surf.W = opts.paint?.W ?? 0; this.surf.H = opts.paint?.H ?? 0; this.surf.paintDirty = false;
+    this.r.setSurfaceData(null);
+    if (this.surf.P) this.r.setPaint(this.surf.P, this.surf.W, this.surf.H);
+    if (opts.view) this.applyView(opts.view);
+    [this.r.minH, this.r.maxH] = t.range();
+    try { this.r.setTerrain(t); } catch (e: any) { toast(e.message, 'err'); }
+    this.r.fit();
+    store('lastProject', t.id);
+    this.refreshAll();
+    if (this.ws === 'surface' || DISPLAYS.find(d => d.id === this.r.display)?.surface) void this.analyzeSurface();
+  }
+
+  newProject(t: Terrain) {
+    void this.flush();
+    this.setTerrain(t, { surface: this.S });
+    this.dirty = true;
+    void this.flush();
+  }
+
+  async openProject(id: string) {
+    if (this.t?.id === id) return;
+    await this.flush();
+    this.setBusy(true, 'Opening…');
+    try {
+      const r = await loadProject(this.p, id, f => this.progress('Opening', f));
+      if (!r) { toast('Project not found', 'err'); return; }
+      this.setTerrain(r.t, { surface: r.surface, paint: r.paint, view: r.view });
+    } catch (e: any) {
+      toast(`Could not open: ${e.message ?? e}`, 'err');
+    } finally { this.setBusy(false); }
+  }
+
+  async deleteProject(id: string) {
+    const m = this.projects.find(x => x.id === id);
+    if (!m || !confirm(`Delete "${m.title}"? This removes it from the library folder.`)) return;
+    await this.p.deleteProject(id);
+    this.projects = this.projects.filter(x => x.id !== id);
+    if (this.t?.id === id) { this.t = null; this.dirty = false; this.hist.clear(); this.r.t = null; this.r.draw(); }
+    this.library.refresh();
+    this.refreshAll();
+    toast('Deleted');
+  }
+
+  // ================================================================== change propagation
+  /** Full recomposite (layer list or properties changed). */
+  layersChanged(save = true) {
+    const t = this.t;
+    if (!t) return;
+    t.composite();
+    [this.r.minH, this.r.maxH] = t.range();
+    this.r.updateAll();
+    this.heightChanged();
+    this.refreshPanels();
+    if (save) this.scheduleSave();
+  }
+
+  regionChanged(r: Rect) {
+    const t = this.t;
+    if (!t) return;
+    t.composite(r);
+    this.r.updateRect(r);
+    this.heightChanged();
+  }
+
+  private heightChanged() {
+    if (this.surf.data && !this.surf.stale) { this.surf.stale = true; this.refreshSurfacePill(); }
+  }
+
+  pushLayerEdit(label: string, layer: Layer, before: Float32Array) {
+    this.hist.push(layerSnapshot(layer, before, label, () => this.layersChanged()));
+  }
+
+  /** Structural change with undo (add / delete / reorder / properties). */
+  pushOp(label: string, undo: () => void, redo: () => void, bytes = 0) {
+    const e: Entry = {
+      label, bytes,
+      undo: () => { undo(); this.layersChanged(); },
+      redo: () => { redo(); this.layersChanged(); },
+    };
+    this.hist.push(e);
+  }
+
+  /** Property change of a layer, with undo. */
+  setLayerProps(l: Layer, patch: Partial<Layer>, label = 'Layer change') {
+    const before: Partial<Layer> = {};
+    for (const k of Object.keys(patch) as (keyof Layer)[]) (before as any)[k] = l[k];
+    Object.assign(l, patch);
+    this.pushOp(label, () => Object.assign(l, before), () => Object.assign(l, patch));
+    this.layersChanged();
+  }
+
+  addLayer(o: Partial<Layer> & { name: string }, index?: number, label = 'New layer'): Layer | null {
+    const t = this.t;
+    if (!t) return null;
+    const idx = index ?? Math.min(t.layers.length, t.layers.findIndex(l => l.id === t.activeId) + 1 || t.layers.length);
+    const prevActive = t.activeId;
+    const l = t.addLayer(o, idx);
+    t.activeId = l.id;
+    this.pushOp(label,
+      () => { t.layers.splice(t.layers.indexOf(l), 1); t.activeId = prevActive; },
+      () => { t.layers.splice(idx, 0, l); t.activeId = l.id; },
+      l.data.byteLength);
+    this.layersChanged();
+    return l;
+  }
+
+  deleteLayer(l: Layer) {
+    const t = this.t;
+    if (!t) return;
+    if (t.layers.length <= 1) { toast('A terrain needs at least one layer', 'err'); return; }
+    const idx = t.layers.indexOf(l);
+    t.layers.splice(idx, 1);
+    const prevActive = t.activeId;
+    if (t.activeId === l.id) t.activeId = t.layers[Math.max(0, idx - 1)].id;
+    const nextActive = t.activeId;
+    this.pushOp('Delete layer',
+      () => { t.layers.splice(idx, 0, l); t.activeId = prevActive; l.version++; },
+      () => { t.layers.splice(t.layers.indexOf(l), 1); t.activeId = nextActive; },
+      l.data.byteLength);
+    this.layersChanged();
+  }
+
+  moveLayer(l: Layer, to: number) {
+    const t = this.t;
+    if (!t) return;
+    const from = t.layers.indexOf(l);
+    if (from === to || from < 0) return;
+    const doMove = (a: number, b: number) => { t.layers.splice(a, 1); t.layers.splice(b, 0, l); };
+    doMove(from, to);
+    this.pushOp('Reorder layers', () => doMove(to, from), () => doMove(from, to));
+    this.layersChanged();
+  }
+
+  duplicateLayer(l: Layer) {
+    const t = this.t!;
+    this.addLayer({ name: `${l.name} copy`, kind: l.kind, blend: l.blend, opacity: l.opacity, data: l.data.slice() }, t.layers.indexOf(l) + 1, 'Duplicate layer');
+  }
+
+  /** Merges a layer into the one below it; the result looks identical. */
+  mergeDown(l: Layer) {
+    const t = this.t!;
+    const idx = t.layers.indexOf(l);
+    if (idx <= 0) { toast('Nothing below to merge into', 'err'); return; }
+    const lower = t.layers[idx - 1];
+    const beforeLower = { data: lower.data, blend: lower.blend, opacity: lower.opacity, visible: lower.visible };
+    const B = t.compositeBelow(lower);
+    const apply = (base: Float32Array, layer: Layer, out: Float32Array) => {
+      const d = layer.data, a = layer.visible ? layer.opacity : 0;
+      for (let i = 0; i < out.length; i++) {
+        const c = base[i];
+        switch (layer.blend) {
+          case 'add': out[i] = c + d[i] * a; break;
+          case 'normal': out[i] = c + (d[i] - c) * a; break;
+          case 'max': out[i] = d[i] > c ? c + (d[i] - c) * a : c; break;
+          case 'min': out[i] = d[i] < c ? c + (d[i] - c) * a : c; break;
+        }
+      }
+    };
+    const mid = new Float32Array(t.n), fin = new Float32Array(t.n);
+    apply(B, lower, mid);
+    apply(mid, l, fin);
+    let data: Float32Array, blend = lower.blend, opacity = lower.opacity;
+    if (lower.blend === 'add' && lower.visible && lower.opacity > 0) {
+      data = new Float32Array(t.n);
+      for (let i = 0; i < t.n; i++) data[i] = (fin[i] - B[i]) / lower.opacity;
+    } else { data = fin; blend = 'normal'; opacity = 1; }
+    const afterLower = { data, blend, opacity, visible: true };
+    const prevActive = t.activeId;
+    const run = () => { Object.assign(lower, afterLower); lower.version++; t.layers.splice(t.layers.indexOf(l), 1); t.activeId = lower.id; };
+    run();
+    this.pushOp('Merge down',
+      () => { Object.assign(lower, beforeLower); lower.version++; t.layers.splice(idx, 0, l); t.activeId = prevActive; },
+      run, data.byteLength + l.data.byteLength);
+    this.layersChanged();
+  }
+
+  flattenAll() {
+    const t = this.t!;
+    if (t.layers.length === 1) return;
+    const before = t.layers.slice(), prevActive = t.activeId;
+    const base = t.addLayer({ name: 'Flattened', kind: 'base', blend: 'normal', data: t.comp.slice() }, 0);
+    t.layers = [base, t.addLayer({ name: 'Sculpt', kind: 'sculpt' }, 1)];
+    t.activeId = t.layers[1].id;
+    const after = t.layers.slice(), nextActive = t.activeId;
+    this.pushOp('Flatten layers', () => { t.layers = before.slice(); t.activeId = prevActive; }, () => { t.layers = after.slice(); t.activeId = nextActive; },
+      before.reduce((a, l) => a + l.data.byteLength, 0));
+    this.layersChanged();
+  }
+
+  undo() { if (this.stroke) return; if (processOpen()) { cancelProcess(); return; } const l = this.hist.undo(); if (l) toast(`Undo: ${l}`); }
+  redo() { if (this.stroke) return; if (processOpen()) cancelProcess(); const l = this.hist.redo(); if (l) toast(`Redo: ${l}`); }
+
+  // ================================================================== jobs
+  setBusy(on: boolean, label = '') {
+    this.busy = on;
+    const pill = $('#job');
+    pill.classList.toggle('show', on);
+    if (on) { $('#job-label').textContent = label; $('#job-bar').style.width = '2%'; }
+  }
+  progress(label: string, f: number) {
+    $('#job-label').textContent = `${label}…`;
+    $('#job-bar').style.width = `${Math.max(2, Math.min(100, f * 100))}%`;
+  }
+
+  async runTerrainJob(job: TerrainJob, label: string, transfer: Transferable[] = []): Promise<Float32Array | null> {
+    this.setBusy(true, label);
+    $('#job-cancel').onclick = () => this.terrainJobs.cancel();
+    try {
+      return await this.terrainJobs.run<Float32Array>(job, transfer, (l, f) => this.progress(l, f));
+    } catch (e) {
+      if (!isCancel(e)) toast(`${label} failed: ${(e as Error).message}`, 'err');
+      else toast('Cancelled');
+      return null;
+    } finally { this.setBusy(false); }
+  }
+
+  // ================================================================== surface
+  async analyzeSurface() {
+    const t = this.t;
+    if (!t || this.surf.running) return;
+    this.surf.running = true;
+    this.refreshSurfacePill();
+    const S = this.S;
+    const params = {
+      smooth: S.smooth, res: S.res, droplets: S.droplets, capacity: S.capacity, lifetime: S.lifetime, seed: S.seed,
+      convergence: S.convergence, cell: t.cell, range: t.heightRange, wind: this.windParams(),
+    };
+    const data = t.comp.slice();
+    const jobT = t;
+    this.setBusy(true, 'Analysing surface');
+    $('#job-cancel').onclick = () => this.surfaceJobs.cancel();
+    try {
+      const d = await this.surfaceJobs.run<SurfaceData>({ cmd: 'analyze', w: t.w, h: t.h, data, params }, [data.buffer], (l, f) => this.progress(l, f));
+      if (this.t !== jobT) return;
+      this.surf.data = d;
+      this.surf.stale = false;
+      this.surf.ms = d.ms;
+      if (!this.surf.P || this.surf.W !== d.W || this.surf.H !== d.H) {
+        if (this.surf.P) toast('Surface resolution changed – painted surface was reset');
+        this.surf.P = new Uint8ClampedArray(d.W * d.H * 4);
+        this.surf.W = d.W; this.surf.H = d.H;
+      }
+      this.r.setSurfaceData(d);
+      this.r.setPaint(this.surf.P, d.W, d.H);
+      this.refreshPanels();
+    } catch (e) {
+      if (!isCancel(e)) toast(`Surface analysis failed: ${(e as Error).message}`, 'err');
+    } finally {
+      this.surf.running = false;
+      this.setBusy(false);
+      this.refreshSurfacePill();
+      this.refreshPanels();
+      this.pumpWind();
+    }
+  }
+
+  windParams() { return { dir: this.S.windDir, life: this.S.windLife, steer: this.S.windSteer }; }
+  requestWind() { this.surf.windWanted = true; this.pumpWind(); }
+  private async pumpWind() {
+    if (!this.surf.data || this.surf.running || this.surf.windRunning || !this.surf.windWanted) return;
+    this.surf.windWanted = false;
+    this.surf.windRunning = true;
+    try {
+      const r = await this.surfaceJobs.run<{ C: Float32Array }>({ cmd: 'wind', params: this.windParams() });
+      this.r.setWind(r.C);
+    } catch { /* cancelled or no cache: ignore */ }
+    this.surf.windRunning = false;
+    this.pumpWind();
+  }
+
+  surfaceSettingChanged(kind: 'sim' | 'wind' | 'live') {
+    store('surface', this.S);
+    if (kind === 'wind') this.requestWind();
+    if (kind === 'sim') { this.surf.stale = true; this.refreshSurfacePill(); }
+    this.r.surfaceChanged();
+    this.scheduleSave();
+  }
+
+  refreshSurfacePill() {
+    const pill = $('#surface-pill');
+    const wantSurface = this.ws === 'surface' || !!DISPLAYS.find(d => d.id === this.r.display)?.surface;
+    const show = !!this.t && wantSurface && !this.surf.running && (!this.surf.data || this.surf.stale);
+    pill.classList.toggle('show', show);
+    $('#surface-pill-label').textContent = this.surf.data ? 'Terrain changed since the surface analysis' : 'Surface not analysed yet';
+    $('#surface-pill-btn').textContent = this.surf.data ? 'Update' : 'Analyse';
+  }
+
+  private paintStamp(cx: number, cy: number) {
+    const { W, H, P, data } = this.surf;
+    if (!P || !data) return;
+    const A = data.A, b = this.paintBrush, tool = this.surfTool;
+    const r = b.size;
+    const x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(W - 1, Math.ceil(cx + r));
+    const y0 = Math.max(0, Math.floor(cy - r)), y1 = Math.min(H - 1, Math.ceil(cy + r));
+    if (x1 < x0 || y1 < y0) return;
+    const op = b.flow * 0.4, cut = this.S.slopeCut / 90, aware = this.S.slopeAware && (tool === 'silt' || tool === 'debris');
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const f = falloff(Math.hypot(x + 0.5 - cx, y + 0.5 - cy) / r, b.hardness);
+      if (f <= 0) continue;
+      let a = f * op;
+      const i = (y * W + x) * 4;
+      if (aware) { const fm = 1 - smoothstep(cut - 0.04, cut + 0.04, A[i + 1]); a *= tool === 'silt' ? fm : 1 - fm; }
+      if (a <= 0) continue;
+      if (tool === 'erase') { for (let c = 0; c < 4; c++) P[i + c] = P[i + c] * (1 - a); }
+      else { const c = tool === 'silt' ? 0 : tool === 'debris' ? 1 : tool === 'flow' ? 2 : 3; P[i + c] = P[i + c] + Math.max(1, (255 - P[i + c]) * a); }
+    }
+    const s = this.paintStroke!;
+    const d = s.dirty;
+    s.dirty = d ? { x0: Math.min(d.x0, x0), y0: Math.min(d.y0, y0), x1: Math.max(d.x1, x1), y1: Math.max(d.y1, y1) } : { x0, y0, x1, y1 };
+  }
+
+  clearPaint() {
+    const s = this.surf;
+    if (!s.P) return;
+    const before = s.P.slice();
+    s.P.fill(0);
+    this.pushPaintUndo(before, 'Clear surface paint');
+    this.r.setPaint(s.P, s.W, s.H);
+  }
+
+  private pushPaintUndo(before: Uint8ClampedArray, label: string) {
+    const s = this.surf;
+    let other = before;
+    const swap = () => { const cur = s.P!.slice(); s.P!.set(other); other = cur; s.paintDirty = true; this.r.setPaint(s.P!, s.W, s.H); this.scheduleSave(); };
+    this.hist.push({ label, bytes: before.byteLength, undo: swap, redo: swap });
+    s.paintDirty = true;
+    this.scheduleSave();
+  }
+
+  // ================================================================== persistence
+  scheduleSave() {
+    if (!this.t) return;
+    this.dirty = true;
+    this.setSync('pending');
+    clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => void this.flush(), 1500);
+  }
+
+  async flush(): Promise<void> {
+    clearTimeout(this.saveTimer);
+    if (this.saving) await this.saving;
+    if (!this.dirty || !this.t || this.stroke) return;
+    this.dirty = false;
+    const t = this.t;
+    this.setSync('saving');
+    this.saving = (async () => {
+      try {
+        const thumb = await canvasBlob(thumbnail(t));
+        const paint = this.surf.P ? { P: this.surf.P, W: this.surf.W, H: this.surf.H, dirty: this.surf.paintDirty } : null;
+        await saveProject(this.p, t, this.S, this.viewState(), paint, thumb);
+        if (paint) this.surf.paintDirty = paint.dirty;
+        const meta = metaOf(t), i = this.projects.findIndex(x => x.id === t.id);
+        if (i >= 0) this.projects[i] = meta; else this.projects.unshift(meta);
+        this.projects.sort((a, b) => b.updated - a.updated);
+        this.library.thumbChanged(t.id);
+        this.library.refresh();
+        this.setSync('saved');
+      } catch (e: any) {
+        console.error(e);
+        this.dirty = true;
+        this.setSync('error');
+        toast(`Could not save: ${String(e?.message ?? e)}`, 'err');
+      }
+    })();
+    await this.saving;
+    this.saving = null;
+  }
+
+  setSync(s: 'pending' | 'saving' | 'saved' | 'error') {
+    const el = $('#sync-state');
+    if (!el) return;
+    el.textContent = s === 'error' ? 'Save failed' : s === 'saved' ? 'Saved' : s === 'saving' ? 'Saving…' : 'Edited';
+    $('#btn-library').classList.toggle('err', s === 'error');
+  }
+
+  viewState(): SavedView {
+    return { display: this.r.display, overlays: { ...this.r.overlays }, sun: { ...this.r.sun }, exaggeration: this.r.exaggeration };
+  }
+  applyView(v: Partial<SavedView>) {
+    if (v.display && DISPLAYS.some(d => d.id === v.display)) this.r.display = v.display as Display;
+    if (v.overlays) Object.assign(this.r.overlays, v.overlays);
+    if (v.sun) Object.assign(this.r.sun, v.sun);
+    if (v.exaggeration) this.r.exaggeration = v.exaggeration;
+    this.r.meshQuality = load('meshQuality', 1024);
+  }
+  viewChanged() { store('view', this.viewState()); this.r.draw(); this.refreshViewbar(); this.refreshSurfacePill(); this.scheduleSaveQuiet(); }
+  private scheduleSaveQuiet() { if (this.t) { this.dirty = true; clearTimeout(this.saveTimer); this.saveTimer = window.setTimeout(() => void this.flush(), 2500); } }
+
+  // ================================================================== UI refresh
+  refreshAll() { this.refreshPanels(); this.refreshChrome(); this.refreshTools(); this.refreshViewbar(); this.refreshSurfacePill(); }
+
+  refreshPanels() {
+    renderLayers($('#layers'), this);
+    renderInspector($('#inspector'), this);
+  }
+
+  refreshChrome() {
+    $<HTMLButtonElement>('#btn-undo').disabled = !this.hist.canUndo;
+    $<HTMLButtonElement>('#btn-redo').disabled = !this.hist.canRedo;
+    $('#btn-undo').title = this.hist.canUndo ? `Undo ${this.hist.nextUndo} (${MOD}+Z)` : `Undo (${MOD}+Z)`;
+    $('#btn-redo').title = this.hist.canRedo ? `Redo ${this.hist.nextRedo} (${MOD}+Shift+Z)` : `Redo (${MOD}+Shift+Z)`;
+    const empty = !this.t;
+    document.body.classList.toggle('is-empty', empty);
+    const ti = $<HTMLInputElement>('#doc-title');
+    if (document.activeElement !== ti) ti.value = this.t?.title ?? '';
+    $$<HTMLButtonElement>('[data-needs-doc]').forEach(b => (b.disabled = empty));
+  }
+
+  refreshTools() {
+    const rail = $('#rail-tools');
+    rail.innerHTML = TOOL_GROUPS[this.ws].map(g => `<div class="rail-group">${g.map(id => {
+      const td = this.tools.find(x => x.id === id)!;
+      return `<button data-tool="${td.id}" class="${this.tool === td.id ? 'on' : ''}" title="${td.label} (${td.key}) – ${td.tip}" aria-label="${td.label}">${icon(td.icon, 20)}<kbd>${td.key}</kbd></button>`;
+    }).join('')}</div>`).join('');
+    $$('.ws-seg button').forEach(b => b.classList.toggle('on', b.dataset.ws === this.ws));
+    renderCtxbar($('#ctxbar'), this);
+    $('#hint').innerHTML = this.hintFor();
+    this.r.canvas.style.cursor = this.tool === 'hand' ? 'grab' : 'crosshair';
+    this.updateBrushRing();
+  }
+
+  refreshViewbar() {
+    $$('.dim-seg button').forEach(b => b.classList.toggle('on', (b.dataset.dim === '3d') === this.r.is3D));
+    $('#display-label').textContent = DISPLAYS.find(d => d.id === this.r.display)!.label;
+  }
+
+  updateZoomLabel() {
+    const z = $('#zoom-val');
+    if (z) z.textContent = this.r.is3D ? '3D' : `${Math.round(this.r.view.zoom / (devicePixelRatio || 1) * 100)}%`;
+  }
+
+  hintFor(): string {
+    if (!this.t) return '';
+    const k = (s: string) => `<kbd>${s}</kbd>`;
+    const nav = this.r.is3D ? `${k('Space')}/middle-drag orbit · right-drag pan · wheel zoom` : `${k('Space')}-drag pan · wheel zoom`;
+    switch (this.tool) {
+      case 'hand': return this.r.is3D ? 'Drag to orbit · right-drag pan · wheel zoom' : 'Drag to pan · wheel zoom';
+      case 'raise': return `Paint to raise · ${k('Alt')} lowers · ${k('[')} ${k(']')} size · ${k('1')}–${k('0')} strength · ${nav}`;
+      case 'flatten': return `Levels to the height where you start · ${k('Alt')}+click picks a height · ${nav}`;
+      case 'noise': return `Paint fractal detail · ${k('Alt')} subtracts · ${nav}`;
+      case 'ramp': return `Drag from one end to the other – the ramp joins both heights · ${nav}`;
+      case 'pick': return `Click to pick the Flatten height · ${nav}`;
+      case 'erode': return `Paint to erode with water · ${nav}`;
+      case 'silt': case 'debris': case 'flow': case 'bare': case 'erase':
+        return `Paint the surface · ${k('[')} ${k(']')} size · ${nav}`;
+      default: return `${k('[')} ${k(']')} size · ${k('1')}–${k('0')} strength · ${nav}`;
+    }
+  }
+
+  setTool(id: Tool) {
+    if (this.ws === 'sculpt') this.sculptTool = id; else this.surfTool = id;
+    this.refreshTools();
+  }
+
+  setWorkspace(ws: Workspace, initial = false) {
+    this.ws = ws;
+    store('ws', ws);
+    document.body.dataset.ws = ws;
+    if (!initial && this.t) {
+      if (ws === 'surface' && !DISPLAYS.find(d => d.id === this.r.display)?.surface) this.setDisplay('albedo');
+      if (ws === 'sculpt' && DISPLAYS.find(d => d.id === this.r.display)?.surface) this.setDisplay('shaded');
+    }
+    this.refreshTools();
+    this.refreshPanels();
+    this.refreshSurfacePill();
+    if (ws === 'surface' && this.t && !this.surf.data && !this.surf.running && !initial) void this.analyzeSurface();
+  }
+
+  setDisplay(d: Display) {
+    this.r.display = d;
+    this.viewChanged();
+    if (DISPLAYS.find(x => x.id === d)?.surface && this.t && !this.surf.data && !this.surf.running) void this.analyzeSurface();
+  }
+
+  set3D(on: boolean) {
+    if (this.r.is3D === on) return;
+    this.r.is3D = on;
+    if (on && this.t && this.r.cam.dist <= 1) this.r.fit();
+    this.refreshViewbar();
+    this.refreshTools();
+    this.r.draw();
+  }
+
+  // ================================================================== brush ring / readout
+  private updateBrushRing(e?: { clientX: number; clientY: number }, picked?: [number, number] | null) {
+    const r = this.r, t = this.t;
+    if (e) this.lastPointer = { x: e.clientX, y: e.clientY };
+    const lp = this.lastPointer;
+    if (!t || !lp || this.tool === 'hand' || this.drag) { r.brush.on = false; r.draw(); return; }
+    const s = picked !== undefined ? picked : r.pick(lp.x, lp.y);
+    if (!s) { r.brush.on = false; r.draw(); this.readout(null); return; }
+    let rad = this.ws === 'sculpt' ? this.brush.size : this.paintBrush.size * (t.w / Math.max(1, this.surf.W || t.w));
+    if (this.tool === 'pick') rad = 0;
+    r.brush = { x: s[0], y: s[1], r: rad, on: true };
+    r.draw();
+    this.readout(s);
+  }
+
+  private readout(s: [number, number] | null) {
+    const el = $('#readout'), t = this.t;
+    if (!t || !s || s[0] < -0.5 || s[1] < -0.5 || s[0] > t.w - 0.5 || s[1] > t.h - 0.5) { el.textContent = ''; return; }
+    const h = t.sample(s[0], s[1]) * t.heightRange, sl = t.slopeAt(s[0], s[1]);
+    el.textContent = `${Math.round(s[0])}, ${Math.round(s[1])}  ·  ${h.toFixed(1)} m  ·  ${sl.toFixed(1)}°`;
+  }
+
+  // ================================================================== canvas interaction
+  private bindCanvas() {
+    const c = this.r.canvas, r = this.r;
+    c.addEventListener('contextmenu', e => e.preventDefault());
+    c.addEventListener('pointerdown', e => {
+      if (!this.t) return;
+      c.focus();
+      c.setPointerCapture(e.pointerId);
+      const hand = this.tool === 'hand';
+      if (e.button === 2 || (e.button === 1 && !r.is3D) || (e.button === 0 && (this.spaceDown || hand) && !r.is3D) || (e.button === 0 && this.spaceDown && e.shiftKey)) {
+        this.drag = { kind: 'pan', x: e.clientX, y: e.clientY };
+      } else if (r.is3D && (e.button === 1 || (e.button === 0 && (this.spaceDown || hand)))) {
+        this.drag = { kind: 'orbit', x: e.clientX, y: e.clientY };
+      } else if (e.button === 0 && !this.busy) {
+        this.beginStroke(e);
+      }
+      if (this.drag) { c.style.cursor = 'grabbing'; r.brush.on = false; r.draw(); }
+    });
+    c.addEventListener('pointermove', e => {
+      if (!this.t) return;
+      if (this.drag) {
+        const dx = e.clientX - this.drag.x, dy = e.clientY - this.drag.y;
+        this.drag.x = e.clientX; this.drag.y = e.clientY;
+        if (this.drag.kind === 'pan') r.pan(dx, dy); else r.orbit(dx, dy);
+        return;
+      }
+      // 2D: use every coalesced event for smooth strokes; 3D: one ray per move is plenty
+      const evs = (this.stroke || this.paintStroke || this.rampStart) && !r.is3D && e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+      if (evs.length > 1) for (const ev of evs) this.moveStroke(ev, r.pick(ev.clientX, ev.clientY));
+      const s = r.pick(e.clientX, e.clientY);
+      if (evs.length <= 1) this.moveStroke(e, s);
+      this.updateBrushRing(e, s);
+    });
+    const end = (e: PointerEvent) => {
+      if (this.drag) { this.drag = null; c.style.cursor = this.tool === 'hand' ? 'grab' : 'crosshair'; this.updateBrushRing(e); return; }
+      this.endStroke(e);
+    };
+    c.addEventListener('pointerup', end);
+    c.addEventListener('pointercancel', end);
+    c.addEventListener('pointerleave', () => { if (!this.stroke && !this.paintStroke) { r.brush.on = false; r.draw(); this.readout(null); } });
+    c.addEventListener('wheel', e => {
+      if (!this.t) return;
+      e.preventDefault();
+      if (e.altKey && this.tool !== 'hand') {
+        // Alt+wheel resizes the brush
+        const f = Math.exp(-e.deltaY * 0.002);
+        if (this.ws === 'sculpt') this.brush.size = Math.min(1000, Math.max(1, this.brush.size * f));
+        else this.paintBrush.size = Math.min(400, Math.max(1, this.paintBrush.size * f));
+        this.brushChanged();
+        return;
+      }
+      r.zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015));
+      this.updateBrushRing(e);
+    }, { passive: false });
+  }
+
+  private beginStroke(e: PointerEvent) {
+    const t = this.t!, s = this.r.pick(e.clientX, e.clientY);
+    if (!s) return;
+    if (this.ws === 'surface') {
+      if (!this.surf.data || !this.surf.P) { toast('Analyse the surface first'); return; }
+      const k = this.surf.W / t.w;
+      this.paintStroke = { last: [(s[0] + 0.5) * k, (s[1] + 0.5) * k], before: this.surf.P.slice(), dirty: null };
+      this.paintStamp(this.paintStroke.last[0], this.paintStroke.last[1]);
+      this.flushPaint();
+      return;
+    }
+    const tool = this.tool as SculptTool;
+    if (tool === 'pick' || (tool === 'flatten' && e.altKey)) {
+      this.brush.target = t.sample(s[0], s[1]);
+      toast(`Flatten height: ${(this.brush.target * t.heightRange).toFixed(1)} m`);
+      if (tool === 'pick') this.setTool('flatten'); else renderCtxbar($('#ctxbar'), this);
+      return;
+    }
+    const layer = t.active;
+    if (!layer) return;
+    if (layer.locked) { toast(`"${layer.name}" is locked`, 'err'); return; }
+    if (!layer.visible) { toast(`"${layer.name}" is hidden – show it to sculpt`, 'err'); return; }
+    if (tool === 'ramp') { this.rampStart = s; this.r.ramp = [s[0], s[1], s[0], s[1]]; this.r.draw(); return; }
+    this.stroke = new Stroke(t, layer, tool, this.brush, e.altKey, s);
+    const d = this.stroke.to(s[0], s[1], e.pointerType === 'pen' ? e.pressure : 1);
+    if (d) this.regionChanged(d);
+  }
+
+  private moveStroke(e: PointerEvent, s: [number, number] | null) {
+    if (!this.t) return;
+    if (this.paintStroke) {
+      if (!s) return;
+      const k = this.surf.W / this.t.w, p: [number, number] = [(s[0] + 0.5) * k, (s[1] + 0.5) * k];
+      const ps = this.paintStroke, dx = p[0] - ps.last[0], dy = p[1] - ps.last[1], dist = Math.hypot(dx, dy), sp = Math.max(1, this.paintBrush.size * 0.25);
+      if (dist >= sp) {
+        const n = Math.floor(dist / sp);
+        for (let i = 1; i <= n; i++) this.paintStamp(ps.last[0] + (dx * i * sp) / dist, ps.last[1] + (dy * i * sp) / dist);
+        ps.last = [ps.last[0] + (dx * n * sp) / dist, ps.last[1] + (dy * n * sp) / dist];
+        this.flushPaint();
+      }
+      return;
+    }
+    if (this.rampStart) {
+      if (s) { this.r.ramp = [this.rampStart[0], this.rampStart[1], s[0], s[1]]; this.r.draw(); }
+      return;
+    }
+    if (!this.stroke || !s) return;
+    const d = this.stroke.to(s[0], s[1], e.pointerType === 'pen' ? e.pressure : 1);
+    if (d) this.regionChanged(d);
+  }
+
+  private flushPaint() {
+    const ps = this.paintStroke;
+    if (!ps?.dirty || !this.surf.P) return;
+    this.r.setPaint(this.surf.P, this.surf.W, this.surf.H, ps.dirty);
+    ps.dirty = null;
+  }
+
+  private endStroke(e: PointerEvent) {
+    const t = this.t;
+    if (!t) return;
+    if (this.paintStroke) {
+      this.pushPaintUndo(this.paintStroke.before, 'Surface paint');
+      this.paintStroke = null;
+      return;
+    }
+    if (this.rampStart) {
+      const a = this.rampStart, b = this.r.pick(e.clientX, e.clientY) ?? [this.r.ramp![2], this.r.ramp![3]] as [number, number];
+      this.rampStart = null;
+      this.r.ramp = null;
+      const layer = t.active!;
+      if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 1) { this.r.draw(); return; }
+      const rec = new TileRecorder(layer, t.w, t.h);
+      const d = applyRamp(t, layer, a, b, this.brush, rec);
+      if (d) {
+        layer.version++;
+        this.regionChanged(d);
+        this.hist.push(rec.finish('Ramp', (_l, r) => { this.regionChanged(r); this.scheduleSave(); }));
+        this.scheduleSave();
+      }
+      return;
+    }
+    const st = this.stroke;
+    if (!st) return;
+    this.stroke = null;
+    if (st.rec.empty) return;
+    st.layer.version++;
+    [this.r.minH, this.r.maxH] = t.range();
+    const label = this.tools.find(x => x.id === st.tool)?.label ?? 'Sculpt';
+    this.hist.push(st.rec.finish(label, (_l, r) => { this.regionChanged(r); this.scheduleSave(); }));
+    this.scheduleSave();
+  }
+
+  brushChanged() {
+    store('brush', this.brush);
+    store('paintBrush', this.paintBrush);
+    renderCtxbar($('#ctxbar'), this);
+    this.updateBrushRing();
+  }
+
+  // ================================================================== chrome
+  private bindChrome() {
+    const p = this.p;
+    $('#rail-tools').addEventListener('click', e => {
+      const b = (e.target as HTMLElement).closest('[data-tool]') as HTMLElement | null;
+      if (b) this.setTool(b.dataset.tool as Tool);
+    });
+    $$('.ws-seg button').forEach(b => b.addEventListener('click', () => this.setWorkspace(b.dataset.ws as Workspace)));
+    $$('.dim-seg button').forEach(b => b.addEventListener('click', () => this.set3D(b.dataset.dim === '3d')));
+    $('#btn-undo').addEventListener('click', () => this.undo());
+    $('#btn-redo').addEventListener('click', () => this.redo());
+    $('#btn-new').addEventListener('click', () => openNewTerrain(this));
+    $('#empty-new').addEventListener('click', () => openNewTerrain(this));
+    $('#empty-import').addEventListener('click', () => void openImport(this));
+    $('#btn-new-menu').addEventListener('click', e => {
+      const m = $('#new-menu');
+      m.innerHTML = `
+        <button class="menu-item" data-act="new">${icon('mountain', 16)}<span>New terrain…</span><kbd>${MOD}+N</kbd></button>
+        <button class="menu-item" data-act="import">${icon('import', 16)}<span>Open heightmap…</span><kbd>${MOD}+O</kbd></button>
+        <div class="menu-sep"></div>
+        <button class="menu-item" data-act="genlayer" ${this.t ? '' : 'disabled'}>${icon('plus', 16)}<span>Add generated layer…</span></button>
+        <button class="menu-item" data-act="importlayer" ${this.t ? '' : 'disabled'}>${icon('image', 16)}<span>Import heightmap as layer…</span></button>`;
+      popup(m, e.currentTarget as HTMLElement);
+      m.onclick = ev => {
+        const a = (ev.target as HTMLElement).closest('[data-act]') as HTMLElement | null;
+        if (!a) return;
+        m.classList.remove('open');
+        if (a.dataset.act === 'new') openNewTerrain(this);
+        if (a.dataset.act === 'import') void openImport(this);
+        if (a.dataset.act === 'genlayer') openNewTerrain(this, true);
+        if (a.dataset.act === 'importlayer') void openImport(this, true);
+      };
+    });
+    $('#btn-process').addEventListener('click', e => {
+      if (!this.t) return;
+      const m = $('#process-menu');
+      const it = (id: string, ic: string, label: string, sub = '') => `<button class="menu-item" data-act="${id}">${icon(ic, 16)}<span>${label}${sub ? `<small>${sub}</small>` : ''}</span></button>`;
+      m.innerHTML = `<div class="menu-label">Erosion</div>
+        ${it('hydraulic', 'erode', 'Hydraulic erosion…', 'Rain carves channels and fans')}
+        ${it('thermal', 'mountain', 'Thermal erosion…', 'Scree slides to the angle of repose')}
+        <div class="menu-label">Shape</div>
+        ${it('smooth', 'smooth', 'Smooth…')}
+        ${it('terrace', 'terrace', 'Terraces…')}
+        ${it('noise', 'noise', 'Add noise…')}
+        ${it('falloff', 'map', 'Edge falloff / island…')}
+        ${it('levels', 'sun', 'Levels…')}
+        ${it('normalize', 'fit', 'Normalise (stretch to full range)')}
+        ${it('invert', 'swap', 'Invert')}
+        <div class="menu-sep"></div>
+        ${it('resize', 'fullscreen', 'Resize terrain…')}`;
+      popup(m, e.currentTarget as HTMLElement);
+      m.onclick = ev => {
+        const a = (ev.target as HTMLElement).closest('[data-act]') as HTMLElement | null;
+        if (!a) return;
+        m.classList.remove('open');
+        if (a.dataset.act === 'resize') openResize(this);
+        else openProcess(this, a.dataset.act as any);
+      };
+    });
+    $('#btn-export').addEventListener('click', () => this.t && openExport(this));
+    $('#btn-export-menu').addEventListener('click', e => {
+      if (!this.t) return;
+      const m = $('#export-menu');
+      m.innerHTML = `
+        <button class="menu-item" data-act="quick" ${this.lastExport ? '' : 'disabled'}>${icon('export', 16)}<span>Repeat last export${this.lastExport ? `<small>${esc(this.lastExport.summary || '')}</small>` : ''}</span><kbd>${MOD}+⇧+E</kbd></button>
+        <button class="menu-item" data-act="dialog">${icon('settings', 16)}<span>Export…</span><kbd>${MOD}+E</kbd></button>
+        <div class="menu-sep"></div>
+        <button class="menu-item" data-act="folder">${icon('folder', 16)}<span>Export folder…<small>${p.hasExportFolder() ? 'Chosen' : 'Ask on export'}</small></span></button>`;
+      popup(m, e.currentTarget as HTMLElement);
+      m.onclick = async ev => {
+        const a = (ev.target as HTMLElement).closest('[data-act]') as HTMLElement | null;
+        if (!a) return;
+        m.classList.remove('open');
+        if (a.dataset.act === 'quick') void quickExport(this);
+        if (a.dataset.act === 'dialog') openExport(this);
+        if (a.dataset.act === 'folder') { const f = await p.pickExportFolder(); if (f) toast(`Exports go to ${f}`); }
+      };
+    });
+    $('#btn-library').addEventListener('click', () => this.library.showGallery(true));
+    $('#btn-settings').addEventListener('click', () => openSettings(this));
+    $('#btn-help').addEventListener('click', () => openShortcuts());
+    $('#btn-layers').addEventListener('click', () => this.togglePin('side'));
+    $('#surface-pill-btn').addEventListener('click', () => void this.analyzeSurface());
+
+    const ti = $<HTMLInputElement>('#doc-title');
+    ti.addEventListener('change', () => {
+      if (!this.t) return;
+      this.t.title = ti.value.trim() || 'Untitled terrain';
+      this.scheduleSave();
+    });
+    ti.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === 'Escape') ti.blur(); e.stopPropagation(); });
+
+    // view bar
+    $('#zoom-in').addEventListener('click', () => { const c = this.r.canvas.getBoundingClientRect(); this.r.zoomAt(c.left + c.width / 2, c.top + c.height / 2, 1.25); });
+    $('#zoom-out').addEventListener('click', () => { const c = this.r.canvas.getBoundingClientRect(); this.r.zoomAt(c.left + c.width / 2, c.top + c.height / 2, 0.8); });
+    $('#zoom-fit').addEventListener('click', () => this.r.fit());
+    $('#zoom-val').addEventListener('click', () => this.r.fit());
+    $('#btn-display').addEventListener('click', e => {
+      const m = $('#display-menu');
+      m.innerHTML = `<div class="menu-label">Terrain</div>` + DISPLAYS.filter(d => !d.surface).map((d, i) =>
+        `<button class="menu-item${this.r.display === d.id ? ' on' : ''}" data-d="${d.id}">${icon(d.id === this.r.display ? 'check' : 'blank', 16)}<span>${d.label}</span><kbd>⇧${i + 1}</kbd></button>`).join('')
+        + `<div class="menu-label">Surface</div>` + DISPLAYS.filter(d => d.surface).map((d, i) =>
+        `<button class="menu-item${this.r.display === d.id ? ' on' : ''}" data-d="${d.id}">${icon(d.id === this.r.display ? 'check' : 'blank', 16)}<span>${d.label}</span><kbd>⇧${i + 5}</kbd></button>`).join('');
+      popup(m, e.currentTarget as HTMLElement);
+      m.onclick = ev => {
+        const a = (ev.target as HTMLElement).closest('[data-d]') as HTMLElement | null;
+        if (!a) return;
+        m.classList.remove('open');
+        this.setDisplay(a.dataset.d as Display);
+      };
+    });
+    $('#btn-overlays').addEventListener('click', e => this.openOverlays(e.currentTarget as HTMLElement));
+
+    // window controls
+    $('#win-min').addEventListener('click', () => p.win.minimize());
+    $('#win-max').addEventListener('click', () => p.win.toggleMaximize());
+    $('#win-close').addEventListener('click', async () => { await this.flush(); p.win.close(); });
+    $('.topbar').addEventListener('dblclick', e => { if ((e.target as HTMLElement).hasAttribute('data-tauri-drag-region')) p.win.toggleMaximize(); });
+    window.addEventListener('blur', () => void this.flush());
+    document.addEventListener('visibilitychange', () => { if (document.hidden) void this.flush(); });
+    window.addEventListener('beforeunload', () => void this.flush());
+  }
+
+  private openOverlays(anchor: HTMLElement) {
+    const m = $('#overlay-menu'), r = this.r, o = r.overlays, t = this.t;
+    const hr = t?.heightRange ?? 512;
+    m.innerHTML = `
+      <div class="menu-label">Overlays</div>
+      <label class="menu-check"><input type="checkbox" data-k="contours" ${o.contours > 0 ? 'checked' : ''}>${icon('contour', 16)}<span>Contour lines</span>
+        <select data-k="contourStep">${[1, 2, 5, 10, 20, 25, 50, 100].map(v => `<option value="${v}" ${(o.contours || 10) === v ? 'selected' : ''}>${v} m</option>`).join('')}</select></label>
+      <label class="menu-check"><input type="checkbox" data-k="water" ${o.water ? 'checked' : ''}>${icon('water', 16)}<span>Water plane</span></label>
+      <div class="menu-slider"><span>Water level</span><input type="range" min="0" max="1" step="0.001" value="${o.waterLevel}" data-k="waterLevel"><output>${(o.waterLevel * hr).toFixed(0)} m</output></div>
+      <label class="menu-check"><input type="checkbox" data-k="clip" ${o.clip ? 'checked' : ''}>${icon('info', 16)}<span>Highlight clipped heights</span></label>
+      <div class="menu-sep"></div>
+      <div class="menu-label">Light & 3D</div>
+      <div class="menu-slider"><span>Sun direction</span><input type="range" min="0" max="360" step="1" value="${r.sun.azimuth}" data-k="az"><output>${r.sun.azimuth}°</output></div>
+      <div class="menu-slider"><span>Sun height</span><input type="range" min="5" max="90" step="1" value="${r.sun.elevation}" data-k="el"><output>${r.sun.elevation}°</output></div>
+      <div class="menu-slider"><span>3D height ×</span><input type="range" min="0.25" max="5" step="0.05" value="${r.exaggeration}" data-k="ex"><output>${r.exaggeration.toFixed(2)}</output></div>`;
+    popup(m, anchor);
+    m.oninput = m.onchange = ev => {
+      const el = ev.target as HTMLInputElement, k = el.dataset.k, out = el.parentElement?.querySelector('output');
+      if (k === 'contours') o.contours = el.checked ? Number((m.querySelector('[data-k=contourStep]') as HTMLSelectElement).value) : 0;
+      if (k === 'contourStep') { o.contours = Number(el.value); (m.querySelector('[data-k=contours]') as HTMLInputElement).checked = true; }
+      if (k === 'water') o.water = el.checked;
+      if (k === 'waterLevel') { o.waterLevel = Number(el.value); if (out) out.textContent = `${(o.waterLevel * hr).toFixed(0)} m`; if (!o.water) { o.water = true; (m.querySelector('[data-k=water]') as HTMLInputElement).checked = true; } }
+      if (k === 'clip') o.clip = el.checked;
+      if (k === 'az') { r.sun.azimuth = Number(el.value); if (out) out.textContent = `${el.value}°`; }
+      if (k === 'el') { r.sun.elevation = Number(el.value); if (out) out.textContent = `${el.value}°`; }
+      if (k === 'ex') { r.exaggeration = Number(el.value); if (out) out.textContent = r.exaggeration.toFixed(2); }
+      this.viewChanged();
+    };
+  }
+
+  // ================================================================== keyboard
+  private bindKeys() {
+    window.addEventListener('keydown', e => {
+      const tgt = e.target as HTMLElement;
+      const typing = tgt.matches('input:not([type=range]):not([type=checkbox]):not([type=color]), textarea, select');
+      if (e.key === 'Escape') {
+        if (document.querySelector('.overlay-modal.open')) return; // modal handles it
+        if (document.body.classList.contains('show-gallery')) { this.library.showGallery(false); return; }
+      }
+      if (typing) return;
+      const mod = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
+      if (e.code === 'Space') { this.spaceDown = true; if (tgt === document.body || tgt === this.r.canvas) e.preventDefault(); return; }
+      if (e.key === 'Alt') e.preventDefault(); // keep Alt from focusing the menu bar while sculpting
+      if (document.querySelector('.overlay-modal.open')) return;
+      if (mod) {
+        if (k === 'z' && !e.shiftKey) { e.preventDefault(); this.undo(); }
+        else if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); this.redo(); }
+        else if (k === 'n' && e.shiftKey) { e.preventDefault(); if (this.t) this.addLayer({ name: 'Sculpt', kind: 'sculpt' }); }
+        else if (k === 'n') { e.preventDefault(); openNewTerrain(this); }
+        else if (k === 'o') { e.preventDefault(); void openImport(this); }
+        else if (k === 'e' && e.shiftKey) { e.preventDefault(); void quickExport(this); }
+        else if (k === 'e') { e.preventDefault(); if (this.t) openExport(this); }
+        else if (k === 's') { e.preventDefault(); void this.flush().then(() => toast('Saved to the library')); }
+        else if (k === 'j') { e.preventDefault(); if (this.t?.active) this.duplicateLayer(this.t.active); }
+        else if (k === 'h') { e.preventDefault(); this.library.showGallery(!document.body.classList.contains('show-gallery')); }
+        else if (k === '0') { e.preventDefault(); this.r.fit(); }
+        else if (k === '1') { e.preventDefault(); this.zoom100(); }
+        else if (k === '=' || k === '+') { e.preventDefault(); $('#zoom-in').click(); }
+        else if (k === '-') { e.preventDefault(); $('#zoom-out').click(); }
+        return;
+      }
+      if (e.shiftKey && /^Digit[1-9]$/.test(e.code)) {
+        const d = DISPLAYS[Number(e.code.slice(5)) - 1];
+        if (d) this.setDisplay(d.id);
+        return;
+      }
+      if (e.key === 'Tab') { e.preventDefault(); this.toggleFocusMode(); return; }
+      if (e.key === '`' || e.code === 'Backquote') { this.set3D(!this.r.is3D); return; }
+      if (e.key === '[' || e.key === ']' || e.code === 'BracketLeft' || e.code === 'BracketRight') {
+        const up = e.key === ']' || e.code === 'BracketRight';
+        if (e.shiftKey) {
+          if (this.ws === 'sculpt') this.brush.hardness = Math.min(1, Math.max(0, this.brush.hardness + (up ? 0.1 : -0.1)));
+          else this.paintBrush.hardness = Math.min(0.95, Math.max(0, this.paintBrush.hardness + (up ? 0.1 : -0.1)));
+        } else {
+          const f = up ? 1.2 : 1 / 1.2;
+          if (this.ws === 'sculpt') this.brush.size = Math.min(1000, Math.max(1, Math.round(this.brush.size * f) || 1));
+          else this.paintBrush.size = Math.min(400, Math.max(1, Math.round(this.paintBrush.size * f) || 1));
+        }
+        this.brushChanged();
+        return;
+      }
+      if (/^Digit[0-9]$/.test(e.code)) {
+        const n = Number(e.code.slice(5)), v = n === 0 ? 1 : n / 10;
+        if (this.ws === 'sculpt') this.brush.strength = v; else this.paintBrush.flow = v;
+        this.brushChanged();
+        toast(`${this.ws === 'sculpt' ? 'Strength' : 'Flow'} ${Math.round(v * 100)}%`);
+        return;
+      }
+      const td = this.tools.find(x => x.key.toLowerCase() === k);
+      if (td) { this.setTool(td.id); return; }
+      if (k === 'f' && this.ws === 'surface') { this.r.fit(); return; }
+    });
+    window.addEventListener('keyup', e => { if (e.code === 'Space') this.spaceDown = false; });
+    window.addEventListener('blur', () => { this.spaceDown = false; });
+  }
+
+  private zoom100() {
+    const r = this.r, c = r.canvas.getBoundingClientRect();
+    r.zoomAt(c.left + c.width / 2, c.top + c.height / 2, (devicePixelRatio || 1) / r.view.zoom);
+  }
+
+  // ================================================================== panels
+  private bindPanels() {
+    const side = $('#side'), hist = $('#history'), stage = $('#stage');
+    this.applyPins();
+    $$('.pin').forEach(b => b.addEventListener('click', () => this.togglePin(b.dataset.pin!)));
+    for (const [panel, edge] of [[side, 'right'], [hist, 'bottom']] as const) {
+      let tm = 0;
+      const show = () => { clearTimeout(tm); panel.classList.add('reveal'); };
+      const hide = () => {
+        clearTimeout(tm);
+        tm = window.setTimeout(() => {
+          if (panel.contains(document.activeElement) || panel.matches(':hover') || document.querySelector('.menu.open')) return;
+          panel.classList.remove('reveal');
+        }, 380);
+      };
+      document.addEventListener('mousemove', e => {
+        if (panel.classList.contains('pinned') || document.body.classList.contains('show-gallery') || this.stroke || this.paintStroke || this.drag) return;
+        const r = stage.getBoundingClientRect();
+        const near = edge === 'right' ? e.clientX >= r.right - 18 && e.clientY > r.top && e.clientY < r.bottom : e.clientY >= window.innerHeight - 18;
+        if (near) show();
+      });
+      panel.addEventListener('mouseenter', show);
+      panel.addEventListener('mouseleave', hide);
+      panel.addEventListener('focusout', hide);
+    }
+  }
+
+  applyPins() {
+    const zen = document.body.classList.contains('zen');
+    $('#side').classList.toggle('pinned', !!this.pins.side && !zen);
+    $('#history').classList.toggle('pinned', !!this.pins.history && !zen);
+    $('#btn-layers').classList.toggle('on', !!this.pins.side);
+    $$('.pin').forEach(b => b.classList.toggle('on', !!this.pins[b.dataset.pin!]));
+  }
+
+  togglePin(key: string) {
+    this.pins[key] = !this.pins[key];
+    store('pins', this.pins);
+    $(key === 'side' ? '#side' : '#history').classList.remove('reveal');
+    this.applyPins();
+  }
+
+  toggleFocusMode() {
+    const on = document.body.classList.toggle('zen');
+    this.applyPins();
+    toast(on ? 'Focus mode – move to an edge to show panels · Tab to exit' : 'Focus mode off');
+  }
+
+  // ================================================================== drag & drop
+  private bindDrop() {
+    const stage = $('#stage');
+    stage.addEventListener('dragover', e => { e.preventDefault(); stage.classList.add('drop'); });
+    stage.addEventListener('dragleave', () => stage.classList.remove('drop'));
+    stage.addEventListener('drop', async e => {
+      e.preventDefault();
+      stage.classList.remove('drop');
+      const f = e.dataTransfer?.files[0];
+      if (f) void openImport(this, false, { name: f.name, bytes: await f.arrayBuffer() });
+    });
+  }
+}
+
+export async function startApp(p: Platform) {
+  const app = new App(p);
+  (window as any).__app = app; // for debugging and automated tests
+  await app.start();
+}
+
+// ==================================================================== shell
+function shell(app: App): string {
+  const p = app.p;
+  const tb = (id: string, ic: string, label: string, tip: string, cls = '', attrs = '') =>
+    `<button class="tb ${cls}" id="${id}" title="${tip}" ${attrs}>${icon(ic, 20)}<span>${label}</span></button>`;
+  return `
+  <div class="app">
+    <header class="topbar" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region><span class="logo">${icon('mountain', 18)}</span><b>Heightmap Painter</b></div>
+      <div class="group">
+        <div class="split">
+          ${tb('btn-new', 'plus', 'New', `New terrain (${MOD}+N)`, 'accent')}
+          <button class="tb caret" id="btn-new-menu" title="New, open and import">${icon('chevronDown', 14)}</button>
+        </div>
+        ${tb('btn-process', 'wand', 'Process', 'Erosion, smoothing, terraces and more', '', 'data-needs-doc')}
+      </div>
+      <div class="group compact">
+        <button class="tb icon-only" id="btn-undo" title="Undo (${MOD}+Z)">${icon('undo', 18)}</button>
+        <button class="tb icon-only" id="btn-redo" title="Redo (${MOD}+Shift+Z)">${icon('redo', 18)}</button>
+      </div>
+      <div class="title-wrap" data-tauri-drag-region>
+        <input id="doc-title" spellcheck="false" aria-label="Terrain name">
+      </div>
+      <div class="seg ws-seg" role="tablist" aria-label="Workspace">
+        <button data-ws="sculpt" title="Sculpt the height">${icon('mountain', 15)} Sculpt</button>
+        <button data-ws="surface" title="Sediment, albedo and splat maps">${icon('silt', 15)} Surface</button>
+      </div>
+      <div class="group">
+        <button class="tb sync" id="btn-library" title="Projects (${MOD}+H)">${icon('gallery', 20)}<span class="stack"><b>Projects</b><small id="sync-state"></small></span></button>
+        <button class="tb icon-only" id="btn-layers" title="Pin the layers panel">${icon('layers', 18)}</button>
+      </div>
+      <div class="split quick">
+        <button class="primary" id="btn-export" title="Export for Unreal, Unity, Houdini… (${MOD}+E)" data-needs-doc>${icon('export', 16)}<span>Export</span></button>
+        <button class="primary caret" id="btn-export-menu" title="More export options" data-needs-doc>${icon('chevronDown', 14)}</button>
+      </div>
+      ${p.native ? `<div class="winctl">
+        <button id="win-min" title="Minimize">${icon('min', 16)}</button>
+        <button id="win-max" title="Maximize">${icon('max', 14)}</button>
+        <button id="win-close" class="close" title="Close">${icon('close', 16)}</button>
+      </div>` : '<div class="winctl"><button id="win-min" hidden></button><button id="win-max" hidden></button><button id="win-close" hidden></button></div>'}
+    </header>
+
+    <div class="body">
+      <nav class="rail" aria-label="Tools">
+        <div id="rail-tools"></div>
+        <div class="rail-spacer"></div>
+        <button id="btn-help" title="Keyboard shortcuts">${icon('keyboard', 20)}</button>
+        <button id="btn-settings" title="Settings">${icon('settings', 20)}</button>
+      </nav>
+
+      <main class="stage" id="stage">
+        <div id="canvas-host"></div>
+        <div class="ctxbar" id="ctxbar"></div>
+        <div class="empty-state">
+          <div class="empty-card">
+            <div class="empty-icon">${icon('mountain', 30)}</div>
+            <h1>Start a terrain</h1>
+            <p>Generate one from a preset, or open a heightmap from Unreal, Unity, Gaea, World Machine or any 16-bit PNG.</p>
+            <div class="row center">
+              <button class="primary big" id="empty-new">${icon('plus', 18)} New terrain <kbd>${MOD}+N</kbd></button>
+              <button class="pill-btn big" id="empty-import">${icon('import', 16)} Open heightmap…</button>
+            </div>
+            <p class="muted small">Or drop a .png, .r16, .raw, .r32 or .tif file here. Everything stays on this computer.</p>
+          </div>
+        </div>
+        <div class="job" id="job"><span id="job-label"></span><div class="job-track"><div id="job-bar"></div></div><button id="job-cancel" class="mini" title="Cancel">${icon('close', 14)}</button></div>
+        <div class="surface-pill" id="surface-pill">${icon('info', 15)}<span id="surface-pill-label"></span><button class="pill-btn primary" id="surface-pill-btn">Analyse</button></div>
+        <div class="statusline"><span class="hint" id="hint"></span><span class="readout" id="readout"></span></div>
+        <div class="zoom viewbar">
+          <button id="btn-display" class="vb-text" title="Display mode (Shift+1…9)">${icon('image', 15)}<span id="display-label">Shaded</span>${icon('chevronDown', 12)}</button>
+          <button id="btn-overlays" title="Overlays, sun and 3D height">${icon('sun', 15)}</button>
+          <div class="seg dim-seg" title="2D / 3D (\`)"><button data-dim="2d">2D</button><button data-dim="3d">3D</button></div>
+          <span class="vsep"></span>
+          <button id="zoom-out" title="Zoom out (${MOD}+−)">${icon('minus', 16)}</button>
+          <button id="zoom-val" title="Fit (${MOD}+0)">100%</button>
+          <button id="zoom-in" title="Zoom in (${MOD}++)">${icon('plus', 16)}</button>
+          <button id="zoom-fit" title="Fit to window (${MOD}+0)">${icon('fit', 15)}</button>
+        </div>
+      </main>
+
+      <aside class="side autohide" id="side">
+        <section class="card layers-card">
+          <header><h3>Layers</h3>
+            <div class="hdr-actions">
+              <button class="mini" data-lact="add" title="New sculpt layer (${MOD}+Shift+N)">${icon('plus', 15)}</button>
+              <button class="mini" data-lact="dup" title="Duplicate layer (${MOD}+J)">${icon('duplicate', 15)}</button>
+              <button class="mini" data-lact="merge" title="Merge down">${icon('merge', 15)}</button>
+              <button class="mini danger" data-lact="del" title="Delete layer">${icon('trash', 15)}</button>
+              <button class="mini pin" data-pin="side" title="Pin panel">${icon('pin', 14)}</button>
+            </div>
+          </header>
+          <ul class="layer-list" id="layers"></ul>
+          <div class="layer-props" id="layer-props"></div>
+        </section>
+        <section class="card inspector-card" id="inspector"></section>
+      </aside>
+    </div>
+
+    <footer class="history autohide" id="history">
+      <header>
+        <h3>${icon('gallery', 15)} Projects <span class="muted" id="history-count"></span></h3>
+        <div class="search small">${icon('search', 14)}<input id="strip-search" type="search" placeholder="Search projects…" aria-label="Search projects"></div>
+        <button class="mini pin" data-pin="history" title="Pin projects">${icon('pin', 14)}</button>
+      </header>
+      <div class="strip" id="strip"></div>
+    </footer>
+
+    <div id="gallery-host"></div>
+  </div>
+
+  <div class="menu" id="new-menu"></div>
+  <div class="menu" id="process-menu"></div>
+  <div class="menu" id="export-menu"></div>
+  <div class="menu" id="display-menu"></div>
+  <div class="menu wide" id="overlay-menu"></div>
+  <div class="overlay-modal" id="modal"></div>
+  <div class="process-card" id="process"></div>`;
+}

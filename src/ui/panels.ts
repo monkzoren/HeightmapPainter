@@ -1,0 +1,404 @@
+import type { App } from '../app';
+import { BLENDS, type Layer, type LayerKind } from '../core/terrain';
+import { DEFAULT_SURFACE, LAYER_NAMES, SURFACE_SECTIONS, matchColours, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceSettings } from '../core/surface';
+import { icon } from './icons';
+import { openResize } from './dialogs';
+import { $, esc, toast } from './dom';
+
+const KIND_ICON: Record<LayerKind, string> = {
+  base: 'mountain', sculpt: 'raise', generator: 'dice', erosion: 'erode', filter: 'wand', import: 'image',
+};
+
+const pct = (v: number) => `${Math.round(v * 100)}%`;
+
+// ---------------------------------------------------------------- Layers
+export function renderLayers(list: HTMLElement, app: App) {
+  const t = app.t;
+  const props = $('#layer-props');
+  if (!t) { list.innerHTML = '<li class="empty">No terrain open</li>'; props.innerHTML = ''; return; }
+  list.innerHTML = [...t.layers].reverse().map(l => `
+    <li class="layer${l.id === t.activeId ? ' sel' : ''}${l.visible ? '' : ' hidden'}" data-id="${l.id}">
+      <span class="licon">${icon(KIND_ICON[l.kind] ?? 'layers', 16)}</span>
+      <span class="lname" title="Double-click to rename">${esc(l.name)}</span>
+      <span class="lmeta">${l.blend === 'add' ? '' : BLENDS.find(b => b.id === l.blend)!.label + ' '}${l.opacity < 1 ? pct(l.opacity) : ''}</span>
+      <button class="mini${l.locked ? ' on' : ' off'}" data-act="lock" title="${l.locked ? 'Unlock' : 'Lock'}">${icon(l.locked ? 'lock' : 'unlock', 15)}</button>
+      <button class="mini${l.visible ? '' : ' off'}" data-act="vis" title="${l.visible ? 'Hide' : 'Show'}">${icon(l.visible ? 'eye' : 'eyeOff', 15)}</button>
+    </li>`).join('');
+  const a = t.active;
+  const focused = props.contains(document.activeElement);
+  if (!a) { props.innerHTML = ''; return; }
+  if (focused && props.dataset.id === a.id) return; // don't rebuild under the user's pointer
+  props.dataset.id = a.id;
+  props.innerHTML = `
+    <div class="seg blend-seg" title="How this layer combines with the layers below">
+      ${BLENDS.map(b => `<button data-blend="${b.id}" class="${a.blend === b.id ? 'on' : ''}" title="${b.tip}">${b.label}</button>`).join('')}
+    </div>
+    <label class="slider"><span>Opacity</span><input type="range" min="0" max="1" step="0.01" value="${a.opacity}" data-k="opacity"><output>${pct(a.opacity)}</output></label>`;
+}
+
+export function bindLayers(list: HTMLElement, app: App) {
+  const layer = (id: string) => app.t?.layers.find(l => l.id === id);
+  list.addEventListener('click', e => {
+    const tg = e.target as HTMLElement, li = tg.closest('.layer') as HTMLElement | null;
+    if (!li || !app.t) return;
+    const l = layer(li.dataset.id!);
+    if (!l) return;
+    const act = (tg.closest('[data-act]') as HTMLElement | null)?.dataset.act;
+    if (act === 'vis') { app.setLayerProps(l, { visible: !l.visible }, l.visible ? 'Hide layer' : 'Show layer'); return; }
+    if (act === 'lock') { l.locked = !l.locked; app.refreshPanels(); app.scheduleSave(); return; }
+    app.t.activeId = l.id;
+    app.refreshPanels();
+    app.scheduleSave();
+  });
+  list.addEventListener('dblclick', e => {
+    const name = (e.target as HTMLElement).closest('.lname') as HTMLElement | null;
+    const li = name?.closest('.layer') as HTMLElement | null;
+    const l = li && layer(li.dataset.id!);
+    if (!name || !l) return;
+    const input = document.createElement('input');
+    input.className = 'rename';
+    input.value = l.name;
+    name.replaceWith(input);
+    input.focus();
+    input.select();
+    let done = false;
+    const finish = (save: boolean) => {
+      if (done) return;
+      done = true;
+      const v = input.value.trim();
+      if (save && v && v !== l.name) app.setLayerProps(l, { name: v }, 'Rename layer');
+      else app.refreshPanels();
+    };
+    input.addEventListener('keydown', ev => { ev.stopPropagation(); if (ev.key === 'Enter') finish(true); if (ev.key === 'Escape') finish(false); });
+    input.addEventListener('blur', () => finish(true));
+  });
+  enableReorder(list, (dragId, targetId, above) => {
+    const t = app.t!, l = layer(dragId), target = layer(targetId);
+    if (!l || !target) return;
+    // the list is shown top-first, so "above" in the list means a higher index
+    const without = t.layers.filter(x => x !== l);
+    let to = without.indexOf(target) + (above ? 1 : 0);
+    to = Math.max(0, Math.min(without.length, to));
+    app.moveLayer(l, to);
+  });
+
+  // header actions
+  $('.layers-card header').addEventListener('click', e => {
+    const b = (e.target as HTMLElement).closest('[data-lact]') as HTMLElement | null;
+    const t = app.t;
+    if (!b || !t) return;
+    const a = t.active;
+    switch (b.dataset.lact) {
+      case 'add': app.addLayer({ name: 'Sculpt', kind: 'sculpt' }); break;
+      case 'dup': if (a) app.duplicateLayer(a); break;
+      case 'merge': if (a) app.mergeDown(a); break;
+      case 'del': if (a) app.deleteLayer(a); break;
+    }
+  });
+
+  // properties of the active layer
+  const props = $('#layer-props');
+  let startOpacity: number | null = null;
+  props.addEventListener('click', e => {
+    const b = (e.target as HTMLElement).closest('[data-blend]') as HTMLElement | null;
+    const a = app.t?.active;
+    if (b && a && a.blend !== b.dataset.blend) app.setLayerProps(a, { blend: b.dataset.blend as Layer['blend'] }, 'Blend mode');
+  });
+  props.addEventListener('input', e => {
+    const el = e.target as HTMLInputElement, a = app.t?.active;
+    if (!a || el.dataset.k !== 'opacity') return;
+    if (startOpacity === null) startOpacity = a.opacity;
+    a.opacity = Number(el.value);
+    el.parentElement!.querySelector('output')!.textContent = pct(a.opacity);
+    app.layersChanged(false);
+  });
+  props.addEventListener('change', e => {
+    const el = e.target as HTMLInputElement, a = app.t?.active;
+    if (!a || el.dataset.k !== 'opacity' || startOpacity === null) return;
+    const before = startOpacity, after = a.opacity;
+    startOpacity = null;
+    app.pushOp('Layer opacity', () => { a.opacity = before; }, () => { a.opacity = after; });
+    app.layersChanged();
+  });
+}
+
+function enableReorder(list: HTMLElement, onMove: (dragId: string, targetId: string, above: boolean) => void) {
+  let st: { id: string; el: HTMLElement; y0: number; started: boolean; pid: number } | null = null;
+  let target: { id: string; above: boolean } | null = null;
+  const clear = () => list.querySelectorAll('.drop-above,.drop-below').forEach(x => x.classList.remove('drop-above', 'drop-below'));
+  const end = () => {
+    if (st) { st.el.classList.remove('dragging'); st.el.style.transform = ''; }
+    list.classList.remove('reordering');
+    clear();
+    st = null;
+    target = null;
+  };
+  list.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    const tg = e.target as HTMLElement;
+    if (tg.closest('button,input')) return;
+    const el = tg.closest('.layer') as HTMLElement | null;
+    if (!el?.dataset.id) return;
+    st = { id: el.dataset.id, el, y0: e.clientY, started: false, pid: e.pointerId };
+  });
+  window.addEventListener('pointermove', e => {
+    if (!st || e.pointerId !== st.pid) return;
+    if (!st.started) {
+      if (Math.abs(e.clientY - st.y0) < 4) return;
+      st.started = true;
+      st.el.classList.add('dragging');
+      list.classList.add('reordering');
+    }
+    e.preventDefault();
+    st.el.style.transform = `translateY(${e.clientY - st.y0}px)`;
+    clear();
+    target = null;
+    for (const li of list.querySelectorAll<HTMLElement>('.layer')) {
+      if (li === st.el || !li.dataset.id) continue;
+      const r = li.getBoundingClientRect();
+      if (e.clientY >= r.top && e.clientY < r.bottom) {
+        const above = e.clientY < r.top + r.height / 2;
+        li.classList.add(above ? 'drop-above' : 'drop-below');
+        target = { id: li.dataset.id, above };
+        break;
+      }
+    }
+  });
+  window.addEventListener('pointerup', e => {
+    if (!st || e.pointerId !== st.pid) return;
+    const s = st, tgt = target;
+    end();
+    if (s.started && tgt && tgt.id !== s.id) onMove(s.id, tgt.id, tgt.above);
+  });
+  window.addEventListener('pointercancel', end);
+}
+
+// ---------------------------------------------------------------- Inspector
+export function renderInspector(el: HTMLElement, app: App) {
+  const a = document.activeElement as HTMLInputElement | null;
+  if (a && el.contains(a) && el.dataset.ws === app.ws && (a.type === 'range' || a.type === 'color' || a.type === 'number')) return;
+  el.dataset.ws = app.ws;
+  const t = app.t;
+  if (!t) { el.innerHTML = ''; el.hidden = true; return; }
+  el.hidden = false;
+  if (app.ws === 'sculpt') {
+    const [mn, mx] = t.range();
+    const xy = t.cell * 100, z = (t.heightRange / 512) * 100;
+    el.innerHTML = `
+      <header><h3>${icon('map', 15)} Terrain</h3></header>
+      <div class="kv"><span>Size</span><b>${t.w} × ${t.h} px</b><button class="mini" data-act="resize" title="Resize terrain…">${icon('fullscreen', 14)}</button></div>
+      <label class="kv"><span>World size</span><input type="number" min="1" step="1" data-k="worldSize" value="${+t.worldSize.toFixed(2)}"><i>m</i></label>
+      <label class="kv"><span>Height range</span><input type="number" min="1" step="1" data-k="heightRange" value="${+t.heightRange.toFixed(2)}"><i>m</i></label>
+      <div class="kv"><span>Texel</span><b>${t.cell.toFixed(2)} m</b></div>
+      <div class="kv"><span>Lowest / highest</span><b>${(mn * t.heightRange).toFixed(1)} / ${(mx * t.heightRange).toFixed(1)} m</b></div>
+      ${mn < -0.0005 || mx > 1.0005 ? `<p class="warn">${icon('info', 14)} Parts of the terrain are outside the height range and will be clipped on export. Use Process → Normalise, or raise the height range.</p>` : ''}
+      <details class="ue"><summary>Engine scale</summary>
+        <div class="kv"><span>Unreal X / Y scale</span><b class="sel">${xy.toFixed(2)}</b></div>
+        <div class="kv"><span>Unreal Z scale</span><b class="sel">${z.toFixed(2)}</b></div>
+        <div class="kv"><span>Unity terrain size</span><b class="sel">${((t.w - 1) * t.cell).toFixed(0)} × ${t.heightRange.toFixed(0)} × ${((t.h - 1) * t.cell).toFixed(0)}</b></div>
+      </details>`;
+    return;
+  }
+  // surface
+  const S = app.S, sd = app.surf;
+  const status = sd.running ? 'Analysing…' : sd.data ? `Analysed in ${(sd.ms / 1000).toFixed(1)} s · ${sd.W} px${sd.stale ? ' · <b class="warn-t">out of date</b>' : ''}` : 'Not analysed yet';
+  const sections = SURFACE_SECTIONS.map((sec, i) => `
+    <details class="sec" ${i === 2 || i === 3 ? '' : 'open'}><summary>${sec.title}</summary>
+      ${sec.title === 'Simulation' ? `<label class="srow"><span>Resolution</span><select data-k="res">${[512, 1024, 2048, 4096].map(r => `<option value="${r}" ${S.res === r ? 'selected' : ''}>${r} px${r === 4096 ? ' (slow)' : ''}</option>`).join('')}</select></label>` : ''}
+      ${sec.sliders.map(s => `<label class="srow" title="${esc(s.tip ?? s.label)}"><span>${s.label}</span><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${S[s.key]}" data-k="${s.key}" data-kind="${s.kind}"><output>${(s.fmt ?? String)(S[s.key] as number)}</output></label>`).join('')}
+      ${sec.note ? `<p class="note">${sec.note}</p>` : ''}
+    </details>`).join('');
+  el.innerHTML = `
+    <header><h3>${icon('silt', 15)} Surface</h3><button class="pill-btn primary" data-act="analyse" ${sd.running ? 'disabled' : ''}>${icon('play', 13)} ${sd.data ? 'Re-run' : 'Analyse'}</button></header>
+    <p class="status">${status}</p>
+    <div class="insp-scroll">
+      <details class="sec" open><summary>Layer colours</summary>
+        <div class="swatch-grid">${LAYER_NAMES.map((n, i) => `<label><input type="color" value="${S.colors[i]}" data-color="${i}"><span>${i} ${n}</span></label>`).join('')}</div>
+        <div class="swatch-grid two">${['Warm tint', 'Cool tint'].map((n, i) => `<label><input type="color" value="${S.tints[i]}" data-tint="${i}"><span>${n}</span></label>`).join('')}</div>
+        <div class="row">
+          <button class="pill-btn" data-act="ref">${icon('image', 14)} ${app.r.hasRef ? 'Change reference' : 'Reference image…'}</button>
+          <button class="pill-btn" data-act="match" ${sd.refPixels ? '' : 'disabled'} title="Set the five colours and two tints from the reference image">Match</button>
+          <button class="pill-btn" data-act="resetColours">Reset</button>
+        </div>
+        ${app.r.display === 'compare' ? `<label class="srow"><span>Wipe</span><input type="range" min="0" max="1" step="0.001" value="${S.wipe}" data-k="wipe" data-kind="live"><output>${pct(S.wipe)}</output></label>` : ''}
+      </details>
+      ${sections}
+      <details class="sec"><summary>Paint & look</summary>
+        <label class="check"><input type="checkbox" data-k="slopeAware" ${S.slopeAware ? 'checked' : ''}> Slope-aware paint (silt on flats, debris on steeps)</label>
+        <div class="row">
+          <button class="pill-btn" data-act="clearPaint" ${sd.P ? '' : 'disabled'}>${icon('trash', 14)} Clear paint</button>
+          <button class="pill-btn" data-act="saveLook">${icon('save', 14)} Save look…</button>
+          <button class="pill-btn" data-act="loadLook">${icon('folder', 14)} Load look…</button>
+          <button class="pill-btn" data-act="resetLook">Reset all</button>
+        </div>
+        <p class="note">Index map = topmost layer present: 0 bedrock (steep), 1 flat rock, 2 debris, 3 water-laid silt and runoff, 4 wind sand.</p>
+      </details>
+    </div>`;
+}
+
+export function bindInspector(el: HTMLElement, app: App) {
+  el.addEventListener('change', e => {
+    const inp = e.target as HTMLInputElement, t = app.t;
+    if (!t) return;
+    const k = inp.dataset.k;
+    if (k === 'worldSize' || k === 'heightRange') {
+      const v = Number(inp.value);
+      if (!(v > 0)) { app.refreshPanels(); return; }
+      const before = t[k];
+      t[k] = v;
+      app.pushOp(k === 'worldSize' ? 'World size' : 'Height range', () => { t[k] = before; app.r.setTerrain(t); }, () => { t[k] = v; app.r.setTerrain(t); });
+      app.r.setTerrain(t);
+      app.r.fit();
+      app.layersChanged();
+      if (app.surf.data) { app.surf.stale = true; app.refreshSurfacePill(); }
+      return;
+    }
+    if (k === 'res') { app.S.res = Number(inp.value); app.surfaceSettingChanged('sim'); app.refreshPanels(); return; }
+    if (k === 'slopeAware') { app.S.slopeAware = inp.checked; app.surfaceSettingChanged('live'); return; }
+  });
+  el.addEventListener('input', e => {
+    const inp = e.target as HTMLInputElement;
+    if (inp.dataset.color) { app.S.colors[Number(inp.dataset.color)] = inp.value; app.surfaceSettingChanged('live'); return; }
+    if (inp.dataset.tint) { app.S.tints[Number(inp.dataset.tint)] = inp.value; app.surfaceSettingChanged('live'); return; }
+    const k = inp.dataset.k as keyof SurfaceSettings | undefined, kind = inp.dataset.kind as 'sim' | 'wind' | 'live' | undefined;
+    if (!k || !kind || inp.type !== 'range') return;
+    (app.S as any)[k] = Number(inp.value);
+    const def = SURFACE_SECTIONS.flatMap(s => s.sliders).find(s => s.key === k);
+    const out = inp.parentElement!.querySelector('output');
+    if (out) out.textContent = k === 'wipe' ? pct(app.S.wipe) : (def?.fmt ?? String)(Number(inp.value));
+    app.surfaceSettingChanged(kind);
+  });
+  el.addEventListener('click', async e => {
+    const b = (e.target as HTMLElement).closest('[data-act]') as HTMLElement | null;
+    if (!b) return;
+    switch (b.dataset.act) {
+      case 'resize': openResize(app); break;
+      case 'analyse': void app.analyzeSurface(); break;
+      case 'clearPaint': app.clearPaint(); break;
+      case 'ref': {
+        const f = await app.p.openFile([{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }]);
+        if (!f) return;
+        try {
+          const bmp = await createImageBitmap(new Blob([f.bytes]));
+          app.r.setReference(bmp);
+          const cv = document.createElement('canvas');
+          cv.width = cv.height = 96;
+          const cx = cv.getContext('2d', { willReadFrequently: true })!;
+          cx.drawImage(bmp, 0, 0, 96, 96);
+          app.surf.refPixels = cx.getImageData(0, 0, 96, 96).data;
+          app.setDisplay('compare');
+          app.refreshPanels();
+          toast('Reference loaded – Compare view wipes between it and the albedo');
+        } catch (err: any) { toast(`Could not load the image: ${err.message}`, 'err'); }
+        break;
+      }
+      case 'match': {
+        if (!app.surf.refPixels) return;
+        const m = matchColours(app.surf.refPixels);
+        app.S.colors = m.colors; app.S.tints = m.tints;
+        app.surfaceSettingChanged('live');
+        app.refreshPanels();
+        toast('Colours matched to the reference image');
+        break;
+      }
+      case 'resetColours':
+        app.S.colors = DEFAULT_COLORS.slice(); app.S.tints = DEFAULT_TINTS.slice();
+        app.surfaceSettingChanged('live'); app.refreshPanels();
+        break;
+      case 'resetLook': {
+        const keepRes = app.S.res;
+        Object.assign(app.S, JSON.parse(JSON.stringify(DEFAULT_SURFACE)), { res: keepRes });
+        app.surfaceSettingChanged('sim'); app.requestWind(); app.refreshPanels();
+        break;
+      }
+      case 'saveLook': {
+        const json = JSON.stringify({ app: 'heightmap-painter', kind: 'surface-look', version: 1, settings: app.S }, null, 2);
+        const where = await app.p.saveFile(`${app.t?.title ?? 'surface'}_look.json`, [{ name: 'Surface look', extensions: ['json'] }], new Blob([json], { type: 'application/json' }));
+        if (where) toast(`Saved ${where}`);
+        break;
+      }
+      case 'loadLook': {
+        const f = await app.p.openFile([{ name: 'Surface look', extensions: ['json'] }]);
+        if (!f) return;
+        try {
+          const j = JSON.parse(new TextDecoder().decode(f.bytes));
+          const src = j.settings || j.params || j; // also reads Sediment Painter settings files
+          const before = JSON.stringify([app.S.res, app.S.smooth, app.S.droplets, app.S.capacity, app.S.lifetime, app.S.seed, app.S.convergence]);
+          for (const k of Object.keys(DEFAULT_SURFACE) as (keyof SurfaceSettings)[]) {
+            const v = src[k], d = DEFAULT_SURFACE[k];
+            if (Array.isArray(d)) { if (Array.isArray(v) && v.length === d.length && v.every((c: string) => /^#[0-9a-f]{6}$/i.test(c))) (app.S as any)[k] = v.slice(); }
+            else if (typeof v === typeof d && (typeof v !== 'number' || isFinite(v))) (app.S as any)[k] = v;
+          }
+          const after = JSON.stringify([app.S.res, app.S.smooth, app.S.droplets, app.S.capacity, app.S.lifetime, app.S.seed, app.S.convergence]);
+          app.surfaceSettingChanged(before !== after ? 'sim' : 'live');
+          app.requestWind();
+          app.refreshPanels();
+          toast(`Loaded ${f.name}`);
+        } catch (err: any) { toast(`Could not read the file: ${err.message}`, 'err'); }
+        break;
+      }
+    }
+  });
+}
+
+// ---------------------------------------------------------------- Tool options bar
+export function renderCtxbar(el: HTMLElement, app: App) {
+  const a = document.activeElement as HTMLInputElement | null;
+  if (a && el.contains(a) && a.type === 'range') return;
+  const tool = app.tool, t = app.t;
+  if (!t || tool === 'hand') { el.classList.remove('show'); return; }
+  const td = app.tools.find(x => x.id === tool)!;
+  const sl = (k: string, label: string, min: number, max: number, step: number, v: number, out: string) =>
+    `<label class="slider"><span>${label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-k="${k}"><output>${out}</output></label>`;
+  let html = `<span class="ctx-title">${icon(td.icon, 15)} ${td.label}</span><span class="vsep"></span>`;
+  if (app.ws === 'sculpt') {
+    const b = app.brush, maxSize = Math.max(64, Math.round(Math.max(t.w, t.h) / 3));
+    if (tool === 'pick') {
+      html += `<span class="ctx-note">Click the terrain to set the Flatten height${b.target >= 0 ? ` (now ${(b.target * t.heightRange).toFixed(1)} m)` : ''}</span>`;
+    } else {
+      html += sl('size', 'Size', 1, maxSize, 1, Math.min(b.size, maxSize), `${Math.round(b.size)}`);
+      html += sl('strength', tool === 'ramp' ? 'Blend' : 'Strength', 0.01, 1, 0.01, b.strength, pct(b.strength));
+      html += sl('hardness', 'Hardness', 0, 1, 0.01, b.hardness, pct(b.hardness));
+      if (tool === 'flatten') {
+        html += `<span class="vsep"></span><button class="pill-btn${b.target < 0 ? ' on' : ''}" data-act="auto" title="Use the height where each stroke starts">${b.target < 0 ? 'Height: stroke start' : `Height: ${(b.target * t.heightRange).toFixed(1)} m`}</button>`;
+        html += `<div class="seg">${[[0, 'Both'], [1, 'Raise'], [-1, 'Lower']].map(([v, l]) => `<button data-fm="${v}" class="${b.flattenMode === v ? 'on' : ''}">${l}</button>`).join('')}</div>`;
+      }
+      if (tool === 'terrace') html += sl('terraceSteps', 'Steps', 2, 60, 1, b.terraceSteps, String(b.terraceSteps));
+      if (tool === 'noise') html += sl('noiseScale', 'Scale', 0.5, 40, 0.5, b.noiseScale, b.noiseScale.toFixed(1));
+      if (tool !== 'ramp') html += `<button class="pill-btn${b.pressure ? ' on' : ''}" data-act="pressure" title="Pen pressure controls strength">Pressure</button>`;
+    }
+  } else {
+    const b = app.paintBrush;
+    html += sl('psize', 'Size', 1, 300, 1, b.size, `${Math.round(b.size)}`);
+    html += sl('phard', 'Hardness', 0, 0.95, 0.01, b.hardness, pct(b.hardness));
+    html += sl('pflow', 'Flow', 0.05, 1, 0.01, b.flow, pct(b.flow));
+  }
+  el.innerHTML = html;
+  el.classList.add('show');
+}
+
+export function bindCtxbar(el: HTMLElement, app: App) {
+  el.addEventListener('input', e => {
+    const inp = e.target as HTMLInputElement, v = Number(inp.value), b = app.brush, pb = app.paintBrush;
+    const out = inp.parentElement!.querySelector('output')!;
+    switch (inp.dataset.k) {
+      case 'size': b.size = v; out.textContent = String(v); break;
+      case 'strength': b.strength = v; out.textContent = pct(v); break;
+      case 'hardness': b.hardness = v; out.textContent = pct(v); break;
+      case 'terraceSteps': b.terraceSteps = v; out.textContent = String(v); break;
+      case 'noiseScale': b.noiseScale = v; out.textContent = v.toFixed(1); break;
+      case 'psize': pb.size = v; out.textContent = String(v); break;
+      case 'phard': pb.hardness = v; out.textContent = pct(v); break;
+      case 'pflow': pb.flow = v; out.textContent = pct(v); break;
+    }
+    app.brushChanged();
+  });
+  el.addEventListener('click', e => {
+    const tg = e.target as HTMLElement;
+    const b = tg.closest('[data-act]') as HTMLElement | null, fm = tg.closest('[data-fm]') as HTMLElement | null;
+    if (fm) { app.brush.flattenMode = Number(fm.dataset.fm); app.brushChanged(); return; }
+    if (!b) return;
+    if (b.dataset.act === 'auto') { app.brush.target = -1; app.brushChanged(); }
+    if (b.dataset.act === 'pressure') { app.brush.pressure = !app.brush.pressure; app.brushChanged(); }
+  });
+}

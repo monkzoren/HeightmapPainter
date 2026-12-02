@@ -1,0 +1,586 @@
+// WebGL2 view of the terrain: a 2D map view and an orbiting 3D view, sharing
+// one height texture. Redraws only on demand.
+
+import { Terrain, type Rect } from '../core/terrain';
+import { hexLin, type SurfaceData, type SurfaceSettings } from '../core/surface';
+import { FS_2D, FS_3D, FS_BAKE, FS_WATER, VS_3D, VS_FULL, VS_WATER } from './shaders';
+import { invert, lookAt, mul, perspective, transform } from './math';
+
+export type Display = 'height' | 'shaded' | 'slope' | 'elevation' | 'albedo' | 'splat' | 'wind' | 'index' | 'compare';
+export const DISPLAYS: { id: Display; label: string; surface?: boolean }[] = [
+  { id: 'shaded', label: 'Shaded' },
+  { id: 'height', label: 'Height' },
+  { id: 'elevation', label: 'Elevation' },
+  { id: 'slope', label: 'Slope' },
+  { id: 'albedo', label: 'Albedo', surface: true },
+  { id: 'splat', label: 'Splat', surface: true },
+  { id: 'index', label: 'Index', surface: true },
+  { id: 'wind', label: 'Wind', surface: true },
+  { id: 'compare', label: 'Compare', surface: true },
+];
+const MODE: Record<Display, number> = { height: 0, shaded: 1, slope: 2, elevation: 3, albedo: 4, splat: 5, wind: 6, index: 7, compare: 8 };
+const BAKE_SEL: Partial<Record<Display, number>> = { albedo: 1, splat: 2, wind: 10, index: 11, compare: 1 };
+
+interface Prog { p: WebGLProgram; u: Record<string, WebGLUniformLocation> }
+
+export interface Overlays { contours: number; clip: boolean; water: boolean; waterLevel: number }
+
+export class Renderer {
+  readonly canvas: HTMLCanvasElement;
+  readonly gl: WebGL2RenderingContext;
+  t: Terrain | null = null;
+  view = { zoom: 1, panX: 0, panY: 0 };
+  cam = { yaw: -0.6, pitch: 0.55, dist: 1, tx: 0, ty: 0, tz: 0 };
+  is3D = false;
+  display: Display = 'shaded';
+  overlays: Overlays = { contours: 0, clip: true, water: false, waterLevel: 0.2 };
+  exaggeration = 1;
+  meshQuality = 1024;
+  sun = { azimuth: 315, elevation: 40 };
+  brush = { x: 0, y: 0, r: 0, on: false };
+  ramp: [number, number, number, number] | null = null;
+  surface: SurfaceSettings | null = null;
+  hasSurface = false;
+  hasRef = false;
+  onDraw: () => void = () => {};
+
+  private p2d!: Prog; private p3d!: Prog; private pBake!: Prog; private pWater!: Prog;
+  private texH!: WebGLTexture;
+  private tex: Record<'A' | 'B' | 'C' | 'D' | 'E' | 'P' | 'Ref' | 'Alb', WebGLTexture> = {} as any;
+  private vao2d!: WebGLVertexArrayObject;
+  private vao3d!: WebGLVertexArrayObject;
+  private ibo: WebGLBuffer | null = null;
+  private grid = { w: 0, h: 0, count: 0 };
+  private work = { W: 1, H: 1 };
+  private albedoDirty = true;
+  private albedoSize = { w: 1, h: 1 };
+  private albedoFbo: WebGLFramebuffer | null = null;
+  private needDraw = false;
+  private vp: Float32Array | null = null;
+  private eye = [0, 0, 0];
+  maxTex: number;
+
+  constructor(host: HTMLElement) {
+    this.canvas = document.createElement('canvas');
+    this.canvas.className = 'stage-canvas';
+    this.canvas.tabIndex = 0;
+    host.appendChild(this.canvas);
+    const gl = this.canvas.getContext('webgl2', { alpha: false, antialias: true, preserveDrawingBuffer: false });
+    if (!gl) throw new Error('WebGL2 is not available. Update your graphics driver or use a current Chrome / Edge.');
+    this.gl = gl;
+    gl.getExtension('EXT_color_buffer_float');
+    this.maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    this.init();
+    new ResizeObserver(() => this.draw()).observe(host);
+  }
+
+  // ------------------------------------------------------------------ setup
+  private program(vs: string, fs: string): Prog {
+    const gl = this.gl;
+    const sh = (type: number, src: string) => {
+      const s = gl.createShader(type)!;
+      gl.shaderSource(s, src.trim());
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || 'shader error');
+      return s;
+    };
+    const p = gl.createProgram()!;
+    gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+    gl.bindAttribLocation(p, 0, 'p');
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) || 'link error');
+    const u: Record<string, WebGLUniformLocation> = {};
+    const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i)!; u[info.name] = gl.getUniformLocation(p, info.name)!; }
+    return { p, u };
+  }
+
+  private init() {
+    const gl = this.gl;
+    this.p2d = this.program(VS_FULL, FS_2D);
+    this.pBake = this.program(VS_FULL, FS_BAKE);
+    this.p3d = this.program(VS_3D, FS_3D);
+    this.pWater = this.program(VS_WATER, FS_WATER);
+    this.vao2d = gl.createVertexArray()!;
+    gl.bindVertexArray(this.vao2d);
+    const vb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    this.vao3d = gl.createVertexArray()!;
+    gl.bindVertexArray(null);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+
+    this.texH = this.mkTex(gl.NEAREST);
+    for (const k of ['A', 'B', 'C', 'D', 'E', 'P', 'Ref', 'Alb'] as const) this.tex[k] = this.mkTex(gl.LINEAR);
+  }
+
+  private mkTex(filter: number) {
+    const gl = this.gl, t = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+    return t;
+  }
+
+  // ------------------------------------------------------------------ data
+  setTerrain(t: Terrain) {
+    const gl = this.gl;
+    if (t.w > this.maxTex || t.h > this.maxTex) throw new Error(`This GPU can show at most ${this.maxTex} px per side (map is ${t.w} × ${t.h}).`);
+    this.t = t;
+    gl.bindTexture(gl.TEXTURE_2D, this.texH);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, t.w, t.h, 0, gl.RED, gl.FLOAT, t.comp);
+    this.buildGrid();
+    this.albedoDirty = true;
+    this.draw();
+  }
+
+  updateRect(r: Rect) {
+    const t = this.t, gl = this.gl;
+    if (!t) return;
+    gl.bindTexture(gl.TEXTURE_2D, this.texH);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, t.w);
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, r.x0);
+    gl.pixelStorei(gl.UNPACK_SKIP_ROWS, r.y0);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x0, r.y0, r.x1 - r.x0 + 1, r.y1 - r.y0 + 1, gl.RED, gl.FLOAT, t.comp);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+    gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+    this.draw();
+  }
+
+  updateAll() { if (this.t) this.updateRect(this.t.full()); }
+
+  private buildGrid() {
+    const t = this.t!, gl = this.gl;
+    const gw = Math.max(2, Math.min(t.w, this.meshQuality)), gh = Math.max(2, Math.round((gw * t.h) / t.w));
+    if (this.grid.w === gw && this.grid.h === gh) return;
+    const idx = new Uint32Array((gw - 1) * (gh - 1) * 6);
+    let k = 0;
+    for (let y = 0; y < gh - 1; y++) for (let x = 0; x < gw - 1; x++) {
+      const a = y * gw + x, b = a + 1, c = a + gw, d = c + 1;
+      idx[k++] = a; idx[k++] = c; idx[k++] = b; idx[k++] = b; idx[k++] = c; idx[k++] = d;
+    }
+    gl.bindVertexArray(this.vao3d);
+    if (this.ibo) gl.deleteBuffer(this.ibo);
+    this.ibo = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    this.grid = { w: gw, h: gh, count: idx.length };
+  }
+
+  setMeshQuality(q: number) { this.meshQuality = q; this.grid.w = 0; if (this.t) this.buildGrid(); this.draw(); }
+
+  setSurfaceData(d: SurfaceData | null) {
+    const gl = this.gl;
+    this.hasSurface = !!d;
+    if (d) {
+      this.work = { W: d.W, H: d.H };
+      const up = (k: 'A' | 'B' | 'C' | 'D' | 'E', data: Float32Array) => {
+        gl.bindTexture(gl.TEXTURE_2D, this.tex[k]);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, d.W, d.H, 0, gl.RGBA, gl.FLOAT, data);
+      };
+      up('A', d.A); up('B', d.B); up('C', d.C); up('D', d.D); up('E', d.E);
+    }
+    this.surfaceChanged();
+  }
+
+  setWind(C: Float32Array) {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.tex.C);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, this.work.W, this.work.H, 0, gl.RGBA, gl.FLOAT, C);
+    this.surfaceChanged();
+  }
+
+  setPaint(P: Uint8ClampedArray, W: number, H: number, r?: Rect) {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.tex.P);
+    if (!r) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, P);
+    else {
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, W);
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, r.x0);
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, r.y0);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x0, r.y0, r.x1 - r.x0 + 1, r.y1 - r.y0 + 1, gl.RGBA, gl.UNSIGNED_BYTE, P);
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+    }
+    this.surfaceChanged();
+  }
+
+  setReference(src: TexImageSource | null) {
+    const gl = this.gl;
+    this.hasRef = !!src;
+    if (src) {
+      gl.bindTexture(gl.TEXTURE_2D, this.tex.Ref);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    }
+    this.draw();
+  }
+
+  surfaceChanged() { this.albedoDirty = true; this.draw(); }
+
+  // ------------------------------------------------------------------ view
+  fit() {
+    const t = this.t;
+    if (!t) return;
+    const dpr = devicePixelRatio || 1, w = this.canvas.clientWidth * dpr, h = this.canvas.clientHeight * dpr;
+    this.view.zoom = Math.min(w / t.w, h / t.h) * 0.94;
+    this.view.panX = (w - t.w * this.view.zoom) / 2;
+    this.view.panY = (h - t.h * this.view.zoom) / 2;
+    const size = t.worldSize;
+    this.cam.dist = size * 1.55;
+    this.cam.tx = 0; this.cam.tz = 0; this.cam.ty = t.heightRange * this.exaggeration * 0.25;
+    this.draw();
+  }
+
+  zoomAt(clientX: number, clientY: number, factor: number) {
+    if (this.is3D) {
+      this.cam.dist = Math.min(this.t ? this.t.worldSize * 8 : 1e6, Math.max(1, this.cam.dist / factor));
+      this.draw();
+      return;
+    }
+    const r = this.canvas.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+    const x = (clientX - r.left) * dpr, y = (clientY - r.top) * dpr;
+    const nz = Math.min(64, Math.max(0.01, this.view.zoom * factor)), k = nz / this.view.zoom;
+    this.view.panX = x - (x - this.view.panX) * k;
+    this.view.panY = y - (y - this.view.panY) * k;
+    this.view.zoom = nz;
+    this.draw();
+  }
+
+  pan(dx: number, dy: number) {
+    const dpr = devicePixelRatio || 1;
+    if (this.is3D) {
+      const s = this.cam.dist * 0.0016;
+      const cy = Math.cos(this.cam.yaw), sy = Math.sin(this.cam.yaw);
+      this.cam.tx -= (dx * cy + dy * sy) * s;
+      this.cam.tz -= (-dx * sy + dy * cy) * s;
+    } else {
+      this.view.panX += dx * dpr;
+      this.view.panY += dy * dpr;
+    }
+    this.draw();
+  }
+
+  orbit(dx: number, dy: number) {
+    this.cam.yaw += dx * 0.006;
+    this.cam.pitch = Math.min(1.5, Math.max(0.05, this.cam.pitch + dy * 0.006));
+    this.draw();
+  }
+
+  /** Pointer position → heightmap sample coordinates (integer = texel centre), or null if off the map. */
+  pick(clientX: number, clientY: number): [number, number] | null {
+    const t = this.t;
+    if (!t) return null;
+    const r = this.canvas.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+    if (!this.is3D) {
+      const x = ((clientX - r.left) * dpr - this.view.panX) / this.view.zoom - 0.5;
+      const y = ((clientY - r.top) * dpr - this.view.panY) / this.view.zoom - 0.5;
+      return [x, y];
+    }
+    if (!this.vp) return null;
+    const inv = invert(this.vp);
+    if (!inv) return null;
+    const nx = ((clientX - r.left) / r.width) * 2 - 1, ny = 1 - ((clientY - r.top) / r.height) * 2;
+    const a = transform(inv, [nx, ny, -1, 1]), b = transform(inv, [nx, ny, 1, 1]);
+    const o = [a[0] / a[3], a[1] / a[3], a[2] / a[3]], e = [b[0] / b[3], b[1] / b[3], b[2] / b[3]];
+    let d = [e[0] - o[0], e[1] - o[1], e[2] - o[2]];
+    const L = Math.hypot(d[0], d[1], d[2]);
+    d = d.map(v => v / L);
+    const sx = this.worldW(), sz = this.worldH(), hm = t.heightRange * this.exaggeration;
+    const toS = (x: number, z: number): [number, number] => [(x / sx + 0.5) * (t.w - 1), (z / sz + 0.5) * (t.h - 1)];
+    const above = (p: number[]) => { const [u, v] = toS(p[0], p[2]); return p[1] - t.sample(u, v) * hm; };
+    // clip the ray to the terrain's bounding box, then march inside it
+    const lo = [-sx / 2, Math.min(0, this.minH) * hm - 1, -sz / 2], hi = [sx / 2, Math.max(1, this.maxH) * hm + 1, sz / 2];
+    let t0 = 0, t1 = Infinity;
+    for (let k = 0; k < 3; k++) {
+      if (Math.abs(d[k]) < 1e-12) { if (o[k] < lo[k] || o[k] > hi[k]) return null; continue; }
+      let a = (lo[k] - o[k]) / d[k], b2 = (hi[k] - o[k]) / d[k];
+      if (a > b2) [a, b2] = [b2, a];
+      t0 = Math.max(t0, a); t1 = Math.min(t1, b2);
+    }
+    if (t0 > t1) return null;
+    const step = Math.max(t.cell * 0.75, (t1 - t0) / 4000);
+    let prev = t0, prevA = above([o[0] + d[0] * t0, o[1] + d[1] * t0, o[2] + d[2] * t0]);
+    if (prevA <= 0) return null; // camera inside the terrain
+    for (let dist = t0 + step; dist <= t1 + step; dist += step) {
+      const p = [o[0] + d[0] * dist, o[1] + d[1] * dist, o[2] + d[2] * dist];
+      const a2 = above(p);
+      if (a2 <= 0) {
+        let l = prev, h = dist;
+        for (let i = 0; i < 18; i++) {
+          const m = (l + h) / 2;
+          if (above([o[0] + d[0] * m, o[1] + d[1] * m, o[2] + d[2] * m]) > 0) l = m; else h = m;
+        }
+        const s = toS(o[0] + d[0] * h, o[2] + d[2] * h);
+        if (s[0] < -0.5 || s[1] < -0.5 || s[0] > t.w - 0.5 || s[1] > t.h - 0.5) return null;
+        return s;
+      }
+      prev = dist; prevA = a2;
+    }
+    return null;
+  }
+
+  /** Height bounds used to clip picking rays; refreshed by the app after edits. */
+  minH = 0;
+  maxH = 1;
+
+  /** Screen px per texel (for the brush cursor). */
+  pxPerTexel(): number { return this.view.zoom / (devicePixelRatio || 1); }
+
+  private worldW() { const t = this.t!; return (t.w - 1) * t.cell; }
+  private worldH() { const t = this.t!; return (t.h - 1) * t.cell; }
+
+  // ------------------------------------------------------------------ draw
+  draw() {
+    if (this.needDraw) return;
+    this.needDraw = true;
+    requestAnimationFrame(() => this.render());
+  }
+
+  private sunVec(): [number, number, number] {
+    const az = (this.sun.azimuth * Math.PI) / 180, el = (this.sun.elevation * Math.PI) / 180;
+    // azimuth: 0 = north (up in the image), clockwise
+    return [Math.sin(az) * Math.cos(el), -Math.cos(az) * Math.cos(el), Math.sin(el)];
+  }
+
+  private common(p: Prog) {
+    const gl = this.gl, t = this.t!, u = p.u;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.texH);
+    gl.uniform1i(u.uH, 0);
+    gl.uniform2f(u.uTex, t.w, t.h);
+    gl.uniform1f(u.uK, t.heightRange / t.cell);
+    gl.uniform3fv(u.uSun, this.sunVec());
+    gl.uniform1f(u.uContour, this.overlays.contours > 0 ? this.overlays.contours / t.heightRange : 0);
+    gl.uniform1f(u.uClip, this.overlays.clip ? 1 : 0);
+    gl.uniform1f(u.uWater, this.overlays.water ? 1 : 0);
+    gl.uniform1f(u.uWaterLevel, this.overlays.waterLevel);
+    const b = this.brush;
+    gl.uniform4f(u.uBrush, b.x, b.y, b.r, b.on ? 1 : 0);
+    if (u.uRampOn) {
+      gl.uniform1f(u.uRampOn, this.ramp ? 1 : 0);
+      if (this.ramp) gl.uniform4f(u.uRampA, this.ramp[0], this.ramp[1], this.ramp[2], this.ramp[3]);
+    }
+  }
+
+  private surfaceUniforms(p: Prog) {
+    const gl = this.gl, u = p.u, S = this.surface, t = this.t!;
+    const units: ['A' | 'B' | 'P' | 'Ref' | 'C' | 'D' | 'E', string][] = [['A', 'uA'], ['B', 'uB'], ['P', 'uP'], ['Ref', 'uRef'], ['C', 'uC'], ['D', 'uD'], ['E', 'uE']];
+    units.forEach(([k, name], i) => {
+      gl.activeTexture(gl.TEXTURE1 + i);
+      gl.bindTexture(gl.TEXTURE_2D, this.tex[k]);
+      if (u[name]) gl.uniform1i(u[name], 1 + i);
+    });
+    gl.uniform1f(u.uHasSurface, this.hasSurface ? 1 : 0);
+    gl.uniform1f(u.uHasRef, this.hasRef ? 1 : 0);
+    if (!S) return;
+    gl.uniform1f(u.uWindStr, S.windStr);
+    gl.uniform1f(u.uSiltAmt, S.siltAmt); gl.uniform1f(u.uPondAmt, S.pondAmt); gl.uniform1f(u.uDebrisAmt, S.debrisAmt);
+    gl.uniform1f(u.uFlowAmt, S.flowAmt); gl.uniform1f(u.uFlowThr, S.flowThr); gl.uniform1f(u.uContrast, S.contrast);
+    gl.uniform1f(u.uSlopeCut, S.slopeCut / 90); gl.uniform1f(u.uJitScale, S.jitScale); gl.uniform1f(u.uJitAmp, S.jitAmp);
+    ['uC0', 'uC1', 'uC2', 'uC3', 'uC4'].forEach((n, i) => gl.uniform3fv(u[n], hexLin(S.colors[i])));
+    ['uT0', 'uT1'].forEach((n, i) => gl.uniform3fv(u[n], hexLin(S.tints[i])));
+    gl.uniform2f(u.uWork, this.work.W, this.work.H);
+    gl.uniform1f(u.uAspect, t.w / t.h);
+    const wa = (S.windDir * Math.PI) / 180;
+    gl.uniform2f(u.uWindV, Math.sin(wa), -Math.cos(wa));
+    gl.uniform2f(u.uSrc, t.w, t.h);
+    gl.uniform1f(u.uMacro, S.macro); gl.uniform1f(u.uMacroBroad, S.macroBroad); gl.uniform1f(u.uRelief, S.relief);
+    gl.uniform1f(u.uStrata, S.strata); gl.uniform1f(u.uStrataScale, S.strataScale); gl.uniform1f(u.uBleach, S.bleach);
+    gl.uniform1f(u.uTrunk, S.trunk); gl.uniform1f(u.uChanDark, S.chanDark); gl.uniform1f(u.uCorridor, S.corridor);
+    gl.uniform1f(u.uSpeck, S.speck); gl.uniform1f(u.uSheet, S.sheet);
+  }
+
+  private bg(): [number, number, number] {
+    const c = getComputedStyle(document.documentElement).getPropertyValue('--stage').trim() || '#101115';
+    const m = c.match(/^#([0-9a-f]{6})$/i);
+    if (!m) return [0.07, 0.07, 0.08];
+    const v = parseInt(m[1], 16);
+    return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
+  }
+
+  private render() {
+    this.needDraw = false;
+    const gl = this.gl, dpr = devicePixelRatio || 1;
+    const w = Math.max(1, Math.round(this.canvas.clientWidth * dpr)), h = Math.max(1, Math.round(this.canvas.clientHeight * dpr));
+    if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, w, h);
+    const bg = this.bg();
+    gl.clearColor(bg[0], bg[1], bg[2], 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    if (!this.t) return;
+    if (this.is3D) this.render3D(w, h, bg);
+    else this.render2D(w, h, bg);
+    this.onDraw();
+  }
+
+  private render2D(w: number, h: number, bg: number[]) {
+    const gl = this.gl, p = this.p2d, u = p.u;
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(p.p);
+    gl.bindVertexArray(this.vao2d);
+    this.common(p);
+    this.surfaceUniforms(p);
+    gl.uniform1i(u.uExport, 0);
+    gl.uniform1i(u.uMode, MODE[this.display]);
+    gl.uniform1f(u.uViewH, h);
+    gl.uniform1f(u.uRowOff, 0);
+    gl.uniform1f(u.uWipe, (this.surface?.wipe ?? 0.5) * w);
+    gl.uniform2f(u.uOrigin, this.view.panX, this.view.panY);
+    gl.uniform1f(u.uZoom, this.view.zoom);
+    gl.uniform3fv(u.uBg, bg);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindVertexArray(null);
+  }
+
+  private bakeAlbedo() {
+    const gl = this.gl, t = this.t!, sel = BAKE_SEL[this.display];
+    if (!sel || !this.hasSurface) return false;
+    if (!this.albedoDirty) return true;
+    const s = Math.min(1, 2048 / Math.max(t.w, t.h)), bw = Math.max(1, Math.round(t.w * s)), bh = Math.max(1, Math.round(t.h * s));
+    if (bw !== this.albedoSize.w || bh !== this.albedoSize.h || !this.albedoFbo) {
+      gl.bindTexture(gl.TEXTURE_2D, this.tex.Alb);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, bw, bh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      if (!this.albedoFbo) this.albedoFbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.albedoFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.tex.Alb, 0);
+      this.albedoSize = { w: bw, h: bh };
+    }
+    const p = this.pBake;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.albedoFbo);
+    gl.viewport(0, 0, bw, bh);
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(p.p);
+    gl.bindVertexArray(this.vao2d);
+    this.common(p);
+    this.surfaceUniforms(p);
+    gl.uniform2f(p.u.uOut, bw, bh);
+    gl.uniform1i(p.u.uSel, sel);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindVertexArray(null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.albedoDirty = false;
+    return true;
+  }
+
+  private render3D(w: number, h: number, bg: number[]) {
+    const gl = this.gl, t = this.t!;
+    const useAlb = this.bakeAlbedo();
+    gl.viewport(0, 0, w, h);
+    const c = this.cam, sx = this.worldW(), sz = this.worldH(), hm = t.heightRange * this.exaggeration;
+    const eye = [
+      c.tx + c.dist * Math.cos(c.pitch) * Math.sin(c.yaw),
+      c.ty + c.dist * Math.sin(c.pitch),
+      c.tz + c.dist * Math.cos(c.pitch) * Math.cos(c.yaw),
+    ];
+    this.eye = eye;
+    const proj = perspective((45 * Math.PI) / 180, w / h, Math.max(0.5, c.dist * 0.01), c.dist * 4 + t.worldSize * 4);
+    const vp = mul(proj, lookAt(eye, [c.tx, c.ty, c.tz], [0, 1, 0]));
+    this.vp = vp;
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    const p = this.p3d, u = p.u;
+    gl.useProgram(p.p);
+    gl.bindVertexArray(this.vao3d);
+    this.common(p);
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_2D, this.tex.Alb);
+    gl.uniform1i(u.uAlbedo, 8);
+    gl.uniform1f(u.uUseAlbedo, useAlb ? 1 : 0);
+    gl.uniform1i(u.uMode, MODE[this.display] >= 4 ? 1 : MODE[this.display]);
+    gl.uniformMatrix4fv(u.uVP, false, vp);
+    gl.uniform2f(u.uSize, sx, sz);
+    gl.uniform1f(u.uHeight, hm);
+    gl.uniform1i(u.uGridW, this.grid.w);
+    gl.uniform1i(u.uGridH, this.grid.h);
+    gl.uniform3fv(u.uEye, eye);
+    gl.uniform3fv(u.uBg, bg);
+    gl.uniform1f(u.uFogDist, c.dist * 1.2);
+    gl.drawElements(gl.TRIANGLES, this.grid.count, gl.UNSIGNED_INT, 0);
+
+    if (this.overlays.water) {
+      const pw = this.pWater;
+      gl.useProgram(pw.p);
+      gl.bindVertexArray(this.vao3d); // no attributes enabled; gl_VertexID drives the quad
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.uniformMatrix4fv(pw.u.uVP, false, vp);
+      gl.uniform2f(pw.u.uSize, sx, sz);
+      gl.uniform1f(pw.u.uY, this.overlays.waterLevel * hm);
+      gl.uniform3fv(pw.u.uEye, eye);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    }
+    gl.bindVertexArray(null);
+    gl.disable(gl.DEPTH_TEST);
+  }
+
+  // ------------------------------------------------------------------ exports (surface looks at source resolution)
+  /** Renders one surface layer at the terrain resolution. 8-bit RGBA rows, top to bottom. */
+  async renderSurface(sel: number, onRows: (px: Uint8Array | Float32Array, y0: number, rows: number) => Promise<void>, float = false) {
+    const gl = this.gl, t = this.t!, W = t.w, H = t.h, strip = Math.min(float ? 128 : 256, H);
+    const canFloat = float && !!gl.getExtension('EXT_color_buffer_float');
+    const fbo = gl.createFramebuffer(), tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE9);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (canFloat) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, W, strip, 0, gl.RGBA, gl.FLOAT, null);
+    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, strip, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error(`Could not allocate an export buffer ${W} px wide`);
+    const px = canFloat ? new Float32Array(W * strip * 4) : new Uint8Array(W * strip * 4);
+    const p = this.p2d;
+    try {
+      gl.disable(gl.DEPTH_TEST);
+      for (let y0 = 0; y0 < H; y0 += strip) {
+        const rows = Math.min(strip, H - y0);
+        gl.useProgram(p.p);
+        gl.bindVertexArray(this.vao2d);
+        this.common(p);
+        this.surfaceUniforms(p);
+        gl.uniform1i(p.u.uExport, sel);
+        gl.uniform1f(p.u.uRowOff, y0);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.viewport(0, 0, W, rows);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.readPixels(0, 0, W, rows, gl.RGBA, canFloat ? gl.FLOAT : gl.UNSIGNED_BYTE, px);
+        await onRows(px, y0, rows);
+        await new Promise(r => setTimeout(r, 0));
+      }
+    } finally {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
+      gl.bindVertexArray(null);
+      this.draw();
+    }
+    return canFloat;
+  }
+
+  /** Snapshot of the current view (for thumbnails / copy). */
+  snapshot(maxSide = 480): HTMLCanvasElement {
+    this.render();
+    const c = document.createElement('canvas'), s = Math.min(1, maxSide / Math.max(this.canvas.width, this.canvas.height));
+    c.width = Math.max(1, Math.round(this.canvas.width * s));
+    c.height = Math.max(1, Math.round(this.canvas.height * s));
+    c.getContext('2d')!.drawImage(this.canvas, 0, 0, c.width, c.height);
+    return c;
+  }
+
+  get eyePos() { return this.eye; }
+}

@@ -196,6 +196,13 @@ describe('generators and processes', () => {
     for (let i = 0; i < out.length; i++) { expect(Number.isFinite(out[i])).toBe(true); diff += Math.abs(out[i] - hills[i]); }
     expect(diff).toBeGreaterThan(0);
   });
+  it('hydraulic erosion does not dig trenches along the border', () => {
+    const N = 129, c = { w: N, h: N, cell: 8, range: 800 }, z = new Float32Array(N * N);
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) z[y * N + x] = 0.1 + 0.2 * Math.abs(Math.sin(x / 9) * Math.cos(y / 11));
+    const lo = z.reduce((m, v) => Math.min(m, v), 1);
+    const out = F.hydraulic(z, c, { ...F.DEFAULT_HYDRAULIC, density: 1.5 });
+    expect(out.reduce((m, v) => Math.min(m, v), 1)).toBeGreaterThanOrEqual(lo - 1e-6);
+  });
 });
 
 describe('engine scale', () => {

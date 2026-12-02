@@ -187,8 +187,13 @@ export function hydraulic(h0: Float32Array, c: Ctx, p: HydraulicP, prog?: Prog,
   const { w: W, h: H } = c, N = W * H;
   const k = c.range / c.cell;
   const h = new Float32Array(N);
-  for (let i = 0; i < N; i++) h[i] = h0[i] * k;
+  let hMin = Infinity;
+  for (let i = 0; i < N; i++) { h[i] = h0[i] * k; if (h[i] < hMin) hMin = h[i]; }
   const rand = mulberry(p.seed | 0);
+  // Droplets that leave the map carry their sediment with them, so the border is a sink that
+  // would deepen without limit. Fade erosion out near the border, and never dig below the
+  // lowest point of the input.
+  const EDGE = 8;
   const R = Math.max(1, Math.round(p.radius));
   const bo: number[] = [], bx: number[] = [], by: number[] = [], bw: number[] = [];
   let bsum = 0;
@@ -236,11 +241,12 @@ export function hydraulic(h0: Float32Array, c: Ctx, p: HydraulicP, prog?: Prog,
         sed -= dep;
         h[i] += dep * (1 - u) * (1 - v); h[i + 1] += dep * u * (1 - v); h[i + W] += dep * (1 - u) * v; h[i + W + 1] += dep * u * v;
       } else {
-        const amt = Math.min((cap - sed) * erodeRate, -dh);
+        const edge = Math.min(ix, iy, W - 1 - ix, H - 1 - iy);
+        const amt = Math.min((cap - sed) * erodeRate, -dh) * (edge >= EDGE ? 1 : edge / EDGE);
         for (let q = 0; q < BN; q++) {
           const nx = ix + bx[q], ny = iy + by[q];
           if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
-          const del = amt * bw[q];
+          const del = Math.min(amt * bw[q], Math.max(0, h[i + bo[q]] - hMin));
           h[i + bo[q]] -= del;
           sed += del;
         }

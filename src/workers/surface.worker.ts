@@ -394,8 +394,9 @@ function simulate(P) {
       const m = (h0[i] - fl[i]) * cell;                 // metres above the local floor
       const st = A[i * 4 + 1] * 90;                     // slope in degrees
       const ss = (x, a, b) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
-      // rock = raised AND steep-ish, or well above the floor, or very steep; gentle aprons stay scree / sand
-      rock[i] = Math.max(ss(m, 8, 22) * ss(st, 22, 32), ss(m, 50, 80), ss(st, 36, 46));
+      // rock fades in gradually with height above the floor and with slope, so sand banks
+      // and debris climb onto the lower flanks instead of meeting the rock at a hard line
+      rock[i] = Math.min(1, ss(m, 2, 70) * (0.35 + 0.65 * ss(st, 6, 30)) + 0.5 * ss(st, 34, 50));
       above[i] = m;
     }
     const prox = boxBlur(rock, W, H, Math.max(1, Math.round(70 / cell)));

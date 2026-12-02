@@ -2,6 +2,7 @@
 // for live previews in the New Terrain dialog.
 
 import { fractal, gnoise, smoothstep, clamp, type NoiseKind } from './noise';
+import { hydraulic, thermal, DEFAULT_HYDRAULIC } from './filters';
 import { duneField, sampleWrap, smoothWrap, SLAB } from './dunes';
 
 export type Preset = 'flat' | 'hills' | 'mountains' | 'alps' | 'dunes' | 'mesas' | 'jebels' | 'islands' | 'canyons';
@@ -199,78 +200,53 @@ function jebelTerrain(w: number, h: number, p: GenParams, prog?: (f: number) => 
     if (prog && (y & 63) === 0) prog((0.4 * y) / h);
   }
   const sorted = Float32Array.from(M).sort();
-  const t = sorted[Math.floor((1 - cover) * (n - 1))];
-  const inside = new Float32Array(n);
-  for (let i = 0; i < n; i++) inside[i] = M[i] > t ? 1 : 0;
+  const t = sorted[Math.floor((1 - cover) * (n - 1))], tTop = sorted[Math.floor(0.995 * (n - 1))];
 
-  // 2. distance to the rock edge (inside: dome profile; outside: scree apron)
-  const dIn = chamfer(inside, w, h, true), dOut = chamfer(inside, w, h, false);
-  // 3. compose
-  const out = new Float32Array(n);
+  // 2. compose. The block builds up gradually from the sand to its summit (no cut-out wall):
+  //    the big shape comes straight from the massif field, carved by joint-guided ridges and
+  //    ravines and by cross-grain slots, then eroded so gullies run down the flanks and their
+  //    debris spreads onto the floor.
+  const z = new Float32Array(n);
   const slotW = 9, slotSpacing = Math.max(60, 420 - p.detail * 25); // metres
-  const apronW = Math.max(20, H * 0.35);
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = y * w + x, X = x * cell, Y = y * cell;
       const u = X * ca + Y * sa, v = -X * sa + Y * ca;
       const floor = p.base * range + (fractal(X / 6000, Y / 6000, oW) - 0.5) * 14 + (fractal(X / 900, Y / 900, oJ) - 0.5) * 2;
-      let z = floor;
-      if (inside[i]) {
-        const din = dIn[i] * cell;
-        // steep wall over the first ~2 texels, then a broad dome
-        const wall = Math.min(1, din / (cell * 2));
-        // whaleback profile: rises all the way to the crest line instead of a flat plateau
-        const dome = Math.min(1, din / (size * 0.55));
-        let top = H * (0.62 + 0.38 * (1 - Math.pow(1 - dome, 2.2)));
-        // beehive domes (~150 m) and joint-guided ravines at two scales
-        const bee = fractal(u / 170, v / 190, oB);
-        const rav = fractal(u / 160, v / 420, oD) * 0.8 + fractal(u / 60, v / 140, oD) * 0.2;
-        top -= H * p.roughness * (0.4 * rav + 0.2 * (1 - bee)) * (0.35 + 0.65 * dome);
-        // fissure maze between knobs (~40–80 m): narrow, deep, both joint directions
-        const fis = Math.max(fractal(u / 55, v / 130, oF), fractal(u / 120, v / 50, oF) * 0.8);
-        top -= H * 0.22 * p.roughness * smoothstep(0.55, 0.85, fis) * dome;
-        // cross-grain joint slots: irregular spacing, varying width, many die out part-way
-        // (narrow slots, and wide corridors that split massifs into separate blocks)
-        for (const [sp, wob, wid, amp] of [[slotSpacing * 1.3, 1.1, 1.3, 1]] as const) {
-          const ph = v / sp + (fractal(u / 600, v / 900, oJ) - 0.5) * wob + (fractal(u / 150, v / 150, oJ) - 0.5) * 0.15;
-          const k = Math.round(ph), dSlot = Math.abs(ph - k) * sp;
-          const wS = slotW * wid * (0.6 + 0.9 * fractal(k * 3.1, u / 300, oJ));
-          const reach = smoothstep(0.4, 0.55, fractal(k * 2.3 + 5, u / 450, oJ)); // slot only exists along part of the block
-          const slot = (1 - smoothstep(wS * 0.35, wS, dSlot)) * reach * amp;
-          top -= (top - floor) * slot * Math.min(1, p.detail / 6);
-        }
-        z = floor + Math.max(0, top - floor) * (0.25 + 0.75 * wall);
-            } else {
-        const d = dOut[i] * cell;
-        const a = Math.max(0, 1 - d / apronW);
-        z = floor + H * 0.12 * a * a;                     // scree and sand ramp at the foot
-      }
-      out[i] = clamp(z / range, 0, 1);
+      const e = (M[i] - t) / Math.max(1e-6, tTop - t);   // 0 at the outline, 1 at the highest summits
+      if (e < -0.1) { z[i] = floor / range; continue; }
+      // profile: sand / scree ramp that climbs gradually, then the wall (its line wanders),
+      // then a rounded whaleback dome
+      const wallAt = 0.22 + 0.12 * (fractal(u / 260, v / 340, oW) - 0.5);
+      const ramp = Math.pow(smoothstep(-0.1, wallAt + 0.04, e), 1.6);
+      const wall = smoothstep(wallAt, wallAt + 0.05, e);
+      const dome = smoothstep(wallAt, 1, e);
+      let top = H * (0.22 * ramp + 0.5 * wall + 0.28 * (1 - (1 - dome) * (1 - dome)));
+      // joint-guided ridges and ravines (along and across the grain), beehive domes
+      const r = fractal(u / 140, v / 380, oD) * 0.65 + fractal(u / 380, v / 120, oD) * 0.35;
+      const bee = fractal(u / 170, v / 190, oB);
+      const cut = p.roughness * (0.45 * (1 - r) + 0.15 * (1 - bee)) * (0.3 + 0.7 * wall);
+      top *= 1 - cut;
+      // fissures between knobs
+      const fis = Math.max(fractal(u / 55, v / 130, oF), fractal(u / 120, v / 50, oF) * 0.8);
+      top *= 1 - 0.18 * p.roughness * smoothstep(0.6, 0.88, fis);
+      // cross-grain joint slots: dark lines across the blocks, many die out part-way
+      const ph = v / (slotSpacing * 1.3) + (fractal(u / 600, v / 900, oJ) - 0.5) * 1.1 + (fractal(u / 150, v / 150, oJ) - 0.5) * 0.15;
+      const k = Math.round(ph), dSlot = Math.abs(ph - k) * slotSpacing * 1.3;
+      const wS = slotW * 1.3 * (0.6 + 0.9 * fractal(k * 3.1, u / 300, oJ));
+      const reach = smoothstep(0.4, 0.55, fractal(k * 2.3 + 5, u / 450, oJ));
+      top *= 1 - 0.6 * (1 - smoothstep(wS * 0.35, wS, dSlot)) * reach * Math.min(1, p.detail / 6);
+      z[i] = (floor + Math.max(0, top)) / range;
     }
-    if (prog && (y & 63) === 0) prog(0.5 + (0.5 * y) / h);
+    if (prog && (y & 63) === 0) prog(0.3 + (0.3 * y) / h);
   }
+  // 3. weathering: rain carves gullies down the flanks and fans debris onto the floor,
+  //    then loose material settles to its angle of repose.
+  const c = { w, h, cell, range };
+  let out = hydraulic(z, c, { ...DEFAULT_HYDRAULIC, density: 0.8, lifetime: 80, capacity: 0.8, erosion: 0.4, radius: 1, seed: p.seed },
+    (_l, f) => prog?.(0.6 + 0.3 * f));
+  out = thermal(out, c, { talus: 50, iterations: 8, strength: 0.5 }, (_l, f) => prog?.(0.9 + 0.1 * f));
+  for (let i = 0; i < n; i++) out[i] = clamp(out[i], 0, 1);
   return out;
 }
 
-/** Two-pass chamfer distance (texels) to the nearest cell of the other class. */
-function chamfer(mask: Float32Array, w: number, h: number, fromInside: boolean): Float32Array {
-  const INF = 1e9, d = new Float32Array(w * h), D = Math.SQRT2;
-  for (let i = 0; i < d.length; i++) d[i] = (mask[i] > 0.5) === fromInside ? INF : 0;
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const i = y * w + x;
-    if (!d[i]) continue;
-    let v = d[i];
-    if (x > 0) v = Math.min(v, d[i - 1] + 1);
-    if (y > 0) { v = Math.min(v, d[i - w] + 1); if (x > 0) v = Math.min(v, d[i - w - 1] + D); if (x < w - 1) v = Math.min(v, d[i - w + 1] + D); }
-    d[i] = v;
-  }
-  for (let y = h - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--) {
-    const i = y * w + x;
-    if (!d[i]) continue;
-    let v = d[i];
-    if (x < w - 1) v = Math.min(v, d[i + 1] + 1);
-    if (y < h - 1) { v = Math.min(v, d[i + w] + 1); if (x < w - 1) v = Math.min(v, d[i + w + 1] + D); if (x > 0) v = Math.min(v, d[i + w - 1] + D); }
-    d[i] = v;
-  }
-  return d;
-}

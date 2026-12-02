@@ -3,23 +3,24 @@
 
 import { Terrain, type Rect } from '../core/terrain';
 import { hexLin, type SurfaceData, type SurfaceSettings } from '../core/surface';
-import { FS_2D, FS_3D, FS_BAKE, FS_WATER, VS_3D, VS_FULL, VS_WATER } from './shaders';
+import { FS_2D, FS_3D, FS_BAKE, FS_SKY, FS_WATER, SKY_HORIZON_SRGB, VS_3D, VS_FULL, VS_WATER } from './shaders';
 import { invert, lookAt, mul, perspective, transform } from './math';
 
-export type Display = 'height' | 'shaded' | 'slope' | 'elevation' | 'albedo' | 'splat' | 'wind' | 'index' | 'compare';
+export type Display = 'height' | 'shaded' | 'slope' | 'elevation' | 'satellite' | 'albedo' | 'splat' | 'wind' | 'index' | 'compare';
 export const DISPLAYS: { id: Display; label: string; surface?: boolean }[] = [
   { id: 'shaded', label: 'Shaded' },
   { id: 'height', label: 'Height' },
   { id: 'elevation', label: 'Elevation' },
   { id: 'slope', label: 'Slope' },
+  { id: 'satellite', label: 'Satellite', surface: true },
   { id: 'albedo', label: 'Albedo', surface: true },
   { id: 'splat', label: 'Splat', surface: true },
   { id: 'index', label: 'Index', surface: true },
   { id: 'wind', label: 'Wind', surface: true },
   { id: 'compare', label: 'Compare', surface: true },
 ];
-const MODE: Record<Display, number> = { height: 0, shaded: 1, slope: 2, elevation: 3, albedo: 4, splat: 5, wind: 6, index: 7, compare: 8 };
-const BAKE_SEL: Partial<Record<Display, number>> = { albedo: 1, splat: 2, wind: 10, index: 11, compare: 1 };
+const MODE: Record<Display, number> = { height: 0, shaded: 1, slope: 2, elevation: 3, albedo: 4, splat: 5, wind: 6, index: 7, compare: 8, satellite: 9 };
+const BAKE_SEL: Partial<Record<Display, number>> = { satellite: 1, albedo: 1, splat: 2, wind: 10, index: 11, compare: 1 };
 
 interface Prog { p: WebGLProgram; u: Record<string, WebGLUniformLocation> }
 
@@ -44,9 +45,10 @@ export class Renderer {
   hasRef = false;
   onDraw: () => void = () => {};
 
-  private p2d!: Prog; private p3d!: Prog; private pBake!: Prog; private pWater!: Prog;
+  private p2d!: Prog; private p3d!: Prog; private pBake!: Prog; private pWater!: Prog; private pSky!: Prog;
   private texH!: WebGLTexture;
-  private tex: Record<'A' | 'B' | 'C' | 'D' | 'E' | 'P' | 'Ref' | 'Alb', WebGLTexture> = {} as any;
+  private tex: Record<'A' | 'B' | 'C' | 'D' | 'E' | 'P' | 'Ref' | 'Alb' | 'Light', WebGLTexture> = {} as any;
+  hasLight = false;
   private vao2d!: WebGLVertexArrayObject;
   private vao3d!: WebGLVertexArrayObject;
   private ibo: WebGLBuffer | null = null;
@@ -102,6 +104,7 @@ export class Renderer {
     this.pBake = this.program(VS_FULL, FS_BAKE);
     this.p3d = this.program(VS_3D, FS_3D);
     this.pWater = this.program(VS_WATER, FS_WATER);
+    this.pSky = this.program(VS_FULL, FS_SKY);
     this.vao2d = gl.createVertexArray()!;
     gl.bindVertexArray(this.vao2d);
     const vb = gl.createBuffer();
@@ -115,7 +118,7 @@ export class Renderer {
     gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
 
     this.texH = this.mkTex(gl.NEAREST);
-    for (const k of ['A', 'B', 'C', 'D', 'E', 'P', 'Ref', 'Alb'] as const) this.tex[k] = this.mkTex(gl.LINEAR);
+    for (const k of ['A', 'B', 'C', 'D', 'E', 'P', 'Ref', 'Alb', 'Light'] as const) this.tex[k] = this.mkTex(gl.LINEAR);
   }
 
   private mkTex(filter: number) {
@@ -226,6 +229,17 @@ export class Renderer {
   }
 
   surfaceChanged() { this.albedoDirty = true; this.draw(); }
+
+  /** Sun visibility + occlusion (RG8), see lightmap.ts. */
+  setLight(l: { w: number; h: number; data: Uint8Array } | null) {
+    const gl = this.gl;
+    this.hasLight = !!l;
+    if (l) {
+      gl.bindTexture(gl.TEXTURE_2D, this.tex.Light);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, l.w, l.h, 0, gl.RG, gl.UNSIGNED_BYTE, l.data);
+    }
+    this.draw();
+  }
 
   // ------------------------------------------------------------------ view
   fit() {
@@ -357,6 +371,10 @@ export class Renderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texH);
     gl.uniform1i(u.uH, 0);
+    gl.activeTexture(gl.TEXTURE10);
+    gl.bindTexture(gl.TEXTURE_2D, this.tex.Light);
+    if (u.uLight) gl.uniform1i(u.uLight, 10);
+    gl.uniform1f(u.uHasLight, this.hasLight ? 1 : 0);
     gl.uniform2f(u.uTex, t.w, t.h);
     gl.uniform1f(u.uK, t.heightRange / t.cell);
     gl.uniform3fv(u.uSun, this.sunVec());
@@ -474,6 +492,7 @@ export class Renderer {
   }
 
   private render3D(w: number, h: number, bg: number[]) {
+    void bg;
     const gl = this.gl, t = this.t!;
     const useAlb = this.bakeAlbedo();
     gl.viewport(0, 0, w, h);
@@ -488,6 +507,20 @@ export class Renderer {
     const vp = mul(proj, lookAt(eye, [c.tx, c.ty, c.tz], [0, 1, 0]));
     this.vp = vp;
 
+    // sky first (no depth), then the terrain fogs into the horizon haze
+    const inv = invert(vp);
+    if (inv) {
+      const sv = this.sunVec(), ps = this.pSky;
+      gl.disable(gl.DEPTH_TEST);
+      gl.useProgram(ps.p);
+      gl.bindVertexArray(this.vao2d);
+      gl.uniformMatrix4fv(ps.u.uInvVP, false, inv);
+      gl.uniform3fv(ps.u.uEye, eye);
+      gl.uniform3f(ps.u.uSunW, sv[0], sv[2], sv[1]);
+      gl.uniform2f(ps.u.uView, w, h);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    bg = SKY_HORIZON_SRGB;
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
     const p = this.p3d, u = p.u;

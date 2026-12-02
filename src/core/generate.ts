@@ -2,6 +2,7 @@
 // for live previews in the New Terrain dialog.
 
 import { fractal, gnoise, smoothstep, clamp, type NoiseKind } from './noise';
+import { duneField, sampleWrap, smoothWrap, SLAB } from './dunes';
 
 export type Preset = 'flat' | 'hills' | 'mountains' | 'alps' | 'dunes' | 'mesas' | 'islands' | 'canyons';
 
@@ -24,13 +25,19 @@ export interface GenParams {
   /** Final height window. */
   base: number;
   height: number;
+  /** Dunes: direction the wind blows from, degrees (0 = north). */
+  windDir?: number;
+  /** World size and height range of the target terrain (dunes are simulated at true scale). */
+  world?: number;
+  range?: number;
 }
 
 export const PRESETS: { id: Preset; label: string; p: Partial<GenParams> }[] = [
   { id: 'hills', label: 'Rolling hills', p: { scale: 3, detail: 6, roughness: 0.45, kind: 'fbm', warp: 0.4, falloff: 0, terraces: 0, base: 0.1, height: 0.35 } },
   { id: 'mountains', label: 'Mountains', p: { scale: 1.8, detail: 8, roughness: 0.48, kind: 'ridged', warp: 0.5, falloff: 0, terraces: 0, base: 0.05, height: 0.7 } },
   { id: 'alps', label: 'Alpine peaks', p: { scale: 2.2, detail: 9, roughness: 0.5, kind: 'ridged', warp: 0.8, falloff: 0, terraces: 0, base: 0.02, height: 0.85 } },
-  { id: 'dunes', label: 'Dunes', p: { scale: 5, detail: 5, roughness: 0.4, kind: 'fbm', warp: 0.8, falloff: 0, terraces: 0, base: 0.1, height: 0.25 } },
+  // dunes: scale = dune size, detail = maturity, roughness = sand supply, warp = wind spread (see duneTerrain)
+  { id: 'dunes', label: 'Dunes', p: { scale: 1, detail: 6, roughness: 0.55, kind: 'fbm', warp: 0.15, falloff: 0, terraces: 0, base: 0.05, height: 0.25, windDir: 300 } },
   { id: 'mesas', label: 'Desert mesas', p: { scale: 3.2, detail: 7, roughness: 0.5, kind: 'fbm', warp: 0.3, falloff: 0, terraces: 0, base: 0.05, height: 0.4 } },
   { id: 'canyons', label: 'Canyons', p: { scale: 2.5, detail: 7, roughness: 0.5, kind: 'billow', warp: 0.9, falloff: 0, terraces: 7, base: 0.1, height: 0.6 } },
   { id: 'islands', label: 'Island', p: { scale: 2.2, detail: 8, roughness: 0.5, kind: 'fbm', warp: 0.7, falloff: 0.32, terraces: 0, base: 0, height: 0.7 } },
@@ -45,6 +52,7 @@ export function defaultGen(preset: Preset = 'hills', seed = 1): GenParams {
 export function generate(w: number, h: number, p: GenParams, prog?: (f: number) => void): Float32Array {
   const out = new Float32Array(w * h);
   if (p.preset === 'flat' || p.height <= 0) { out.fill(p.base); return out; }
+  if (p.preset === 'dunes') return duneTerrain(w, h, p, prog);
   const L = Math.max(w, h);
   const o = { octaves: Math.max(1, Math.round(p.detail)), lacunarity: 2.03, gain: p.roughness, seed: p.seed, kind: p.kind };
   const ow = { octaves: 4, lacunarity: 2, gain: 0.5, seed: p.seed + 101, kind: 'fbm' as NoiseKind };
@@ -62,16 +70,6 @@ export function generate(w: number, h: number, p: GenParams, prog?: (f: number) 
           const f = fractal(u, v, o), r = 1 - Math.abs(2 * fractal(u * 1.7 + 40, v * 1.7 + 11, { ...o, octaves: 6 }) - 1);
           e = 0.6 * f + 0.4 * r * r * f * 1.6;
           e += 0.16 * smoothstep(0.5, 0.54, e) + 0.1 * smoothstep(0.66, 0.69, e);
-          break;
-        }
-        case 'dunes': {
-          // asymmetric transverse ridges: gentle windward, steep slip face
-          const n = fractal(u * 0.5, v * 0.5, { ...o, octaves: 4 });
-          const ph = u * 2.2 + n * 3 + gnoise(u * 0.8, v * 0.3, p.seed + 7) * 0.6;
-          const t = ph - Math.floor(ph);
-          const wave = t < 0.78 ? t / 0.78 : 1 - (t - 0.78) / 0.22;
-          const amp = 0.55 + 0.45 * fractal(u * 0.35 + 3, v * 0.35, { ...o, octaves: 3 });
-          e = 0.35 * n + 0.65 * wave * wave * (3 - 2 * wave) * amp;
           break;
         }
         case 'alps': {
@@ -106,6 +104,47 @@ export function generate(w: number, h: number, p: GenParams, prog?: (f: number) 
       }
       out[i] = clamp(p.base + e * p.height, 0, 1);
     }
+  }
+  return out;
+}
+
+/** Dune-control mapping for the generic sliders, shared with the dialog labels. */
+export const duneSettings = (p: GenParams) => ({
+  sand: 1 + ((p.roughness - 0.2) / 0.6) * 9,
+  sweeps: 60 + Math.round(p.detail) * 40,
+  spread: Math.min(1, p.warp / 2),
+});
+
+/**
+ * Simulated dune field at true scale: the slab model runs on a periodic grid
+ * whose cells are ~4 px × dune size, then is rotated to the wind direction
+ * and sampled with a smooth cubic filter.
+ */
+function duneTerrain(w: number, h: number, p: GenParams, prog?: (f: number) => void): Float32Array {
+  const L = Math.max(w, h), world = p.world ?? 2016, range = p.range ?? 512;
+  // dune size is set in metres (8 m simulation cells at size 1), so a preview and
+  // the full-size terrain grow the same field; previews run at half resolution
+  let n = Math.min(512, Math.max(32, 1 << Math.round(Math.log2(world / (8 * Math.max(0.25, p.scale))))));
+  const preview = L <= 300;
+  if (preview) n = Math.max(32, n >> 1);
+  const ds = duneSettings(p);
+  const g = smoothWrap(duneField({ n, sand: ds.sand, sweeps: preview ? ds.sweeps * 0.6 : ds.sweeps, spread: ds.spread, seed: p.seed }, f => prog?.(f * 0.9)), n, 1);
+  // one slab is a third of a simulation cell; × height/0.25 as a vertical dial
+  const cellM = world / n;
+  const k = ((SLAB * cellM) / range) * (p.height / 0.25);
+  const from = ((p.windDir ?? 300) * Math.PI) / 180;
+  const bx = -Math.sin(from), by = Math.cos(from); // direction the sand moves, image space
+  const s = n / L, out = new Float32Array(w * h);
+  const ow = { octaves: 4, lacunarity: 2, gain: 0.5, seed: p.seed + 17, kind: 'fbm' as NoiseKind };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const px = x - w / 2, py = y - h / 2;
+      const u = (px * bx + py * by) * s + n / 2, v = (-px * by + py * bx) * s + n / 2;
+      // gentle undulation of the interdune floor, so bare ground isn't perfectly flat
+      const floor = (fractal((x / L) * 3, (y / L) * 3, ow) - 0.5) * (4 / range);
+      out[y * w + x] = clamp(p.base + floor + Math.max(0, sampleWrap(g, n, u, v)) * k, 0, 1);
+    }
+    if (prog && (y & 63) === 0) prog(0.9 + (0.1 * y) / h);
   }
   return out;
 }

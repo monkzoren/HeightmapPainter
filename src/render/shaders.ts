@@ -18,6 +18,9 @@ uniform vec4 uBrush;            // x, y (sample coords), radius, visible
 uniform vec4 uRampA;            // ramp preview: a.xy, b.xy (sample coords) – used when uRampOn > 0
 uniform vec2 uRampB;
 uniform float uRampOn;
+uniform sampler2D uLight;       // RG8: sun visibility, ambient occlusion
+uniform float uHasLight;
+vec2 lightAt(vec2 s){ return uHasLight > .5 ? texture(uLight, (s + .5) / uTex).rg : vec2(1.); }
 
 float H(ivec2 p){ p = clamp(p, ivec2(0), ivec2(uTex) - 1); return texelFetch(uH, p, 0).r; }
 float Hs(vec2 s){ // bilinear, s in sample coords (integer = texel centre)
@@ -193,7 +196,7 @@ ${SURFACE}
 uniform vec2 uOrigin;      // screen px of texel (0,0) corner
 uniform float uZoom;       // screen px per texel
 uniform float uViewH, uRowOff, uWipe;
-uniform int uMode;         // display: 0 height 1 shaded 2 slope 3 elevation 4 albedo 5 splat 6 wind 7 index 8 compare
+uniform int uMode;         // display: 0 height 1 shaded 2 slope 3 elevation 4 albedo 5 splat 6 wind 7 index 8 compare 9 satellite
 uniform int uExport;       // >0: render a surface layer at source resolution (sel code)
 uniform vec3 uBg;
 out vec4 o;
@@ -214,7 +217,22 @@ void main(){
   vec2 s = t - .5, uv = t / uTex;
   float h = Hs(s), shade;
   vec3 c;
-  if (uMode >= 4 && uHasSurface > .5) {
+  if (uMode == 9) {
+    // satellite: albedo lit by the sun, with cast shadows, sky light and occlusion
+    vec3 alb = uHasSurface > .5 ? pow(surface(uv, 1).rgb, vec3(2.2)) : vec3(.42, .33, .24);
+    vec2 g = grad(s);
+    vec3 n = normalize(vec3(-g, 1.));
+    vec2 L = lightAt(s);
+    float diff = clamp(dot(n, uSun), 0., 1.) * L.x;
+    float sky = (.55 + .45 * n.z) * L.y;
+    // fill light: blue sky from above plus warm light bounced off the surrounding ground
+    vec3 fill = vec3(.22, .26, .34) * sky + alb * .55 * (1. - .5 * n.z) * L.y;
+    vec3 lin = alb * (diff * vec3(1.0, .97, .92) * 1.85 + fill);
+    lin = lin / (1. + lin * .18);                      // gentle shoulder, like a sensor
+    c = toSRGB(lin * 1.02);
+    c = mix(vec3(dot(c, vec3(.2126, .7152, .0722))), c, .86); // sensors and haze mute saturation
+    c = mix(c, vec3(.62, .66, .72), .04);                       // a breath of atmosphere
+  } else if (uMode >= 4 && uHasSurface > .5) {
     int sel = uMode == 4 ? 1 : uMode == 5 ? 2 : uMode == 6 ? 10 : 11;
     if (uMode == 8) {
       float d = gl_FragCoord.x - uWipe;
@@ -290,7 +308,9 @@ void main(){
     base = pow(terrainColor(uMode, vS, h, shade), vec3(2.2));
   }
   float hemi = .5 + .5 * n.y;
-  vec3 lin = base * (diff * vec3(1., .96, .9) * 1.25 + mix(vec3(.10, .09, .08), vec3(.20, .24, .30), hemi));
+  vec2 L = lightAt(vS);
+  vec3 lin = base * (diff * L.x * vec3(1., .96, .9) * 1.5 + (mix(vec3(.10, .09, .08), vec3(.22, .26, .34), hemi) + base * .45 * (1. - .5 * n.y)) * L.y);
+  lin = lin / (1. + lin * .18);
   vec3 c = toSRGB(lin);
   c = overlays(c, vS, h);
   float fog = clamp((length(vW - uEye) - uFogDist) / (uFogDist * 3.), 0., .85);
@@ -320,3 +340,24 @@ void main(){
   float fres = pow(1. - clamp(v.y, 0., 1.), 3.);
   o = vec4(mix(vec3(.08, .24, .36), vec3(.55, .68, .78), fres), .55 + .35 * fres);
 }`;
+
+// Sky behind the 3D view: haze at the horizon, blue overhead, a glow around the sun.
+export const FS_SKY = `#version 300 es
+precision highp float;
+uniform mat4 uInvVP;
+uniform vec3 uEye, uSunW;
+uniform vec2 uView;
+out vec4 o;
+vec3 toSRGB(vec3 c){ return mix(c*12.92, 1.055*pow(max(c, vec3(0.)), vec3(1./2.4)) - .055, step(.0031308, c)); }
+void main(){
+  vec2 ndc = gl_FragCoord.xy / uView * 2. - 1.;
+  vec4 p = uInvVP * vec4(ndc, 1., 1.);
+  vec3 d = normalize(p.xyz / p.w - uEye);
+  float up = clamp(d.y, -.2, 1.);
+  vec3 zenith = vec3(.16, .32, .62), horizon = vec3(.72, .74, .76);
+  vec3 c = mix(horizon, zenith, pow(smoothstep(-.02, .6, up), .55));
+  float s = max(dot(d, normalize(uSunW)), 0.);
+  c += vec3(1., .85, .6) * (pow(s, 900.) * 6. + pow(s, 12.) * .22);
+  o = vec4(toSRGB(c * .9), 1.);
+}`;
+export const SKY_HORIZON_SRGB = [0.84, 0.85, 0.86];

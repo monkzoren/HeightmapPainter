@@ -1,6 +1,6 @@
 import type { App } from '../app';
 import { BLENDS, type Layer, type LayerKind } from '../core/terrain';
-import { DEFAULT_SURFACE, LAYER_NAMES, SURFACE_SECTIONS, matchColours, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceSettings } from '../core/surface';
+import { DEFAULT_SURFACE, LAYER_NAMES, LOOKS, SURFACE_SECTIONS, matchColours, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceSettings } from '../core/surface';
 import { icon } from './icons';
 import { openResize } from './dialogs';
 import { $, esc, toast } from './dom';
@@ -211,6 +211,7 @@ export function renderInspector(el: HTMLElement, app: App) {
   el.innerHTML = `
     <header><h3>${icon('silt', 15)} Surface</h3><button class="pill-btn primary" data-act="analyse" ${sd.running ? 'disabled' : ''}>${icon('play', 13)} ${sd.data ? 'Re-run' : 'Analyse'}</button></header>
     <p class="status">${status}</p>
+    <div class="looks">${LOOKS.map(l => `<button class="chip" data-look="${l.id}" title="Apply the ${esc(l.label)} look">${esc(l.label)}</button>`).join('')}</div>
     <div class="insp-scroll">
       <details class="sec" open><summary>Layer colours</summary>
         <div class="swatch-grid">${LAYER_NAMES.map((n, i) => `<label><input type="color" value="${S.colors[i]}" data-color="${i}"><span>${i} ${n}</span></label>`).join('')}</div>
@@ -269,6 +270,15 @@ export function bindInspector(el: HTMLElement, app: App) {
     app.surfaceSettingChanged(kind);
   });
   el.addEventListener('click', async e => {
+    const look = (e.target as HTMLElement).closest('[data-look]') as HTMLElement | null;
+    if (look) {
+      const l = LOOKS.find(x => x.id === look.dataset.look)!;
+      Object.assign(app.S, JSON.parse(JSON.stringify(l.patch)));
+      app.surfaceSettingChanged('live');
+      app.refreshPanels();
+      toast(`${l.label} look`);
+      return;
+    }
     const b = (e.target as HTMLElement).closest('[data-act]') as HTMLElement | null;
     if (!b) return;
     switch (b.dataset.act) {

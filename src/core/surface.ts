@@ -111,3 +111,27 @@ export function matchColours(px: Uint8ClampedArray): { colors: string[]; tints: 
 }
 
 export interface SurfaceData { W: number; H: number; A: Float32Array; B: Float32Array; C: Float32Array; D: Float32Array; E: Float32Array; cell: number; ms: number }
+
+/**
+ * One-click looks. Only "live" settings, so applying one never re-runs the
+ * simulation. Colour slots: 0 bedrock (steep), 1 flat ground, 2 debris /
+ * gravel, 3 silt / pans, 4 wind-laid sand. On dune fields slot 1 is the
+ * dominant sand colour, so the slope cut-off is raised above the slip-face angle.
+ */
+const DUNE_BASE: Partial<SurfaceSettings> = {
+  slopeCut: 40, windStr: 0.12, siltAmt: 0.25, pondAmt: 0.2, debrisAmt: 0.2, flowAmt: 0.1, flowThr: 0.85, contrast: 1.4,
+  jitScale: 220, jitAmp: 0.1, macro: 0.55, macroBroad: 0.6, relief: 0.25, strata: 0, strataScale: 6, bleach: 0.15,
+  sheet: 0.3, chanDark: 0.15, corridor: 0.1, trunk: 0.15, speck: 0.08,
+};
+export const LOOKS: { id: string; label: string; patch: Partial<SurfaceSettings> }[] = [
+  { id: 'sahara', label: 'Sahara', patch: { ...DUNE_BASE, colors: ['#9a6a45', '#c98f57', '#a4825f', '#d2b38a', '#cf9558'], tints: ['#c8773d', '#a98d72'] } },
+  { id: 'namib', label: 'Namib', patch: { ...DUNE_BASE, colors: ['#7d4b31', '#b8653a', '#7c6150', '#cdb89c', '#bf6d3f'], tints: ['#b0512a', '#94796b'] } },
+  { id: 'arabia', label: "Rub' al Khali", patch: { ...DUNE_BASE, colors: ['#94704f', '#c99a6d', '#a08a6c', '#d8c7a8', '#cfa071'], tints: ['#c3834d', '#ab987f'] } },
+  {
+    id: 'painter', label: 'Painter default', patch: {
+      colors: DEFAULT_COLORS.slice(), tints: DEFAULT_TINTS.slice(), slopeCut: 2, windStr: 1, siltAmt: 1, pondAmt: 0.65, debrisAmt: 0.71, flowAmt: 1,
+      flowThr: 0.61, contrast: 1, jitScale: 116, jitAmp: 0.37, macro: 1.04, macroBroad: 0.5, relief: 0.17, strata: 0.95, strataScale: 4,
+      bleach: 0.37, sheet: 1.5, chanDark: 0.49, corridor: 1.35, trunk: 1, speck: 0,
+    },
+  },
+];

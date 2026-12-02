@@ -6,6 +6,7 @@ import { JobRunner, isCancel } from './core/jobs';
 import { DEFAULT_SURFACE, type SurfaceData, type SurfaceSettings } from './core/surface';
 import { smoothstep } from './core/noise';
 import { Renderer, DISPLAYS, type Display } from './render/renderer';
+import { computeLightmap } from './render/lightmap';
 import type { TerrainJob } from './workers/terrain.worker';
 import type { Platform, ProjectMeta } from './platform';
 import { saveProject, loadProject, metaOf, thumbnail, canvasBlob, type SavedView } from './project';
@@ -85,6 +86,7 @@ export class App {
   busy = false;
 
   private saveTimer = 0;
+  private lightTimer = 0;
   private dirty = false;
   private saving: Promise<void> | null = null;
   private stroke: Stroke | null = null;
@@ -148,7 +150,9 @@ export class App {
     if (this.surf.P) this.r.setPaint(this.surf.P, this.surf.W, this.surf.H);
     if (opts.view) this.applyView(opts.view);
     [this.r.minH, this.r.maxH] = t.range();
+    this.r.setLight(null);
     try { this.r.setTerrain(t); } catch (e: any) { toast(e.message, 'err'); }
+    this.scheduleLight(0);
     this.r.fit();
     store('lastProject', t.id);
     this.refreshAll();
@@ -195,6 +199,7 @@ export class App {
     [this.r.minH, this.r.maxH] = t.range();
     this.r.updateAll();
     this.heightChanged();
+    this.scheduleLight();
     this.refreshPanels();
     if (save) this.scheduleSave();
   }
@@ -205,6 +210,16 @@ export class App {
     t.composite(r);
     this.r.updateRect(r);
     this.heightChanged();
+    if (!this.stroke) this.scheduleLight();
+  }
+
+  /** Recomputes cast shadows + occlusion shortly after the height or the sun changes. */
+  scheduleLight(delay = 200) {
+    clearTimeout(this.lightTimer);
+    this.lightTimer = window.setTimeout(() => {
+      if (!this.t || this.stroke) return;
+      try { this.r.setLight(computeLightmap(this.t, this.r.sun)); } catch (e) { console.error(e); }
+    }, delay);
   }
 
   private heightChanged() {
@@ -528,7 +543,7 @@ export class App {
     if (v.exaggeration) this.r.exaggeration = v.exaggeration;
     this.r.meshQuality = load('meshQuality', 1024);
   }
-  viewChanged() { store('view', this.viewState()); this.r.draw(); this.refreshViewbar(); this.refreshSurfacePill(); this.scheduleSaveQuiet(); }
+  viewChanged() { store('view', this.viewState()); this.scheduleLight(60); this.r.draw(); this.refreshViewbar(); this.refreshSurfacePill(); this.scheduleSaveQuiet(); }
   private scheduleSaveQuiet() { if (this.t) { this.dirty = true; clearTimeout(this.saveTimer); this.saveTimer = window.setTimeout(() => void this.flush(), 2500); } }
 
   // ================================================================== UI refresh
@@ -795,6 +810,7 @@ export class App {
     const label = this.tools.find(x => x.id === st.tool)?.label ?? 'Sculpt';
     this.hist.push(st.rec.finish(label, (_l, r) => { this.regionChanged(r); this.scheduleSave(); }));
     this.scheduleSave();
+    this.scheduleLight();
   }
 
   brushChanged() {

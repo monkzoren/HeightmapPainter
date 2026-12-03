@@ -516,7 +516,8 @@ export class App {
   // While a Simulation or Wind slider is dragged, a second worker analyses the terrain at
   // PREVIEW_RES. A simulation preview replaces the whole surface until the next full analysis;
   // a wind preview only replaces the wind layers, until the full wind arrives.
-  private heightVersion = 0;
+  /** Bumped whenever the composited heights change; the Unreal live link re-sends the heightmap when it moves. */
+  heightVersion = 0;
   private prev = { wanted: '' as '' | 'sim' | 'wind', running: false, heights: -1, sim: '' };
 
   private requestPreview(kind: 'sim' | 'wind') {

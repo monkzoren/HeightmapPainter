@@ -5,7 +5,7 @@ import { modal } from './dialogs';
 import { icon } from './icons';
 import { esc } from './dom';
 import { TEXTURES, type TextureKind } from '../link/unreal';
-import { mapOverlaps, readUses, sources, type ReadUse } from '../link/protocol';
+import { APP_EDIT_LAYER, mapOverlaps, readUses, sources, type ReadUse } from '../link/protocol';
 
 /** Shown before a source's name, so "Weight · Debris" and "Colour layer · Debris" read apart when the list is closed. */
 const KIND = { Weights: 'Weight', Masks: 'Mask', 'Colour layers': 'Colour layer' } as const;
@@ -18,7 +18,7 @@ export function openUnreal(app: App) {
   const render = () => {
     const s = L.status, ls = L.landscape, busy = !!L.busy;
     const srcs = sources(app.S.model), groups = [...new Set(srcs.map(x => x.group))];
-    const block = s ? L.sendBlocker() : '';
+    const block = s ? L.sendBlocker() : '', hBlock = s && L.cfg.sendHeights ? L.heightsBlocker() : '', sBlock = s && L.wantsSurface ? L.surfaceBlocker() : '';
     const srcOpts = (sel: string) => (srcs.some(x => x.id === sel) ? '' : '<option value="" selected>Choose…</option>') + groups.map(g =>
       `<optgroup label="${g}">${srcs.filter(x => x.group === g).map(x => `<option value="${x.id}" title="${esc(x.tip)}" ${x.id === sel ? 'selected' : ''}>${KIND[x.group]} · ${esc(x.label)}</option>`).join('')}</optgroup>`).join('');
     const layerOpts = (sel: string) => `<option value="">Don't send</option>` + (ls?.layers ?? []).map(l =>
@@ -78,10 +78,13 @@ export function openUnreal(app: App) {
       </section>
       <section class="ue-sec">
         <h4>4 · Send</h4>
-        ${block ? `<p class="note">${esc(block)}</p>` : ''}
+        <label class="check" title="The terrain as it is here becomes the landscape's heights. The app keeps them in an edit layer of its own, on top of your other edit layers, and never changes those."><input type="checkbox" id="ue-heights" ${L.cfg.sendHeights ? 'checked' : ''}> Heightmap <span class="muted small">→ edit layer "${APP_EDIT_LAYER}"</span></label>
+        ${hBlock ? `<p class="note">Heightmap: ${esc(hBlock)}</p>` : ''}
+        ${sBlock && sBlock !== hBlock ? `<p class="note">Paint layers and textures: ${esc(sBlock)}</p>` : ''}
+        ${block && block !== hBlock && block !== sBlock ? `<p class="note">${esc(block)}</p>` : ''}
         <div class="row">
           <button class="primary" data-act="push" ${busy || block ? 'disabled' : ''}>${icon('export', 15)} Send to Unreal</button>
-          <label class="check ue-live" title="Re-read the landscape whenever it is edited in Unreal (then re-analyse), and re-send whenever you change the surface here"><input type="checkbox" id="ue-live" ${L.live ? 'checked' : ''} ${ls ? '' : 'disabled'}> Live</label>
+          <label class="check ue-live" title="Re-read the landscape whenever it is edited in Unreal (then re-analyse), and re-send whenever you change the heights or the surface here"><input type="checkbox" id="ue-live" ${L.live ? 'checked' : ''} ${ls ? '' : 'disabled'}> Live</label>
         </div>
         <p class="muted small">Each send is one undo step in Unreal. Save the level and the new textures there to keep them.</p>
       </section>`}
@@ -130,6 +133,7 @@ export function openUnreal(app: App) {
     else if (el.dataset.src !== undefined) L.cfg.map[Number(el.dataset.src)].src = el.value;
     else if (el.dataset.map !== undefined) L.cfg.map[Number(el.dataset.map)].layer = el.value;
     else if (el.id === 'ue-clear') L.cfg.clearOthers = el.checked;
+    else if (el.id === 'ue-heights') L.cfg.sendHeights = el.checked;
     else if (el.dataset.tex) {
       const id = el.dataset.tex as TextureKind;
       L.cfg.textures = el.checked ? [...new Set([...L.cfg.textures, id])] : L.cfg.textures.filter(x => x !== id);

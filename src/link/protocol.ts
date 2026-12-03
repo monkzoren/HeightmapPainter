@@ -5,12 +5,16 @@
 //   GET  /hp/status                         JSON: engine, project, landscapes
 //   GET  /hp/heights?landscape=ID&y0=&y1=   rows y0..y1-1 of the landscape, uint16 little-endian
 //   GET  /hp/layer?landscape=ID&layer=NAME&y0=&y1=   rows of one paint layer's weights, uint8 (protocol 2)
+//   POST /hp/heights/set?landscape=ID      JSON body: the final heights, from an uploaded uint16 blob; the plugin
+//                                         keeps them in an edit layer of its own (protocol 3)
 //   POST /hp/blob?id=&offset=&total=        one chunk of a large upload (kept until used)
 //   POST /hp/weights?landscape=ID           JSON body: paint-layer weights from uploaded blobs
 //   POST /hp/texture                        JSON body: texture asset from an uploaded RGBA blob
 
 export const DEFAULT_PORT = 30090;
-export const PROTOCOL = 2;
+export const PROTOCOL = 3;
+/** The edit layer in Unreal that holds the app's heights. The app writes it and never reads it back. */
+export const APP_EDIT_LAYER = 'Heightmap Painter';
 /** Largest single request or response body. */
 export const CHUNK = 4 * 1024 * 1024;
 
@@ -25,8 +29,10 @@ export interface UeLandscape {
   locationZ: number;
   layers: UeLayer[];
   editLayers: string[];
-  /** Bumped whenever the landscape is edited in the editor. */
+  /** Bumped whenever the landscape is edited in the editor (not by what the app sends). */
   revision: number;
+  /** True if the landscape has edit layers, so the app can keep its heights in one (protocol 3). */
+  canPushHeights?: boolean;
 }
 export interface UeStatus { plugin: string; protocol: number; engine: string; project: string; landscapes: UeLandscape[] }
 
@@ -55,6 +61,16 @@ export function heightsFromUnreal(raw: Uint16Array, ls: Pick<UeLandscape, 'width
     /** world height of normalised 0, metres above the actor's 16-bit midpoint */
     baseMetres: ueToMetres(lo, ls.scale.z),
   };
+}
+
+/**
+ * Normalised terrain heights → 16-bit landscape heights, the inverse of heightsFromUnreal.
+ * `baseMetres` is the world height of normalised 0 (as returned by heightsFromUnreal).
+ */
+export function heightsToUnreal(data: Float32Array, heightRange: number, baseMetres: number, zScale: number): Uint16Array {
+  const out = new Uint16Array(data.length), k = (heightRange * 128) / (zScale / 100), b = 32768 + (baseMetres * 128) / (zScale / 100);
+  for (let i = 0; i < out.length; i++) out[i] = Math.min(65535, Math.max(0, Math.round(b + data[i] * k)));
+  return out;
 }
 
 /**

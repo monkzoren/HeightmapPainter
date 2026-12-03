@@ -46,7 +46,12 @@ The link starts with the editor on `127.0.0.1:30090`. You can change the port or
    - **Colour layers:** the five colour slots of the index map, each as a hard-edged mask. The five add up to 1.
    - Tick **Set the other paint layers to 0** so all layers add up to 1.
    - Tick the textures you want.
-8. Press **Send to Unreal**, or tick **Live**.
+8. Optional: tick **Heightmap** to make the terrain as it is in the app the landscape's heights.
+   - The app keeps its heights in an edit layer of its own, called **Heightmap Painter**, on top of your other edit layers. It never changes those.
+   - What you pull from Unreal is the landscape *without* that layer, so sending and pulling do not feed each other. Sculpt on your own edit layers in Unreal as before; the app picks that up and adds its part on top.
+   - Hide or delete the **Heightmap Painter** layer in Unreal to get the landscape back as it was.
+   - The heightmap can be sent before the surface is analysed; paint layers and textures follow once it is.
+9. Press **Send to Unreal**, or tick **Live**.
 
 Each send is one undo step in Unreal. The landscape and the new textures are marked as modified; save them in Unreal to keep them.
 
@@ -63,7 +68,7 @@ Each send is one undo step in Unreal. The landscape and the new textures are mar
 - The app's terrain must have the same resolution as the landscape when you send. Pull from Unreal first; don't resize the terrain in the app.
 - Reading paint layers needs this version of the plugin (protocol 2). With an older plugin the app asks you to update it; everything else keeps working.
 - Live mode notices height edits in Unreal, not paint edits. After painting layers in Unreal, press **Read again**.
-- Heights only go from Unreal to the app. Sculpting you do on the app's Sculpt layer changes the weights, but not the landscape.
+- Sending the heightmap needs edit layers on the landscape (**Enable Edit Layers** in its Details panel) and this version of the plugin (protocol 3). Without them the app says so and sends only paint layers and textures.
 - World Partition landscapes: only the loaded regions are read and written. Load the whole landscape first.
 - A landscape whose X and Y scales differ is read with the X scale.
 - Live mode re-reads the whole landscape after each edit. On very large landscapes (8k), expect a pause of a few seconds after each sculpt stroke.

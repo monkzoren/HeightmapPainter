@@ -9,7 +9,7 @@ import { isTauri } from '../platform';
 import { toast } from '../ui/dom';
 import {
   CHUNK, DEFAULT_PORT, heightsFromUnreal, normaliseWeights, query, rowsPerRequest, texturePath,
-  defaultMap, fitMap, indexMask, mapProblem, sources, composeRead, DEFAULT_RULE,
+  heightsToUnreal, APP_EDIT_LAYER, defaultMap, fitMap, indexMask, mapProblem, sources, composeRead, DEFAULT_RULE,
   type MapRow, type ReadRule, type UeLandscape, type UeStatus,
 } from './protocol';
 
@@ -26,6 +26,10 @@ interface Saved {
   map: MapRow[]; guessedFor: string;
   /** How paint layers read from Unreal are used, by layer name. */
   read: Record<string, ReadRule>;
+  /** Send the heightmap too, into the app's own edit layer. */
+  sendHeights: boolean;
+  /** Per linked project: world height (metres) of normalised 0, as pulled. */
+  base: Record<string, number>;
   /** Before 0.4: the paint layers for the three weights. */
   mapping?: string[];
 }
@@ -52,9 +56,10 @@ async function makeTransport(getPort: () => number): Promise<Transport> {
 }
 
 const enc = new TextEncoder(), dec = new TextDecoder();
+const same = (a: Float32Array, b: Float32Array) => { if (a.length !== b.length) return false; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false; return true; };
 
 export class UnrealLink {
-  cfg: Saved = load<Saved>('unreal', { port: DEFAULT_PORT, landscape: '', map: defaultMap(), guessedFor: '', read: {}, clearOthers: true, textures: ['weightsRGB'], links: {} });
+  cfg: Saved = load<Saved>('unreal', { port: DEFAULT_PORT, landscape: '', map: defaultMap(), guessedFor: '', read: {}, sendHeights: false, base: {}, clearOthers: true, textures: ['weightsRGB'], links: {} });
   status: UeStatus | null = null;
   error = '';
   busy = '';
@@ -62,6 +67,9 @@ export class UnrealLink {
   /** Revision of the landscape as last pulled, and the app edit version last sent. */
   private pulledRev = -1;
   private sentVersion = -1;
+  private sentHeights = -1;
+  /** False if the last pull found the landscape as the app already had it. */
+  private pullChanged = true;
   private seenRev = -1;
   private timer = 0;
   private send: Transport | null = null;
@@ -77,6 +85,8 @@ export class UnrealLink {
     delete c.mapping;
     c.guessedFor ??= '';
     c.read ??= {};
+    c.sendHeights ??= false;
+    c.base ??= {};
   }
 
   save() { store('unreal', this.cfg); }
@@ -141,7 +151,12 @@ export class UnrealLink {
       const h = heightsFromUnreal(raw, ls);
       const t = app.t;
       const base = t && this.linkedId === ls.id && t.w === W && t.h === H ? t.layers.find(l => l.kind === 'import' && l.name === 'Unreal landscape') : undefined;
-      if (t && base) {
+      this.pullChanged = true;
+      if (t && base && t.heightRange === h.heightRange && t.worldSize === h.worldSize && same(base.data, h.data)) {
+        this.pullChanged = false; // nothing new: no undo step, no re-analysis
+        this.cfg.base[t.id] = h.baseMetres;
+        this.save();
+      } else if (t && base) {
         const before = base.data.slice();
         base.data.set(h.data);
         base.version++;
@@ -150,6 +165,8 @@ export class UnrealLink {
         app.r.setTerrain(t);
         app.pushLayerEdit('Update from Unreal', base, before);
         app.layersChanged();
+        this.cfg.base[t.id] = h.baseMetres;
+        this.save();
       } else {
         const nt = new Terrain(W, H);
         nt.title = ls.label;
@@ -159,6 +176,7 @@ export class UnrealLink {
         nt.activeId = nt.addLayer({ name: 'Sculpt', kind: 'sculpt' }).id;
         nt.composite();
         this.cfg.links[nt.id] = ls.id;
+        this.cfg.base[nt.id] = h.baseMetres;
         this.save();
         app.newProject(nt);
       }
@@ -237,18 +255,47 @@ export class UnrealLink {
     } finally { this.set(''); this.applyRead(); }
   }
 
-  /** Why sending is not possible right now, or '' if it is. */
-  sendBlocker(): string {
-    const ls = this.landscape, t = this.app.t, sd = this.app.surf;
+  /** True if paint layers or textures are chosen to be sent. */
+  get wantsSurface(): boolean { return this.cfg.map.some(r => r.layer) || this.cfg.textures.length > 0; }
+
+  /** Why the terrain cannot go to this landscape at all, or ''. */
+  private targetBlocker(): string {
+    const ls = this.landscape, t = this.app.t;
     if (!ls) return 'Choose a landscape';
     if (!t) return 'Open or pull a terrain first';
     if (t.w !== ls.width || t.h !== ls.height) return `The terrain is ${t.w} × ${t.h}; the landscape is ${ls.width} × ${ls.height}. Pull it from Unreal first.`;
+    return '';
+  }
+
+  /** Why the heightmap cannot be sent right now, or '' if it can. */
+  heightsBlocker(): string {
+    const block = this.targetBlocker();
+    if (block) return block;
+    const ls = this.landscape!, t = this.app.t!;
+    if ((this.status?.protocol ?? 0) < 3) return 'Sending the heightmap needs a newer Heightmap Painter Link plugin: update it in your Unreal project';
+    if (!ls.canPushHeights) return 'This landscape has no edit layers. Turn on "Enable Edit Layers" in its Details panel in Unreal.';
+    if (this.linkedId !== ls.id || this.cfg.base[t.id] === undefined) return 'Pull the heightmap from this landscape first, so the heights line up';
+    return '';
+  }
+
+  /** Why paint layers and textures cannot be sent right now, or '' if they can. */
+  surfaceBlocker(): string {
+    const block = this.targetBlocker();
+    if (block) return block;
+    const ls = this.landscape!, sd = this.app.surf;
     if (!sd.data) return 'Run the surface analysis first';
     if (sd.stale) return 'The surface analysis is out of date: re-run it first';
-    if (!this.cfg.map.some(r => r.layer) && !this.cfg.textures.length) return 'Map at least one paint layer or tick a texture';
     const both = this.cfg.map.find(r => r.layer && this.rule(r.layer).use);
     if (both) return `${both.layer} is both read from Unreal and sent back: choose one, or each send would feed the next`;
     return mapProblem(this.cfg.map, ls.layers, this.app.S.model);
+  }
+
+  /** Why nothing can be sent right now, or '' if at least the heightmap or the surface can. */
+  sendBlocker(): string {
+    const wantH = this.cfg.sendHeights, wantS = this.wantsSurface;
+    if (!wantH && !wantS) return 'Tick the heightmap, map a paint layer or tick a texture';
+    const hb = wantH ? this.heightsBlocker() : '', sb = wantS ? this.surfaceBlocker() : '';
+    return (wantH && !hb) || (wantS && !sb) ? '' : hb || sb;
   }
 
   private async upload(bytes: Uint8Array): Promise<string> {
@@ -274,15 +321,33 @@ export class UnrealLink {
     return rgba ?? maps;
   }
 
-  /** Sends the mapped paint-layer weights and the ticked textures. */
+  /**
+   * Sends what is chosen and possible: the heightmap, the mapped paint-layer weights and the
+   * ticked textures. `quiet` (live mode): no messages, and only what changed since it was last sent.
+   */
   async push(quiet = false): Promise<boolean> {
     const block = this.sendBlocker();
     if (block) { if (!quiet) toast(block, 'err'); return false; }
     const ls = this.landscape!, app = this.app, t = app.t!;
-    const version = app.editVersion;
+    const version = app.editVersion, heights = app.heightVersion;
+    const doHeights = this.cfg.sendHeights && !this.heightsBlocker() && !(quiet && heights === this.sentHeights);
+    const doSurface = this.wantsSurface && !this.surfaceBlocker() && !(quiet && version === this.sentVersion);
+    if (!doHeights && !doSurface) return true;
     this.set('Sending to Unreal');
     try {
       const sent: string[] = [];
+      if (doHeights) {
+        app.progress('Sending the heightmap', 0.05);
+        const u16 = heightsToUnreal(t.comp, t.heightRange, this.cfg.base[t.id], ls.scale.z);
+        const blob = await this.upload(new Uint8Array(u16.buffer)); // little-endian, like every platform the app runs on
+        await this.json('POST', `/hp/heights/set?${query({ landscape: ls.id })}`, { width: t.w, height: t.h, blob }, 300);
+        this.sentHeights = heights;
+        sent.push(`heightmap (edit layer "${APP_EDIT_LAYER}")`);
+      }
+      if (!doSurface) {
+        if (!quiet) toast(`Sent to ${ls.label}: ${sent.join(', ')}${this.wantsSurface ? `. Paint layers not sent: ${this.surfaceBlocker()}` : ''}`);
+        return true;
+      }
       let maps: Uint8Array[] | null = null;
       // the three weights are always rounded together, so they add up to exactly 255
       const weights = async () => (maps ??= normaliseWeights([(await this.render(3, [0]))[0], (await this.render(4, [0]))[0], (await this.render(5, [0]))[0]]));
@@ -352,11 +417,11 @@ export class UnrealLink {
       // Unreal changed: wait until it settles (same revision twice), then pull and re-analyse
       if (ls.revision !== this.pulledRev) {
         if (ls.revision !== this.seenRev) { this.seenRev = ls.revision; return; }
-        if (await this.pull()) { await this.app.analyzeSurface(); await this.push(true); }
+        if ((await this.pull()) && this.pullChanged) { await this.app.analyzeSurface(); await this.push(true); }
         return;
       }
-      // the surface changed here: send it
-      if (this.app.editVersion !== this.sentVersion && !this.sendBlocker()) await this.push(true);
+      // the heights or the surface changed here: send what changed
+      if ((this.app.editVersion !== this.sentVersion || this.app.heightVersion !== this.sentHeights) && !this.sendBlocker()) await this.push(true);
     } finally { this.ticking = false; }
   }
 }

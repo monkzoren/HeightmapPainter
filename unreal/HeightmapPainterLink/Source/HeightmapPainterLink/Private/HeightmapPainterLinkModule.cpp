@@ -58,7 +58,9 @@ DEFINE_LOG_CATEGORY_STATIC(LogHeightmapPainterLink, Log, All);
 
 namespace HeightmapPainterLink
 {
-	static constexpr int32 Protocol = 2; // 2: GET /hp/layer
+	static constexpr int32 Protocol = 3; // 2: GET /hp/layer. 3: POST /hp/heights, heights are read without the app's edit layer
+	/** The edit layer the app keeps its heights in. The app writes it and never reads it back. */
+	static const FName AppLayerName(TEXT("Heightmap Painter"));
 	static constexpr int64 MaxBlobBytes = 1024ll * 1024 * 1024;
 	static constexpr int32 MaxBlobs = 32;
 
@@ -174,6 +176,47 @@ namespace HeightmapPainterLink
 		}
 		FLandscapeEditDataInterface Edit(Info);
 		Edit.GetHeightDataFast(X1, Y1, X2, Y2, Out, 0);
+	}
+
+	/** The app's own edit layer, if the landscape has one. */
+	static const FLandscapeLayer* AppLayer(ALandscape* Landscape)
+	{
+		if (!Landscape->HasLayersContent())
+		{
+			return nullptr;
+		}
+		const int32 Index = Landscape->GetLayerIndex(AppLayerName);
+		return Index == INDEX_NONE ? nullptr : Landscape->GetLayer(Index);
+	}
+
+	/**
+	 * Heights as Unreal has them without the app's edit layer: the merged heights minus what that
+	 * layer adds. This is what the app pulls and what the revision follows, so what the app sends
+	 * never comes back to it as an edit made in Unreal.
+	 */
+	static void ReadBaseHeights(ALandscape* Landscape, int32 X1, int32 Y1, int32 X2, int32 Y2, uint16* Out)
+	{
+		ReadHeights(Landscape, X1, Y1, X2, Y2, Out);
+		const FLandscapeLayer* Layer = AppLayer(Landscape);
+		if (!Layer || !Layer->bVisible)
+		{
+			return;
+		}
+		const int32 Num = (X2 - X1 + 1) * (Y2 - Y1 + 1);
+		TArray<uint16> Own;
+		Own.SetNumZeroed(Num);
+		{
+			FScopedSetLandscapeEditingLayer Scope(Landscape, Layer->Guid);
+			FLandscapeEditDataInterface Edit(Landscape->GetLandscapeInfo());
+			Edit.GetHeightDataFast(X1, Y1, X2, Y2, Own.GetData(), 0);
+		}
+		const float Alpha = Layer->HeightmapAlpha;
+		for (int32 i = 0; i < Num; i++)
+		{
+			// an edit layer stores an offset around the 16-bit midpoint
+			const int32 Delta = FMath::RoundToInt((int32(Own[i]) - 32768) * Alpha);
+			Out[i] = uint16(FMath::Clamp(int32(Out[i]) - Delta, 0, 65535));
+		}
 	}
 
 	/** Reads one paint layer's final (merged) weights, 0..255. */
@@ -333,7 +376,7 @@ uint32 FHeightmapPainterLinkModule::HashHeights(ALandscape* Landscape) const
 	}
 	TArray<uint16> Data;
 	Data.SetNumZeroed((MaxX - MinX + 1) * (MaxY - MinY + 1));
-	ReadHeights(Landscape, MinX, MinY, MaxX, MaxY, Data.GetData());
+	ReadBaseHeights(Landscape, MinX, MinY, MaxX, MaxY, Data.GetData());
 	return FCrc::MemCrc32(Data.GetData(), Data.Num() * sizeof(uint16));
 }
 
@@ -389,7 +432,8 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 
 			// The revision moves only when the heights really change: re-hash after edits.
 			FTrack& Track = Tracks.FindOrAdd(Id);
-			if (!Track.bHashed || Now - Track.LastTouched < 5.0)
+			// right after the app wrote its layer the merged heights are still settling: do not look yet
+			if (Now - Track.LastWrite > 2.0 && (!Track.bHashed || Now - Track.LastTouched < 5.0))
 			{
 				const uint32 Hash = HashHeights(Landscape);
 				if (Track.bHashed && Hash != Track.Hash)
@@ -432,6 +476,7 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 			L->SetNumberField(TEXT("locationZ"), Landscape->GetActorLocation().Z);
 			L->SetArrayField(TEXT("layers"), Layers);
 			L->SetArrayField(TEXT("editLayers"), EditLayers);
+			L->SetBoolField(TEXT("canPushHeights"), Landscape->HasLayersContent());
 			L->SetNumberField(TEXT("revision"), Track.Revision);
 			List.Add(MakeShared<FJsonValueObject>(L));
 		}
@@ -466,7 +511,7 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 		}
 		TArray<uint16> Data;
 		Data.SetNumZeroed(W * int32(Y1 - Y0));
-		ReadHeights(Landscape, MinX, MinY + int32(Y0), MaxX, MinY + int32(Y1) - 1, Data.GetData());
+		ReadBaseHeights(Landscape, MinX, MinY + int32(Y0), MaxX, MinY + int32(Y1) - 1, Data.GetData());
 		TArray<uint8> Body;
 		Body.SetNumUninitialized(Data.Num() * 2);
 		for (int32 i = 0; i < Data.Num(); i++) // little-endian on the wire
@@ -475,6 +520,84 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 			Body[i * 2 + 1] = uint8(Data[i] >> 8);
 		}
 		return Bytes(MoveTemp(Body), TEXT("application/octet-stream"));
+	});
+
+	Bind(TEXT("/hp/heights/set"), EHttpServerRequestVerbs::VERB_POST, [this](const FHttpServerRequest& Request)
+	{
+		const FString* Id = Query(Request, TEXT("landscape"));
+		ALandscape* Landscape = Id ? FindLandscape(*Id) : nullptr;
+		int32 MinX, MinY, MaxX, MaxY;
+		if (!Landscape || !Extent(Landscape, MinX, MinY, MaxX, MaxY))
+		{
+			return Text(TEXT("No such landscape in the open level"), EHttpServerResponseCodes::NotFound);
+		}
+		const TSharedPtr<FJsonObject> Body = ParseBody(Request);
+		if (!Body)
+		{
+			return Text(TEXT("Bad request body"), EHttpServerResponseCodes::BadRequest);
+		}
+		const int32 W = MaxX - MinX + 1, H = MaxY - MinY + 1;
+		if (int32(Body->GetNumberField(TEXT("width"))) != W || int32(Body->GetNumberField(TEXT("height"))) != H)
+		{
+			return Text(FString::Printf(TEXT("The heights do not match the landscape size (%d x %d). Pull the landscape again."), W, H), EHttpServerResponseCodes::BadRequest);
+		}
+		if (!Landscape->HasLayersContent())
+		{
+			return Text(TEXT("This landscape has no edit layers. Turn on \"Enable Edit Layers\" in the landscape's Details panel, so Heightmap Painter can keep its heights in a layer of its own."), EHttpServerResponseCodes::BadRequest);
+		}
+		const FString BlobId = Body->GetStringField(TEXT("blob"));
+		const TArray<uint8>* Blob = Blobs.Find(BlobId);
+		if (!Blob || Blob->Num() != W * H * 2)
+		{
+			return Text(TEXT("Missing or wrong-sized upload"), EHttpServerResponseCodes::BadRequest);
+		}
+
+		// what the layer must add = the heights the app wants - the heights without the layer
+		Landscape->ForceUpdateLayersContent();
+		TArray<uint16> Data;
+		Data.SetNumZeroed(W * H);
+		ReadBaseHeights(Landscape, MinX, MinY, MaxX, MaxY, Data.GetData());
+		const uint8* Wanted = Blob->GetData();
+		for (int32 i = 0; i < W * H; i++)
+		{
+			const int32 Target = int32(Wanted[i * 2]) | (int32(Wanted[i * 2 + 1]) << 8); // little-endian on the wire
+			Data[i] = uint16(FMath::Clamp(32768 + Target - int32(Data[i]), 0, 65535));
+		}
+
+		bool bCreated = false;
+		{
+			FScopedTransaction Transaction(LOCTEXT("HeightsTx", "Heightmap Painter: heights"));
+			int32 Index = Landscape->GetLayerIndex(AppLayerName);
+			if (Index == INDEX_NONE)
+			{
+				Landscape->Modify();
+				Index = Landscape->CreateLayer(AppLayerName);
+				bCreated = true;
+			}
+			const FLandscapeLayer* Layer = Index == INDEX_NONE ? nullptr : Landscape->GetLayer(Index);
+			if (!Layer)
+			{
+				return Text(TEXT("Could not create the \"Heightmap Painter\" edit layer"), EHttpServerResponseCodes::ServerError);
+			}
+			FScopedSetLandscapeEditingLayer Scope(Landscape, Layer->Guid, [Landscape]
+			{
+				Landscape->RequestLayersContentUpdateForceAll(ELandscapeLayerUpdateMode::Update_Heightmap_All);
+			});
+			FLandscapeEditDataInterface Edit(Landscape->GetLandscapeInfo());
+			Edit.SetHeightData(MinX, MinY, MaxX, MaxY, Data.GetData(), 0, false);
+			Edit.Flush();
+		}
+		Landscape->ForceUpdateLayersContent();
+		Blobs.Remove(BlobId);
+		Tracks.FindOrAdd(Landscape->GetPathName()).LastWrite = FPlatformTime::Seconds();
+
+		UE_LOG(LogHeightmapPainterLink, Log, TEXT("Wrote heights to edit layer \"%s\" on %s"), *AppLayerName.ToString(), *Landscape->GetActorLabel());
+		Notify(FText::Format(LOCTEXT("HeightsDone", "Heightmap Painter: updated the heights of {0}"), FText::FromString(Landscape->GetActorLabel())));
+		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetBoolField(TEXT("ok"), true);
+		Root->SetStringField(TEXT("editLayer"), AppLayerName.ToString());
+		Root->SetBoolField(TEXT("created"), bCreated);
+		return Json(Root);
 	});
 
 	Bind(TEXT("/hp/layer"), EHttpServerRequestVerbs::VERB_GET, [this](const FHttpServerRequest& Request)

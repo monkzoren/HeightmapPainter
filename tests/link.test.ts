@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { heightsFromUnreal, normaliseWeights, fitMap, defaultMap, sources, indexMask, mapProblem, mapOverlaps, composeRead, DEFAULT_RULE, texturePath, rowsPerRequest, ueToMetres, query, CHUNK } from '../src/link/protocol';
+import { heightsToUnreal, heightsFromUnreal, normaliseWeights, fitMap, defaultMap, sources, indexMask, mapProblem, mapOverlaps, composeRead, DEFAULT_RULE, texturePath, rowsPerRequest, ueToMetres, query, CHUNK } from '../src/link/protocol';
 
 describe('unreal link', () => {
   it('maps 16-bit landscape heights to metres like Unreal does', () => {
@@ -16,6 +16,17 @@ describe('unreal link', () => {
     expect(r.heightRange).toBeCloseTo(20); // 2560 / 128 m
     expect(r.worldSize).toBeCloseTo(4); // 2 gaps × 2 m
     expect(Array.from(r.data).map(v => +v.toFixed(4))).toEqual([0, 0.5, 1, 0, 0, 0]);
+  });
+
+  it('sends heights back exactly as they were pulled', () => {
+    const ls = { width: 4, height: 2, scale: { x: 100, y: 100, z: 37 } };
+    const raw = new Uint16Array([100, 32768, 40000, 65535, 20000, 20001, 20002, 31999]);
+    const r = heightsFromUnreal(raw, ls);
+    expect(Array.from(heightsToUnreal(r.data, r.heightRange, r.baseMetres, ls.scale.z))).toEqual(Array.from(raw));
+    // raising the terrain by a metre here raises it by a metre there (128 / 0.37 units)
+    const up = r.data.map(v => v + 1 / r.heightRange);
+    expect(heightsToUnreal(up, r.heightRange, r.baseMetres, ls.scale.z)[1] - raw[1]).toBe(Math.round(128 / 0.37));
+    expect(heightsToUnreal(up, r.heightRange, r.baseMetres, ls.scale.z)[3]).toBe(65535); // clamped
   });
 
   it('keeps a flat landscape usable', () => {

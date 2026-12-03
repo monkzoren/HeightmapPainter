@@ -38,6 +38,8 @@ private:
 		uint32 Hash = 0;
 		int32 Revision = 1;
 		double LastTouched = -1.0;
+		/** When the app last wrote its edit layer. */
+		double LastWrite = -10.0;
 		bool bHashed = false;
 	};
 

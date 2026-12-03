@@ -42,6 +42,26 @@ export interface OpDef<P = any> {
    * each time instead of stored, which costs less time and no memory. Default true.
    */
   cache?: boolean;
+  /**
+   * True for operators that take seconds on a whole field (erosion). With an evaluator that has
+   * `defer` set, they are not run in place: the work is handed over (to a worker), and until
+   * its result is given back with provide() the node shows its last result, or its first input
+   * unchanged. Only for operators whose reach is 'all'.
+   */
+  heavy?: boolean;
+}
+
+/** Work an evaluator hands over instead of doing itself (see OpDef.heavy). */
+export interface HeavyJob {
+  /** Names the result: give it back with provide(key, node, data). */
+  key: string;
+  /** The graph node it is for. */
+  node: string;
+  op: string;
+  params: any;
+  /** The whole-field inputs. They may be the evaluator's own arrays: copy them before sending them anywhere. */
+  inputs: Float32Array[];
+  ctx: Ctx;
 }
 
 export interface GNode {
@@ -206,8 +226,29 @@ export class Evaluator {
   }
 
   // ------------------------------------------------------------------ internals
+  // ------------------------------------------------------------------ work handed over
+  /** Set to hand heavy operators over instead of running them in place. Called once per result until it is provided or forgotten. */
+  defer: ((job: HeavyJob) => void) | null = null;
+  /** Results asked for during the last request that are not there yet. */
+  wanted = new Set<string>();
+  private sent = new Set<string>();
+  /** The last result of each heavy node, shown while a newer one is being worked out. */
+  private last = new Map<string, Float32Array>();
+  /** Counts placeholders used; a result computed from one is not stored. */
+  private taints = 0;
+
+  /** Gives back the result of a job. */
+  provide(key: string, node: string, data: Float32Array) {
+    this.sent.delete(key);
+    if (data.length !== this.domain.w * this.domain.h) return;
+    this.last.set(node, data);
+    if (!this.cache.has(key)) { this.put(key, data); this.stats.misses--; }
+  }
+  /** A job was dropped: its result may be asked for again. */
+  forget(key: string) { this.sent.delete(key); }
+
   private request<T>(fn: () => T): T {
-    if (!this.depth) this.sigs.clear();
+    if (!this.depth) { this.sigs.clear(); this.wanted.clear(); }
     this.depth++;
     try { return fn(); } finally { this.depth--; }
   }
@@ -300,12 +341,27 @@ export class Evaluator {
       // one result for the whole field; tiles are cut from it and not stored a second time
       const whole: Win = { x0: 0, y0: 0, w: d.w, h: d.h };
       const key = 'F' + this.sig(g, id, 0, 0);
+      const heavy = !!this.ops[n.op].heavy;
       let f = this.get(key);
       if (!f) {
+        const before = this.taints;
         const ins = n.in.map(i => (i ? this.read(g, i, whole, prog) : this.zeros(d.w * d.h)));
+        const settled = this.taints === before; // false if an input is itself still a placeholder
+        if (heavy && this.defer) {
+          this.taints++;
+          this.wanted.add(key);
+          if (settled && !this.sent.has(key)) {
+            this.sent.add(key);
+            this.defer({ key, node: id, op: n.op, params: n.params, inputs: ins, ctx: { w: d.w, h: d.h, cell: d.cell, range: d.range, ox: 0, oy: 0, fw: d.w, fh: d.h } });
+          }
+          // meanwhile: what this node last made, or its input as it is
+          const old = this.last.get(id);
+          return crop(old && old.length === d.w * d.h ? old : ins[0] ?? this.zeros(d.w * d.h), whole);
+        }
         f = this.run(n, ins, whole, prog);
-        this.put(key, f);
+        if (settled) this.put(key, f);
       }
+      if (heavy) this.last.set(id, f);
       return crop(f, whole);
     }
     if (n.op === RASTER) return this.read(g, id, tw, prog);
@@ -313,6 +369,7 @@ export class Evaluator {
     const key = keep ? 'T' + this.sig(g, id, tx, ty) : '';
     let t = keep ? this.get(key) : undefined;
     if (t) return t;
+    const before = this.taints;
     if (reach === 0) {
       // reads nothing around the tile: the input tiles are used as they are, without copying
       const ins = n.in.map(i => (i ? this.tileData(g, i, tx, ty, prog) : this.zeros(tw.w * tw.h)));
@@ -322,7 +379,8 @@ export class Evaluator {
       const ins = n.in.map(i => (i ? this.read(g, i, win, prog) : this.zeros(win.w * win.h)));
       t = crop(this.run(n, ins, win, prog), win);
     }
-    if (keep) this.put(key, t);
+    // made from a placeholder upstream: right for now, wrong once the real result arrives
+    if (keep && this.taints === before) this.put(key, t);
     return t;
   }
 

@@ -7,6 +7,11 @@ import { MIN_BIOME_BLEND, SHAPE_PRESETS, biomeShares, newShape, shapeBounds, typ
 import { bindGizmo, updateGizmo } from './ui/gizmo';
 import { openNodeEditor, syncNodeEditor } from './ui/nodes';
 import { starterGraph, type NodeGraph } from './core/nodegraph';
+import { OPS } from './core/ops';
+import type { HeavyJob } from './core/graph';
+
+/** A heavy job on its way to the worker, with the terrain it is for. */
+interface HeavyWork { t: Terrain; job: HeavyJob & { token: number } }
 import { DEFAULT_SURFACE, previewSim, type SurfaceData, type SurfaceSettings } from './core/surface';
 import { smoothstep } from './core/noise';
 import { zoneStats, initialSlots, correctSlots, zoneError, MAIN_ZONES, type ZoneStats } from './core/calibrate';
@@ -89,6 +94,8 @@ export class App {
   };
   terrainJobs = new JobRunner<TerrainJob>(() => new Worker(new URL('./workers/terrain.worker.ts', import.meta.url), { type: 'module' }));
   surfaceJobs = new JobRunner<any>(() => new Worker(new URL('./workers/surface.worker.ts', import.meta.url), { type: 'module' }));
+  /** A worker of its own for the terrain's heavy operators (erosion nodes), so cancelling one never touches a process preview. */
+  heavyJobs = new JobRunner<TerrainJob>(() => new Worker(new URL('./workers/terrain.worker.ts', import.meta.url), { type: 'module' }));
   /** A second surface worker for quick previews, so they never wait behind a full analysis. */
   previewJobs = new JobRunner<any>(() => new Worker(new URL('./workers/surface.worker.ts', import.meta.url), { type: 'module' }));
   projects: ProjectMeta[] = [];
@@ -158,6 +165,10 @@ export class App {
   /** Replaces the current document. */
   setTerrain(t: Terrain, opts: { surface?: SurfaceSettings; paint?: { P: Uint8ClampedArray; W: number; H: number } | null; view?: SavedView } = {}) {
     this.t = t;
+    // erosion nodes go to a worker; a terrain that was composited before (on load) starts over so they do
+    t.onHeavy = job => this.queueHeavy(t, job);
+    t.composite();
+    this.pruneHeavy();
     this.hist.clear();
     if (opts.surface) { this.S = opts.surface; this.r.surface = this.S; }
     this.surf.data = null; this.surf.stale = false; this.surf.preview = false;
@@ -216,6 +227,7 @@ export class App {
     const t = this.t;
     if (!t) return;
     t.composite();
+    this.pruneHeavy();
     [this.r.minH, this.r.maxH] = t.range();
     this.r.updateAll();
     this.heightChanged();
@@ -229,6 +241,7 @@ export class App {
     const t = this.t;
     if (!t) return;
     t.composite(r);
+    this.pruneHeavy();
     this.r.updateRect(r);
     this.heightChanged();
     if (!this.stroke) this.scheduleLight();
@@ -355,6 +368,76 @@ export class App {
     const now = this.biomes.some(l => l.biome!.use && l.visible);
     if (now || this.biomeColours) this.link.applyRead();
     this.biomeColours = now;
+  }
+
+  // ------------------------------------------------------------------ heavy operators in a worker
+  // Erosion nodes take seconds, so the terrain hands them to a worker (Terrain.onHeavy). Until the
+  // result is back the composite shows the node's last result; then it is recomposited. One job
+  // runs at a time, and a job nobody waits for any more (the settings moved on) is dropped.
+  private heavy = { queue: [] as HeavyWork[], running: null as HeavyWork | null, waiters: [] as (() => void)[] };
+
+  /** True while the terrain shown is provisional: an erosion node is still being worked out. */
+  get computing(): boolean { return !!this.heavy.running || this.heavy.queue.length > 0; }
+
+  /** Resolves once the terrain is final (at once if nothing is being worked out). */
+  settled(): Promise<void> {
+    return this.computing ? new Promise(res => this.heavy.waiters.push(res)) : Promise.resolve();
+  }
+
+  private queueHeavy(t: Terrain, job: HeavyWork['job']) {
+    // the inputs may be the evaluator's own arrays: copy now, they go to the worker later
+    this.heavy.queue.push({ t, job: { ...job, inputs: job.inputs.map(a => a.slice()) } });
+    queueMicrotask(() => this.pumpHeavy());
+  }
+
+  /** After every composite: drop the jobs the terrain no longer waits for, start the next. */
+  private pruneHeavy() {
+    const h = this.heavy, t = this.t, keep = (w: HeavyWork) => w.t === t && t.pending.has(w.job.key);
+    for (const w of h.queue) if (!keep(w)) w.t.forget(w.job);
+    h.queue = h.queue.filter(keep);
+    if (h.running && !keep(h.running)) {
+      h.running.t.forget(h.running.job);
+      h.running = null;
+      this.heavyJobs.cancel();
+    }
+    this.pumpHeavy();
+  }
+
+  private pumpHeavy() {
+    const h = this.heavy;
+    this.refreshComputing();
+    if (h.running) return;
+    const w = h.queue.shift();
+    if (!w) {
+      for (const res of h.waiters.splice(0)) res(); // nothing left to wait for
+      return;
+    }
+    h.running = w;
+    this.refreshComputing();
+    const { job } = w;
+    this.heavyJobs.run<Float32Array>({ cmd: 'op', id: job.op, inputs: job.inputs, ctx: job.ctx, params: job.params }, job.inputs.map(a => a.buffer),
+      (label, f) => { if (h.running === w) this.refreshComputing(`${label} ${Math.round(f * 100)}%`); })
+      .then(out => {
+        if (h.running !== w) return; // dropped meanwhile
+        h.running = null;
+        if (this.t === w.t && w.t.provide(job, out)) this.layersChanged(false); // recomposite with the result; prunes and pumps
+        else this.pumpHeavy();
+      })
+      .catch(e => {
+        if (h.running !== w) return;
+        h.running = null;
+        w.t.forget(job);
+        if (!isCancel(e)) { toast(`${OPS[job.op]?.label ?? 'A node'} failed: ${(e as Error).message}`, 'err'); h.queue = []; }
+        this.pumpHeavy();
+      });
+  }
+
+  private refreshComputing(detail = '') {
+    const el = document.getElementById('computing');
+    if (!el) return;
+    const w = this.heavy.running ?? this.heavy.queue[0];
+    el.classList.toggle('show', !!w);
+    if (w) el.querySelector('span')!.textContent = detail || `Computing ${(OPS[w.job.op]?.label ?? 'node').toLowerCase()}…`;
   }
 
   // ------------------------------------------------------------------ node graph layers
@@ -578,6 +661,7 @@ export class App {
   }
 
   async analyzeSurface() {
+    await this.settled(); // analyse the final terrain, not one still waiting for an erosion node
     const t = this.t;
     if (!t || this.surf.running) return;
     this.surf.running = true;
@@ -1468,6 +1552,7 @@ function shell(app: App): string {
       <main class="stage" id="stage">
         <div id="canvas-host"></div>
         <svg class="gizmo" id="gizmo" aria-label="Shape handles"></svg>
+        <div class="computing" id="computing" title="An erosion node is being worked out in the background. The terrain shows its previous result until it is done."><i></i><span></span></div>
         <div class="ctxbar" id="ctxbar"></div>
         <div class="empty-state">
           <div class="empty-card">

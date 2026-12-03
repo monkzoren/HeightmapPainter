@@ -18,7 +18,7 @@ const f2 = (v: number) => v.toFixed(2), deg = (v: number) => `${v}°`;
 const proc = (id: string, group: string, tip: string, extra: Partial<NodeDef> = {}): NodeDef =>
   ({ label: PROCESSES[id].title, group, tip, inputs: ['Height'], sliders: PROCESSES[id].params, defaults: { ...PROCESSES[id].defaults }, ...extra });
 
-/** Every kind of node the editor offers. Operators that work on the whole field at once (erosion) are left out: they would stall the editor. */
+/** Every kind of node the editor offers. Erosion is worked out in a worker: the terrain shows the node's last result until it is done. */
 export const NODE_DEFS: Record<string, NodeDef> = {
   [BELOW]: { label: 'Terrain below', group: 'Sources', tip: 'Everything under this layer', inputs: [], sliders: [], defaults: {} },
   generate: {
@@ -35,6 +35,8 @@ export const NODE_DEFS: Record<string, NodeDef> = {
   smooth: proc('smooth', 'Change', 'Softens bumps and steps'),
   levels: proc('levels', 'Change', 'Remaps heights'),
   falloff: proc('falloff', 'Change', 'Lowers the edges of the terrain'),
+  thermal: proc('thermal', 'Erosion', 'Scree slides to the angle of repose. Worked out in the background.'),
+  hydraulic: proc('hydraulic', 'Erosion', 'Rain carves channels and fans. Worked out in the background; takes a few seconds.'),
   normalize: { label: 'Normalise', group: 'Change', tip: 'Stretches to the full height range', inputs: ['Height'], sliders: [], defaults: {} },
   invert: { label: 'Invert', group: 'Change', tip: 'Turns hills into hollows', inputs: ['Height'], sliders: [], defaults: {} },
   slopemask: { label: 'Slope mask', group: 'Masks', tip: '1 where the ground is steep, 0 where it is flat', inputs: ['Height'], defaults: { lo: 10, hi: 30 },

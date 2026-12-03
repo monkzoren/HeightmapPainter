@@ -1,10 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { Evaluator, Raster, checkGraph, RASTER, type Graph, type GNode, type Domain } from '../src/core/graph';
+import { Evaluator, Raster, checkGraph, RASTER, type Graph, type GNode, type Domain, type HeavyJob } from '../src/core/graph';
 import { OPS, stackGraph, runWhole } from '../src/core/ops';
 import { Terrain, type Blend } from '../src/core/terrain';
 import * as F from '../src/core/filters';
 import { mulberry } from '../src/core/noise';
-import { connect, liveNodes, removeNode, starterGraph, wouldLoop } from '../src/core/nodegraph';
+import { connect, liveNodes, nodeId, removeNode, starterGraph, wouldLoop } from '../src/core/nodegraph';
 
 const W = 150, H = 110; // not a multiple of the tile size, so edge tiles are partial
 const D: Domain = { w: W, h: H, cell: 2, range: 100 };
@@ -276,6 +276,95 @@ describe('node graph layers', () => {
     const ev = new Evaluator(D2, OPS, new Map([['b', new Raster(noiseField(3), W, H, 32)]]), { tile: 32 });
     const out = ev.field(stackGraph([{ id: 'b', blend: 'normal', opacity: 1, visible: true }, { id: 'n', blend: 'normal', opacity: 1, visible: true, graph: odd }], 2, 100));
     expect(out.length).toBe(W * H);
+  });
+});
+
+describe('heavy operators handed over', () => {
+  const thermal = { talus: 12, iterations: 6, strength: 0.6 };
+  const build = () => {
+    const base = new Raster(noiseField(4), W, H, 32);
+    const ev = new Evaluator(D, OPS, new Map([['base', base]]), { tile: 32 });
+    const jobs: HeavyJob[] = [];
+    ev.defer = j => jobs.push({ ...j, inputs: j.inputs.map(a => a.slice()) });
+    const g = graph('lv', src, node('er', 'thermal', thermal, 'src'), node('lv', 'levels', { ...OPS.levels.defaults, gamma: 2 }, 'er'));
+    return { base, ev, jobs, g };
+  };
+  const done = (ev: Evaluator, j: HeavyJob) => ev.provide(j.key, j.node, runWhole(j.op, j.inputs, j.ctx, j.params));
+
+  it('shows the input until the result is given back, then the real thing', () => {
+    const { base, ev, jobs, g } = build();
+    const first = ev.field(g);
+    expect(jobs.length).toBe(1);
+    expect(ev.stats.runs.er).toBeUndefined();                   // not run in place
+    expect(ev.wanted.size).toBe(1);
+    expect(maxDiff(first, runWhole('levels', [base.data], ctx, g.nodes.lv.params))).toBeLessThan(1e-6); // erosion skipped for now
+    ev.field(g);
+    expect(jobs.length).toBe(1);                                // asked for once
+    done(ev, jobs[0]);
+    const real = ev.field(g);
+    expect(ev.wanted.size).toBe(0);
+    const want = runWhole('levels', [runWhole('thermal', [base.data], ctx, thermal)], ctx, g.nodes.lv.params);
+    expect(maxDiff(real, want)).toBeLessThan(1e-6);
+    expect(maxDiff(real, first)).toBeGreaterThan(1e-4);
+    // nothing made from the placeholder was kept
+    ev.resetStats();
+    expect(maxDiff(ev.field(g), want)).toBeLessThan(1e-6);
+    expect(ev.stats.runs).toEqual({});
+  });
+
+  it('shows the last result while a new one is worked out', () => {
+    const { base, ev, jobs, g } = build();
+    ev.field(g); done(ev, jobs[0]);
+    const settled = ev.field(g);
+    base.data[50 * W + 60] += 0.4; base.touch(60, 50, 60, 50);   // the ground under the erosion changes
+    const meanwhile = ev.field(g);
+    expect(jobs.length).toBe(2);
+    expect(maxDiff(meanwhile, settled)).toBe(0);                // still the old erosion, not a jump back to no erosion
+    done(ev, jobs[1]);
+    expect(maxDiff(ev.field(g), settled)).toBeGreaterThan(0);
+    // a dropped job may be asked for again
+    base.data[0] += 0.1; base.touch(0, 0, 0, 0);
+    ev.field(g); ev.forget(jobs[2].key); ev.field(g);
+    expect(jobs.length).toBe(4);
+    expect(jobs[3].key).toBe(jobs[2].key);
+  });
+
+  it('waits for an upstream heavy node before asking for the next', () => {
+    const { ev, jobs } = build();
+    const g = graph('b', src, node('a', 'thermal', thermal, 'src'), node('b', 'thermal', { ...thermal, iterations: 3 }, 'a'));
+    ev.field(g);
+    expect(jobs.map(j => j.node)).toEqual(['a']);                // b's input is not final yet
+    expect(ev.wanted.size).toBe(2);
+    done(ev, jobs[0]);
+    ev.field(g);
+    expect(jobs.map(j => j.node)).toEqual(['a', 'b']);
+    done(ev, jobs[1]);
+    ev.field(g);
+    expect(ev.wanted.size).toBe(0);
+  });
+
+  it('runs in place without a hand-over, and through a terrain', () => {
+    const base = new Raster(noiseField(4), W, H, 32), ev = new Evaluator(D, OPS, new Map([['base', base]]), { tile: 32 });
+    expect(maxDiff(ev.field(graph('er', src, node('er', 'thermal', thermal, 'src'))), runWhole('thermal', [base.data], ctx, thermal))).toBeLessThan(1e-6);
+    // a terrain with an erosion node in a graph layer: provisional until the job is answered
+    const t = new Terrain(W, H);
+    t.worldSize = (W - 1) * 2; t.heightRange = 100;
+    t.addLayer({ name: 'base', blend: 'normal', data: noiseField(4) });
+    const b = nodeId(), e = nodeId();
+    t.addLayer({ name: 'nodes', kind: 'graph', blend: 'normal', graph: { out: e, nodes: [{ id: b, op: 'below', params: {}, in: [], x: 0, y: 0 }, { id: e, op: 'thermal', params: thermal, in: [b], x: 0, y: 0 }] } });
+    const jobs: any[] = [];
+    t.onHeavy = j => jobs.push({ ...j, inputs: j.inputs.map((a: Float32Array) => a.slice()) });
+    t.composite();
+    expect(t.pending.size).toBe(1);
+    expect(maxDiff(t.comp, t.layers[0].data)).toBe(0);
+    expect(t.provide(jobs[0], runWhole(jobs[0].op, jobs[0].inputs, jobs[0].ctx, jobs[0].params))).toBe(true);
+    t.composite();
+    expect(t.pending.size).toBe(0);
+    expect(maxDiff(t.comp, t.layers[0].data)).toBeGreaterThan(1e-4);
+    // a result for a terrain that was rescaled since no longer fits
+    t.heightRange = 200;
+    t.composite();
+    expect(t.provide(jobs[0], new Float32Array(W * H))).toBe(false);
   });
 });
 

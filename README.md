@@ -1,26 +1,72 @@
-# Heightmap Painter
+<p align="center">
+  <img src="assets/icon.svg" width="72" alt="">
+</p>
 
-Generate → sculpt → erode → texture → export. A local, offline heightmap suite for game terrain: paint height with brushes in 2D or straight on the 3D view, run hydraulic and thermal erosion, grow sediment / albedo / splat maps from the terrain itself, and export straight to Unreal, Unity, Houdini or Blender.
+<h1 align="center">Heightmap Painter</h1>
 
-Built like [SnapNote](https://github.com/monkzoren/SnapNote): [Tauri 2](https://tauri.app) (Rust backend, system webview) and a dependency-free TypeScript + WebGL2 front end. Nothing leaves your computer.
+<p align="center">
+  <b>Generate, sculpt, erode and paint game terrain on your own computer, then send it to Unreal, Unity, Houdini or Blender.</b><br>
+  Free desktop app for Windows, macOS and Linux. Offline: nothing leaves your machine.
+</p>
+
+<p align="center">
+  <a href="https://github.com/monkzoren/HeightmapPainter/releases/latest"><b>⬇ Download the latest release</b></a>
+  &nbsp;·&nbsp; <a href="#features">Features</a>
+  &nbsp;·&nbsp; <a href="unreal/README.md">Unreal live link</a>
+  &nbsp;·&nbsp; <a href="docs/colour-from-data.md">Colours from real data</a>
+</p>
+
+<p align="center">
+  <img src="docs/images/hero.jpg" alt="Heightmap Painter: an 8 km Wadi Rum-style desert in the 3D satellite view, with the Surface panel open">
+</p>
+
+## What it does
+
+1. **Start a terrain.** Use a generator (hills, mountains, alpine peaks, dunes, Wadi Rum jebels, mesas, canyons, islands) or open a heightmap you already have.
+2. **Shape it.** Sculpt with brushes in 2D or right on the 3D view. Hydraulic and thermal erosion run on their own layer, so you can dial them back.
+3. **Paint the surface.** Sand, rock, scree and runoff grow from the terrain itself: erosion, flow and wind are simulated on your heights. Pick a look (Sahara, Namib, Wadi Rum, Rub' al Khali), calibrate it to a reference photo, and touch it up with paint brushes.
+4. **Use it in your engine.** Export heightmaps, weightmaps, splat, albedo and satellite images, or send the paint straight into an Unreal landscape with the live link.
+
+| | |
+|---|---|
+| <img src="docs/images/sculpt.jpg" alt="Sculpt workspace: 3D shaded relief with the layer stack"> | <img src="docs/images/new-terrain.jpg" alt="New terrain dialog with generator presets and live preview"> |
+| **Sculpt** with non-destructive layers, in 2D or 3D | **Generate** from presets with a live preview |
+| <img src="docs/images/surface-top.jpg" alt="Top-down satellite view of desert jebels"> | <img src="docs/images/dunes-3d.jpg" alt="3D view of a Sahara dune sea"> |
+| **Satellite view**: colours calibrated on real imagery | **Dune seas** shaped by wind, with matching sand colours |
+| <img src="docs/images/unreal.jpg" alt="Unreal live link dialog: landscape, paint layer mapping, textures, Live"> | <img src="docs/images/export.jpg" alt="Export dialog with engine presets"> |
+| **Unreal live link**: pull a landscape, send paint layers back | **Export** presets with the exact import scale values |
+
+## Download
+
+Get the [latest release](https://github.com/monkzoren/HeightmapPainter/releases/latest):
+
+| System | File |
+|---|---|
+| Windows 10 / 11 | `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer |
+| macOS (Apple Silicon) | `.dmg` |
+| Linux | `.AppImage` or `.deb` |
+| Unreal Engine 5.2 plugin | `HeightmapPainterLink-plugin.zip`: see [unreal/README.md](unreal/README.md) |
+
+> The builds aren't code-signed yet. On Windows, choose **More info → Run anyway** at the SmartScreen prompt. On macOS, right-click the app and choose **Open**.
 
 ## Features
 
 | | |
 |---|---|
-| **New terrain** | Presets with live previews: rolling hills, mountains, alpine peaks, dunes, desert mesas, canyons, island, flat. Tune scale, detail, roughness, warp, island falloff, terraces and height; reroll the seed. Unreal (505 … 4033) and Unity (513 … 4097) sizes. |
+| **New terrain** | Presets with live previews: rolling hills, mountains, alpine peaks, dunes, Wadi Rum jebels, desert mesas, canyons, island, flat. Tune scale, detail, roughness, warp, island falloff, terraces and height; reroll the seed. Unreal (505 … 4033) and Unity (513 … 4097) sizes. |
 | **Open** | 16-bit PNG, R16 / RAW (16-bit, either byte order, size auto-detected), R32 float, uncompressed TIFF (16-bit or float), and 8-bit images. Set world size and height range, or type the Unreal Z scale. Drop a file on the window to open it. |
 | **Layers** | Every edit is non-destructive: a stack of height layers with **Add**, **Replace**, **Max** and **Min** blending, opacity, hide, lock, rename, reorder (drag), duplicate, merge down. Erosion and filters land on their own layer, so opacity becomes an "amount" slider. |
 | **Sculpt** | Raise / lower, smooth, flatten (Alt+click picks a height; raise-only / lower-only), terrace, noise, erode (water droplets under the brush), ramp / road between two heights, pick height. Size, strength, hardness, pen pressure. Works in 2D and directly on the 3D view. |
 | **Process** | Hydraulic erosion, thermal erosion, smooth (with "keep fine detail"), terraces, add noise (optionally only on slopes), edge falloff / island, levels, normalise, invert, resize. Fast ones preview live; erosion previews before you apply. |
-| **Surface** | The Desert Sediment & Albedo Painter, built in: droplet erosion, basin fill, flow accumulation and wind transport measured on your terrain drive albedo, splat, weightmaps and a layer index. All of its sliders, five layer colours + two mineral tints, reference-image colour matching and wipe compare, and paint-over brushes (silt, debris, flow, bare rock, erase). Looks save and load as JSON (old Sediment Painter settings files load too). The *Desert* colour model and the Wadi Rum look are calibrated on Sentinel-2 imagery over the Copernicus DEM ([how](docs/colour-from-data.md)), and **Calibrate** fits the colours to your own reference photo of the same area. |
-| **View** | 2D or 3D (orbit, pan, zoom). Display as shaded relief, raw height, elevation colours, slope, or the surface maps. Overlays: contour lines, water plane, clipped-height warning. Sun direction and height, 3D height exaggeration. Live readout of position, height in metres and slope. |
-| **Export** | Presets for **Unreal** (16-bit PNG or R16 + the exact X/Y/Z scale to type in), **Unity** (RAW, Windows or Mac byte order, 2ⁿ+1 sizes), **Houdini** (zip with 16-bit masks, simulation layers and a loader script), **Blender / generic** (PNG, OBJ mesh, normal map). Also R32 float in metres, slope mask, albedo, splat, weightmaps, index. Resample on export; pick a folder once and exports overwrite in place. <kbd>Ctrl+Shift+E</kbd> repeats the last export. |
+| **Surface** | Droplet erosion, basin fill, flow accumulation and wind transport, all measured on your terrain, drive the albedo, splat, weightmaps and a layer index. Five layer colours and two mineral tints, looks you can save and load, paint-over brushes (silt, debris, flow, bare rock, erase). The *Desert* colour model is calibrated on Sentinel-2 imagery over the Copernicus DEM ([how](docs/colour-from-data.md)). **Calibrate** fits the colours to your own reference photo of the same area; **Match** takes them from any photo. |
+| **View** | 2D or 3D (orbit, pan, zoom). Display as shaded relief, raw height, elevation colours, slope, satellite or the surface maps; wipe-compare against a reference. Overlays: contour lines, water plane, clipped-height warning. Sun direction and height, 3D height exaggeration. Live readout of position, height in metres and slope. |
+| **Export** | Presets for **Unreal** (16-bit PNG or R16 + the exact X/Y/Z scale to type in), **Unity** (RAW, Windows or Mac byte order, 2ⁿ+1 sizes), **Houdini** (zip with 16-bit masks, simulation layers and a loader script), **Blender / generic** (PNG, OBJ mesh, normal map). Also R32 float in metres, slope mask, albedo, satellite image, splat, weightmaps, index. Resample on export; pick a folder once and exports overwrite in place. <kbd>Ctrl+Shift+E</kbd> repeats the last export. |
 | **Unreal live link** | A small editor plugin for **Unreal Engine 5.2** ([unreal/](unreal/README.md)). Press **Unreal** in the top bar to pull a landscape's heights straight from the open level, paint the surface here, then send it back as **paint-layer weights** (mapped to your layers, summing to 1) and/or **textures** (weights RGB, albedo, satellite). **Live** re-reads the landscape whenever you sculpt it in Unreal and re-sends whenever you change the paint here. |
 | **Projects** | Autosaved to a library folder (Documents/Heightmap Painter by default). Put it in Google Drive, Dropbox or OneDrive to sync. Projects strip at the bottom edge, searchable gallery with <kbd>Ctrl+H</kbd>. Undo / redo for every stroke, process and layer change. |
 | **Clean by default** | Tool options appear in a small bar only for the active tool. The projects strip hides until you move to the bottom edge; the layers panel can be pinned or left to slide in. <kbd>Tab</kbd> toggles focus mode. |
 
-### Keyboard shortcuts
+<details>
+<summary><b>Keyboard shortcuts</b></summary>
 
 | Key | Action | Key | Action |
 |---|---|---|---|
@@ -37,32 +83,32 @@ Built like [SnapNote](https://github.com/monkzoren/SnapNote): [Tauri 2](https://
 | Ctrl+E / Ctrl+Shift+E | Export / repeat last export | Ctrl+S | Save now (it autosaves anyway) |
 | Ctrl+Shift+N | New layer | Ctrl+J | Duplicate layer |
 
-Surface workspace: S silt, D debris, W flow, K bare rock, E erase.
+Surface workspace: S silt, D debris, W flow, K bare rock, E erase. On macOS, use ⌘ for Ctrl.
 
-## Download
-
-Every push builds Windows, macOS and Linux packages in GitHub Actions (**Actions → Build → Artifacts**). Builds of `main` are published as a GitHub Release:
-
-- `HeightmapPainter-windows`: `HeightmapPainter-portable.exe` (just run it), plus an NSIS installer and an MSI.
-- `HeightmapPainter-macos`: `.dmg`
-- `HeightmapPainter-linux`: `.deb` and `.AppImage`
-
-> The builds are not code-signed yet, so Windows SmartScreen will warn on first run (**More info → Run anyway**); on macOS right-click → Open.
+</details>
 
 ## Develop
+
+Built like [SnapNote](https://github.com/monkzoren/SnapNote): [Tauri 2](https://tauri.app) (Rust backend, system webview) and a dependency-free TypeScript + WebGL2 front end.
 
 Requirements: Node 20+, Rust (stable), and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your OS.
 
 ```bash
 npm install
-npm run tauri dev      # run the app with hot reload
-npm run tauri build    # release build + installers in src-tauri/target/release/bundle
-npm test               # unit tests (formats, layers, undo, brushes, generators, erosion)
 ```
+
+```bash
+npm run tauri dev
+```
+
+runs the app with hot reload. `npm run tauri build` makes a release build with installers in `src-tauri/target/release/bundle`, and `npm test` runs the unit tests.
 
 `npm run dev` alone serves the whole app in a normal browser (Chrome / Edge) with a fallback backend: projects in IndexedDB, files through the browser's open / save pickers.
 
-## How it works
+Every push builds Windows, macOS and Linux packages in GitHub Actions (**Actions → Build → Artifacts**); green builds of `main` are published as a release.
+
+<details>
+<summary><b>How it works</b></summary>
 
 - **Heights are floats.** Every layer is a `Float32Array` (0 = bottom, 1 = top of the height range), so sculpting and erosion never band. 16-bit is only the export format.
 - **Layers composite on the CPU, only where something changed.** A brush stroke recomposites its own rectangle and uploads just that region to an `R32F` texture.
@@ -70,6 +116,7 @@ npm test               # unit tests (formats, layers, undo, brushes, generators,
 - **Undo is tile-based.** Before a stroke first touches a 64 × 64 tile of a layer, that tile is copied; undo and redo swap tiles back. A stroke on a 4k map costs only what it touched.
 - **Heavy work runs in workers:** generators and processes in one, the surface simulation (which keeps its cache so wind re-runs instantly) in another. Long jobs show progress and can be cancelled.
 - **Erosion works on real slopes:** heights are converted to metres per texel first, so the result doesn't depend on resolution or height range.
+- **The Unreal link** goes through the Rust backend to `127.0.0.1` only; the plugin refuses anything that isn't local or comes from a browser. `tools/unreal-mock/server.mjs` stands in for the editor during development.
 
 ```
 src/                     front end (TypeScript)
@@ -79,9 +126,11 @@ src/                     front end (TypeScript)
   core/generate.ts       terrain generators
   core/filters.ts        erosion and processes
   core/surface.ts        surface (sediment & albedo) settings
+  core/calibrate.ts      colour calibration from a reference photo
   workers/               terrain jobs, surface simulation
   render/                WebGL2 renderer and shaders
   io/formats.ts          PNG / RAW / TIFF / OBJ / ZIP readers and writers
+  link/                  Unreal live link (protocol, controller)
   ui/                    panels, dialogs, project library
   export.ts              export presets and writers
   project.ts             project files
@@ -89,10 +138,13 @@ src/                     front end (TypeScript)
 src-tauri/src/           backend (Rust)
   library.rs             projects on disk, index, library folder
   files.rs               open / save dialogs, writes limited to paths you picked
+  unreal.rs              requests to the Unreal plugin (loopback only)
+unreal/                  Unreal Engine 5.2 editor plugin
+tools/                   colour calibration scripts, Unreal mock server
 tests/                   vitest unit tests
 ```
 
-### Library layout
+Library layout:
 
 ```
 <library>/index.json                         list used by the projects strip + gallery (rebuilt if missing)
@@ -102,11 +154,12 @@ tests/                   vitest unit tests
 <library>/projects/<id>/thumb.jpg            thumbnail
 ```
 
+</details>
+
 ## Known limitations
 
-- The Unreal plugin was written against the 5.2 API but has not been compiled in an engine yet; the app side is tested against a mock of the plugin.
-
+- The Unreal plugin was written against the 5.2 API but hasn't been compiled in an engine yet. The app side is tested against a mock of the plugin.
 - EXR and compressed / tiled TIFF can't be opened yet; save those as 16-bit PNG or uncompressed TIFF.
 - The surface simulation runs at up to 4096 px (2048 is a good default for big maps); its masks are upsampled to the terrain size on export.
-- No in-app auto-update yet (needs a signing key in the repo secrets); download new versions from Releases.
+- No in-app auto-update yet; download new versions from Releases.
 - Maps larger than the GPU's texture limit (usually 16384 px) can't be displayed.

@@ -98,7 +98,11 @@ uniform float uTrunk; uniform float uMacro, uMacroBroad, uRelief, uStrata, uStra
 float hash(vec2 p){ vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
 float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
   return mix(mix(hash(i), hash(i+vec2(1,0)), f.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), f.x), f.y); }
-float fbm(vec2 p){ float a = .5, s = 0.; for(int i=0;i<5;i++){ s += a*vnoise(p); p = p*2.03 + vec2(17.1, 9.2); a *= .5; } return s/.96875; }
+// uNoUnroll is never set (always 0). A loop bound the compiler can't know keeps Direct3D's HLSL
+// compiler (Windows, via ANGLE) from unrolling every fbm call: unrolled, the 2D shader took minutes
+// to compile and the app failed with "link error".
+uniform int uNoUnroll;
+float fbm(vec2 p){ float a = .5, s = 0.; for(int i=0;i<5+uNoUnroll;i++){ s += a*vnoise(p); p = p*2.03 + vec2(17.1, 9.2); a *= .5; } return s/.96875; }
 float shapeM(float x){ return smoothstep(0., 1., (x - .5) * uContrast + .5); }
 
 // ---------------------------------------------------------------- Desert model
@@ -285,9 +289,8 @@ uniform vec3 uBg;
 out vec4 o;
 
 // satellite: albedo lit by the sun, with cast shadows, sky light and occlusion.
-// s = texel coordinate, uv = 0..1. Also rendered as an export (code 20) for calibration.
-vec3 satellite(vec2 s, vec2 uv){
-  vec3 alb = uHasSurface > .5 ? pow(surface(uv, 1).rgb, vec3(2.2)) : vec3(.42, .33, .24);
+// s = texel coordinate, alb = linear albedo. Also rendered as an export (code 20) for calibration.
+vec3 satellite(vec2 s, vec3 alb){
   vec2 g = grad(s);
   vec3 n = normalize(vec3(-g, 1.));
   vec2 L = lightAt(s);
@@ -302,34 +305,44 @@ vec3 satellite(vec2 s, vec2 uv){
   return mix(c, vec3(.62, .66, .72), .02);                    // a breath of atmosphere
 }
 
+// surface() is called from one place only: each call site is inlined in full, and Direct3D's
+// compiler time grows with the shader's size.
 void main(){
+  vec2 s, uv;
+  int mode;
   if (uExport > 0) {
     vec2 px = vec2(gl_FragCoord.x, gl_FragCoord.y + uRowOff);
-    o = uExport == 20 ? vec4(satellite(px - .5, px / uTex), 1.) : surface(px / uTex, uExport);
-    return;
-  }
-  vec2 px = vec2(gl_FragCoord.x, uViewH - gl_FragCoord.y);
-  vec2 t = (px - uOrigin) / uZoom;
-  if (t.x < 0. || t.y < 0. || t.x > uTex.x || t.y > uTex.y) {
-    vec2 cb = floor(px / 12.);
-    o = vec4(uBg * (mod(cb.x + cb.y, 2.) < 1. ? 1. : .94), 1.);
-    return;
-  }
-  vec2 s = t - .5, uv = t / uTex;
-  float h = Hs(s), shade;
-  vec3 c;
-  if (uMode == 9) {
-    c = satellite(s, uv);
-  } else if (uMode >= 4 && uHasSurface > .5) {
-    int sel = uMode == 4 ? 1 : uMode == 5 ? 2 : uMode == 6 ? 10 : 11;
-    if (uMode == 8) {
-      float d = gl_FragCoord.x - uWipe;
-      vec3 other = uHasRef > .5 ? texture(uRef, uv).rgb : terrainColor(1, s, h, shade);
-      c = d < 0. ? surface(uv, 1).rgb : other;
-      if (abs(d) < 1.) c = vec3(1.);
-    } else c = surface(uv, sel).rgb;
+    s = px - .5; uv = px / uTex;
+    mode = uExport == 20 ? 9 : -1;
   } else {
-    c = terrainColor(uMode >= 4 ? 1 : uMode, s, h, shade);
+    vec2 px = vec2(gl_FragCoord.x, uViewH - gl_FragCoord.y);
+    vec2 t = (px - uOrigin) / uZoom;
+    if (t.x < 0. || t.y < 0. || t.x > uTex.x || t.y > uTex.y) {
+      vec2 cb = floor(px / 12.);
+      o = vec4(uBg * (mod(cb.x + cb.y, 2.) < 1. ? 1. : .94), 1.);
+      return;
+    }
+    s = t - .5; uv = t / uTex;
+    mode = uMode;
+  }
+  bool surf = mode < 0 || (mode >= 4 && uHasSurface > .5);
+  int sel = mode < 0 ? uExport : mode == 5 ? 2 : mode == 6 ? 10 : mode == 7 ? 11 : 1;
+  vec4 sc = vec4(0.);
+  if (surf) sc = surface(uv, sel);
+  if (mode < 0) { o = sc; return; }
+  vec3 c;
+  float h = Hs(s), shade;
+  if (mode == 9) {
+    c = satellite(s, surf ? pow(sc.rgb, vec3(2.2)) : vec3(.42, .33, .24));
+    if (uExport > 0) { o = vec4(c, 1.); return; }
+  } else if (surf && mode == 8) {
+    float d = gl_FragCoord.x - uWipe;
+    c = d < 0. ? sc.rgb : uHasRef > .5 ? texture(uRef, uv).rgb : terrainColor(1, s, h, shade);
+    if (abs(d) < 1.) c = vec3(1.);
+  } else if (surf) {
+    c = sc.rgb;
+  } else {
+    c = terrainColor(mode >= 4 ? 1 : mode, s, h, shade);
   }
   o = vec4(overlays(c, s, h), 1.);
 }`;

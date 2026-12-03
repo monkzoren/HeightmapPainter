@@ -1,0 +1,27 @@
+name: Shaders
+
+# Compiles every renderer program in Edge on Windows, where ANGLE translates WebGL to Direct3D 11
+# (the path the desktop app's WebView2 takes). Catches shaders that only fail on Windows.
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        angle: [d3d11, d3d11-warp]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm i --no-save playwright@1.53.0
+      - name: Compile and link every program (Edge, ANGLE ${{ matrix.angle }})
+        run: node tools/shader-check/check.mjs --channel msedge --angle ${{ matrix.angle }}

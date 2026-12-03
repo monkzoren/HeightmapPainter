@@ -465,7 +465,8 @@ self.onmessage = (e) => {
   JOB = jobId;
   try {
     if (job.cmd === 'analyze') {
-      SRC = { w: job.w, h: job.h, data: job.data };
+      if (job.data) SRC = { w: job.w, h: job.h, data: job.data };   // no data: the same heights as last time (previews)
+      if (!SRC) throw new Error('No heights to analyse');
       const r = simulate(job.params);
       post({ jobId, type: 'done', data: r }, [r.A.buffer, r.B.buffer, r.C.buffer, r.D.buffer, r.E.buffer, r.F.buffer]);
     } else if (job.cmd === 'wind') {

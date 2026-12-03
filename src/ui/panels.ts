@@ -201,7 +201,7 @@ export function renderInspector(el: HTMLElement, app: App) {
   }
   // surface
   const S = app.S, sd = app.surf;
-  const status = sd.running ? 'Analysing…' : sd.data ? `Analysed in ${(sd.ms / 1000).toFixed(1)} s · ${sd.W} px${sd.stale ? ' · <b class="warn-t">out of date</b>' : ''}` : 'Not analysed yet';
+  const status = surfaceStatus(app);
   const sections = SURFACE_SECTIONS.map((sec, i) => `
     <details class="sec" ${i === 2 || i === 3 ? '' : 'open'}><summary>${sec.title}</summary>
       ${sec.title === 'Simulation' ? `<label class="srow"><span>Resolution</span><select data-k="res">${[512, 1024, 2048, 4096].map(r => `<option value="${r}" ${S.res === r ? 'selected' : ''}>${r} px${r === 4096 ? ' (slow)' : ''}</option>`).join('')}</select></label>` : ''}
@@ -210,7 +210,7 @@ export function renderInspector(el: HTMLElement, app: App) {
     </details>`).join('');
   el.innerHTML = `
     <header><h3>${icon('silt', 15)} Surface</h3><button class="pill-btn primary" data-act="analyse" ${sd.running ? 'disabled' : ''}>${icon('play', 13)} ${sd.data ? 'Re-run' : 'Analyse'}</button></header>
-    <p class="status">${status}</p>
+    <p class="status" id="surface-status">${status}</p>
     <div class="looks">${LOOKS.map(l => `<button class="chip" data-look="${l.id}" title="Apply the ${esc(l.label)} look">${esc(l.label)}</button>`).join('')}</div>
     <div class="insp-scroll">
       <details class="sec" open><summary>Layer colours</summary>
@@ -269,7 +269,12 @@ export function bindInspector(el: HTMLElement, app: App) {
     const def = SURFACE_SECTIONS.flatMap(s => s.sliders).find(s => s.key === k);
     const out = inp.parentElement!.querySelector('output');
     if (out) out.textContent = k === 'wipe' ? pct(app.S.wipe) : (def?.fmt ?? String)(Number(inp.value));
-    app.surfaceSettingChanged(kind);
+    app.surfaceSettingChanged(kind, true);
+  });
+  // slider released: wind runs in full; a simulation preview stays until Re-run
+  el.addEventListener('change', e => {
+    const inp = e.target as HTMLInputElement, kind = inp.dataset.kind;
+    if (inp.type === 'range' && kind === 'wind') app.surfaceSettingChanged('wind');
   });
   el.addEventListener('click', async e => {
     const mdl = (e.target as HTMLElement).closest('[data-model]') as HTMLElement | null;
@@ -417,4 +422,12 @@ export function bindCtxbar(el: HTMLElement, app: App) {
     if (b.dataset.act === 'auto') { app.brush.target = -1; app.brushChanged(); }
     if (b.dataset.act === 'pressure') { app.brush.pressure = !app.brush.pressure; app.brushChanged(); }
   });
+}
+
+/** One line: when the surface was analysed, and whether what is shown is current. */
+export function surfaceStatus(app: App): string {
+  const sd = app.surf;
+  if (sd.running) return 'Analysing…';
+  if (!sd.data) return 'Not analysed yet';
+  return `Analysed in ${(sd.ms / 1000).toFixed(1)} s · ${sd.W} px${sd.preview ? ' · <b class="warn-t">showing a quick preview</b>' : sd.stale ? ' · <b class="warn-t">out of date</b>' : ''}`;
 }

@@ -204,10 +204,11 @@ export class Renderer {
     this.surfaceChanged();
   }
 
-  setWind(C: Float32Array) {
+  /** The wind layers. They may be coarser than the rest of the analysis (a preview): pass their size. */
+  setWind(C: Float32Array, W = this.work.W, H = this.work.H) {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.tex.C);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, this.work.W, this.work.H, 0, gl.RGBA, gl.FLOAT, C);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, W, H, 0, gl.RGBA, gl.FLOAT, C);
     this.surfaceChanged();
   }
 

@@ -634,6 +634,11 @@ export function openExport(app: App) {
 }
 
 async function doExport(app: App, cfg: ExportConfig) {
+  // surface files come from the full analysis, never from a quick preview
+  if (app.surf.preview && cfg.outputs.some(id => OUTPUTS.find(o => o.id === id)?.surface)) {
+    await app.analyzeSurface();
+    if (app.surf.preview) return; // cancelled
+  }
   app.setBusy(true, 'Exporting');
   try {
     const files = await runExport(app, cfg);

@@ -25,6 +25,22 @@ export const DEFAULT_SURFACE: SurfaceSettings = {
 };
 
 export type Kind = 'sim' | 'wind' | 'live';
+
+/** Longest side of the quick preview analysis, in texels. */
+export const PREVIEW_RES = 256;
+
+/**
+ * Simulation settings for a preview at PREVIEW_RES: the same look, much less work. Settings
+ * counted in working texels (smoothing, droplet lifetime) and the droplet count shrink with it.
+ * `w`, `h` is the terrain size.
+ */
+export function previewSim(S: SurfaceSettings, w: number, h: number) {
+  const L = Math.max(w, h), full = Math.min(L, S.res), res = Math.min(PREVIEW_RES, full), k = res / full;
+  return {
+    res, smooth: S.smooth * k, droplets: Math.max(20000, Math.round(S.droplets * k * k)), capacity: S.capacity,
+    lifetime: Math.max(12, Math.round(S.lifetime * k)), seed: S.seed, convergence: S.convergence,
+  };
+}
 export interface SliderDef { key: keyof SurfaceSettings; label: string; min: number; max: number; step: number; fmt?: (v: number) => string; kind: Kind; tip?: string }
 
 const f2 = (v: number) => v.toFixed(2);
@@ -32,7 +48,7 @@ const kfmt = (v: number) => (v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : Math.round(
 
 export const SURFACE_SECTIONS: { title: string; note?: string; sliders: SliderDef[] }[] = [
   {
-    title: 'Simulation', note: 'Changes here re-run the analysis.',
+    title: 'Simulation', note: 'Dragging shows a quick, coarse preview. Press Re-run for the full analysis.',
     sliders: [
       { key: 'smooth', label: 'Pre-smoothing', min: 0, max: 12, step: 0.5, fmt: v => (v ? v + ' px' : 'off'), kind: 'sim', tip: 'Removes sculpt ridging before anything is measured (analysis only)' },
       { key: 'droplets', label: 'Droplets', min: 50000, max: 2000000, step: 50000, fmt: kfmt, kind: 'sim' },
@@ -43,7 +59,7 @@ export const SURFACE_SECTIONS: { title: string; note?: string; sliders: SliderDe
     ],
   },
   {
-    title: 'Wind', note: 'Direction, carry and steering re-simulate the wind as you drag.',
+    title: 'Wind', note: 'Direction, carry and steering show a quick preview as you drag and the full wind when you let go.',
     sliders: [
       { key: 'windDir', label: 'Wind from', min: 0, max: 360, step: 1, fmt: v => v + '°', kind: 'wind' },
       { key: 'windLife', label: 'Carry distance', min: 30, max: 500, step: 5, kind: 'wind' },

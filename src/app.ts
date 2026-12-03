@@ -3,7 +3,7 @@ import { History, layerSnapshot, type Entry } from './core/history';
 import { Stroke, applyRamp, DEFAULT_BRUSH, falloff, type BrushSettings, type SculptTool } from './core/brush';
 import { TileRecorder } from './core/history';
 import { JobRunner, isCancel } from './core/jobs';
-import { SHAPE_PRESETS, geoOf, newShape, shapeBounds, shapeField, type Biome, type Shape } from './core/shapes';
+import { MIN_BIOME_BLEND, SHAPE_PRESETS, biomeShares, newShape, shapeBounds, type Biome, type Shape } from './core/shapes';
 import { bindGizmo, updateGizmo } from './ui/gizmo';
 import { openNodeEditor, syncNodeEditor } from './ui/nodes';
 import { starterGraph, type NodeGraph } from './core/nodegraph';
@@ -326,20 +326,26 @@ export class App {
   get biomes(): Layer[] { return this.t?.layers.filter(l => l.shape && l.biome) ?? []; }
   get biomeNames(): { id: string; name: string }[] { return this.biomes.map(l => ({ id: l.id, name: l.name })); }
 
-  /** A biome's area as an 8-bit mask at the terrain's resolution: 255 inside, fading across its falloff. */
-  biomeMask(l: Layer): Uint8Array {
-    const t = this.t!, out = new Uint8Array(t.n);
-    if (!l.shape) return out;
-    const f = shapeField(geoOf(l.shape), { w: t.w, h: t.h, cell: t.cell, range: t.heightRange });
-    for (let i = 0; i < out.length; i++) out[i] = Math.round(f[i] * 255);
-    return out;
+  /**
+   * Every visible biome's share of the terrain as an 8-bit mask at the terrain's resolution, by
+   * layer id. Where biomes overlap they cross-fade, and the masks never add up to more than 255.
+   */
+  biomeMasks(): Map<string, Uint8Array> {
+    const t = this.t!, ls = this.biomes.filter(l => l.visible);
+    const c = { w: t.w, h: t.h, cell: t.cell, range: t.heightRange };
+    const w = biomeShares(ls.map(l => l.shape!), c);
+    // rounding down keeps the sum at or under 255
+    return new Map(ls.map((l, k) => [l.id, Uint8Array.from(w[k], v => Math.floor(v * 255))]));
   }
 
   /** Makes a shape layer a biome, or an ordinary shape again. */
   setBiome(l: Layer, biome: Biome | undefined, label = 'Biome') {
-    const before = l.biome;
-    l.biome = biome;
-    this.pushOp(label, () => { l.biome = before; }, () => { l.biome = biome; });
+    const before = l.biome, shapeBefore = l.shape, min = MIN_BIOME_BLEND * (this.t?.cell ?? 1);
+    // a biome always has a band to blend in: widen a falloff that is narrower than the minimum
+    const shape = biome && l.shape && l.shape.falloff < min ? { ...l.shape, falloff: min } : l.shape;
+    const set = (b: Biome | undefined, s: Shape | undefined) => { l.biome = b; l.shape = s; l.version++; };
+    set(biome, shape);
+    this.pushOp(label, () => set(before, shapeBefore), () => set(biome, shape));
     this.layersChanged();
   }
 

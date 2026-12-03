@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { Terrain } from '../src/core/terrain';
 import { Evaluator } from '../src/core/graph';
 import { OPS, stackGraph } from '../src/core/ops';
-import { fadeAt, newShape, shapeBounds, shapeField, geoOf, type Shape } from '../src/core/shapes';
+import { MIN_BIOME_BLEND, biomeGeo, biomeShares, fadeAt, newShape, shapeBounds, shapeField, geoOf, type Shape } from '../src/core/shapes';
 
 const W = 200, H = 160;
 const terrain = () => { const t = new Terrain(W, H); t.worldSize = 199 * 5; t.heightRange = 100; return t; }; // 5 m per texel
@@ -137,5 +137,38 @@ describe('shapes', () => {
     l.opacity = 0.5;
     t.composite();
     expect(at(t, 500, 400)).toBeCloseTo(0.225);
+  });
+
+  it('lets neighbouring biomes fade into each other instead of meeting in a line', () => {
+    const c = { w: W, h: H, cell: 5, range: 100 }, row = Math.round(400 / 5) * W;
+    const at = (w: Float32Array, m: number) => w[row + Math.round(m / 5)];
+    const steepest = (ws: Float32Array[], from = 0, to = W - 1) => { let j = 0; for (const w of ws) for (let x = from; x < to; x++) j = Math.max(j, Math.abs(w[row + x + 1] - w[row + x])); return j; };
+    // two boxes that touch along x = 500 m, each with a 60 m blend
+    const a = shape({ kind: 'rect', x: 350, y: 400, rx: 150, ry: 120, rot: 0, falloff: 60 });
+    const b = shape({ kind: 'rect', x: 650, y: 400, rx: 150, ry: 120, rot: 0, falloff: 60 });
+    const [wa, wb] = biomeShares([a, b], c);
+    expect(at(wa, 300)).toBe(1);                       // deep inside A: all A
+    expect(at(wb, 300)).toBe(0);
+    expect(at(wa, 500)).toBeCloseTo(0.5);              // on the shared edge: half each
+    expect(at(wb, 500)).toBeCloseTo(0.5);
+    expect(at(wa, 530)).toBeGreaterThan(0.1);          // A reaches into B's side
+    expect(at(wa, 530)).toBeLessThan(0.5);
+    expect(at(wa, 570)).toBe(0);                       // and is gone past the blend
+    expect(steepest([wa, wb])).toBeLessThan(0.15);     // a 12-texel band: no step from one texel to the next
+    for (let i = 0; i < wa.length; i++) expect(wa[i] + wb[i]).toBeLessThanOrEqual(1 + 1e-6);
+    // one biome drawn with no falloff, next to one with a wide blend: both fade over the wide one where they meet
+    const hard = shape({ kind: 'rect', x: 350, y: 400, rx: 150, ry: 120, rot: 0, falloff: 0 });
+    const [ha, hb] = biomeShares([hard, b], c);
+    expect(at(ha, 500)).toBeCloseTo(0.5);
+    expect(at(ha, 530)).toBeGreaterThan(0.1);          // it does not stop at its own edge inside the neighbour
+    expect(steepest([ha, hb], 86, 120)).toBeLessThan(0.15); // smooth across the shared edge (430 m to 600 m)
+    // on its free side it keeps its own, narrow edge (the minimum band)
+    expect(at(ha, 200 - MIN_BIOME_BLEND * 5 - 10)).toBe(0);
+    expect(at(ha, 200)).toBe(1);
+    expect(biomeGeo(hard, 5).falloff).toBe(MIN_BIOME_BLEND * 5);
+    expect(geoOf(shape({ falloff: 0 })).falloff).toBe(0); // an ordinary shape may be hard-edged
+    // a biome on its own is its own field
+    const [alone] = biomeShares([a], c), f = shapeField(biomeGeo(a, 5), c);
+    expect(Array.from(alone)).toEqual(Array.from(f));
   });
 });

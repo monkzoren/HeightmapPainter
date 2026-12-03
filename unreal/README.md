@@ -50,6 +50,7 @@ The link starts with the editor on `127.0.0.1:30090`. You can change the port or
    - Each tagged actor becomes a biome layer whose area is the actor's box on the landscape. Add the tag `BiomeShape:Ellipse` for a round one.
    - Move, turn or scale the actor in Unreal and read again (or tick **Live**): the biome follows. Its falloff, effect and colour are set in the app and stay.
    - A biome whose actor is deleted stays in the app where it was.
+   - Biomes blend. Each has a **Blend** width (never less than 6 texels). Where two biomes meet or overlap they cross-fade over the wider of their two blend widths and share the ground between them, so their areas never add up to more than 1.
    - A biome's area can be sent as a paint layer: choose **Biome · Name** as the source of a row under **Send paint layers**.
 9. Optional: tick **Heightmap** to make the terrain as it is in the app the landscape's heights.
    - The app keeps its heights in an edit layer of its own, called **Heightmap Painter**, on top of your other edit layers. It never changes those.

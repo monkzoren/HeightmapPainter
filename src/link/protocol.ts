@@ -202,7 +202,14 @@ export type ReadUse = '' | 'silt' | 'debris' | 'flow' | 'rock' | 'ramp';
  * How one Unreal paint layer is used. `lo`..`hi` (0..1) is the curve: weights at or below `lo`
  * count as nothing, at or above `hi` as full. A ramp also has its two colours and an opacity.
  */
-export interface ReadRule { use: ReadUse; lo: number; hi: number; from: string; to: string; opacity: number }
+export interface ReadRule {
+  use: ReadUse; lo: number; hi: number; from: string; to: string; opacity: number;
+  /**
+   * For ramps whose masks already share each texel between them (biomes): colours are summed by
+   * weight instead of laid one over the other, so the blend does not depend on their order.
+   */
+  shared?: boolean;
+}
 export const DEFAULT_RULE: ReadRule = { use: '', lo: 0, hi: 1, from: '#6b4a2e', to: '#e8d9b0', opacity: 1 };
 
 /** The ways a read layer can drive the colour, named for the colour model. */
@@ -242,12 +249,12 @@ export function composeRead(layers: { data: Uint8Array; rule: ReadRule }[], n: n
     for (let i = 0; i < n; i++) {
       const t = lut[data[i]], al = t * rule.opacity;
       if (al <= 0) continue;
-      const j = i * 4, k = 1 - al;
+      const j = i * 4, k = rule.shared ? 1 : 1 - al;
       for (let c = 0; c < 3; c++) acc[j + c] = acc[j + c] * k + (a[c] + (b[c] - a[c]) * t) * al;
       acc[j + 3] = acc[j + 3] * k + al;
     }
   }
-  if (ramps) for (let i = 0; i < n * 4; i++) colour[i] = Math.round(acc[i] * 255);
+  if (ramps) for (let i = 0; i < n * 4; i++) colour[i] = Math.round(Math.min(1, acc[i]) * 255);
   return { paint, colour };
 }
 

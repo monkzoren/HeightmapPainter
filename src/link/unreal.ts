@@ -5,7 +5,7 @@
 import type { App } from '../app';
 import { load, store } from '../app';
 import { Terrain } from '../core/terrain';
-import { newBiome, newShape } from '../core/shapes';
+import { MIN_BIOME_BLEND, newBiome, newShape } from '../core/shapes';
 import { isTauri } from '../platform';
 import { toast } from '../ui/dom';
 import {
@@ -249,7 +249,7 @@ export class UnrealLink {
           moved++;
         } else {
           const base = newShape('level', (t.w - 1) * t.cell, (t.h - 1) * t.cell);
-          const shape = { ...base, ...geo, mode: 'add' as const, amount: 0, falloff: Math.min(geo.rx, geo.ry) * 0.25, rough: 0.2 };
+          const shape = { ...base, ...geo, mode: 'add' as const, amount: 0, falloff: Math.max(MIN_BIOME_BLEND * t.cell, Math.min(geo.rx, geo.ry) * 0.25), rough: 0.2 };
           t.addLayer({ name: v.biome || v.label, kind: 'shape', blend: 'add', shape, biome: newBiome(app.biomes.length, v.id) });
           added++;
         }
@@ -269,9 +269,12 @@ export class UnrealLink {
     const d = this.readData, app = this.app, t = app.t;
     const used = d ? this.readLayers.filter(n => d.layers.has(n)).map(n => ({ data: d.layers.get(n)!, rule: this.rule(n) })) : [];
     // biomes colour the surface the same way, from their own area
-    if (t && (!d || (d.W === t.w && d.H === t.h))) for (const l of app.biomes) {
-      const b = l.biome!;
-      if (b.use && l.visible) used.push({ data: app.biomeMask(l), rule: { use: b.use, lo: 0, hi: 1, from: b.from, to: b.to, opacity: b.opacity * l.opacity } });
+    if (t && (!d || (d.W === t.w && d.H === t.h)) && app.biomes.some(l => l.biome!.use && l.visible)) {
+      const masks = app.biomeMasks(); // shared between the biomes, so neighbours cross-fade
+      for (const l of app.biomes) {
+        const b = l.biome!, m = masks.get(l.id);
+        if (b.use && m) used.push({ data: m, rule: { use: b.use, lo: 0, hi: 1, from: b.from, to: b.to, opacity: b.opacity * l.opacity, shared: true } });
+      }
     }
     const W = d?.W ?? t?.w ?? 0, H = d?.H ?? t?.h ?? 0;
     app.r.setImported(used.length ? { ...composeRead(used, W * H), W, H } : null);
@@ -420,7 +423,10 @@ export class UnrealLink {
           const [idx] = await this.render(9, [0]);
           for (const s of want) if (s.index !== undefined && !data.has(s.id)) data.set(s.id, indexMask(idx, s.index));
         }
-        for (const s of want) if (s.group === 'Biomes' && !data.has(s.id)) data.set(s.id, app.biomeMask(app.biomes.find(l => `b:${l.id}` === s.id)!));
+        if (want.some(s => s.group === 'Biomes')) {
+          const masks = app.biomeMasks();
+          for (const s of want) if (s.group === 'Biomes' && !data.has(s.id)) data.set(s.id, masks.get(s.id.slice(2)) ?? new Uint8Array(t.w * t.h)); // a hidden biome sends nothing
+        }
         const layers: { name: string; blob: string }[] = [];
         for (let k = 0; k < rows.length; k++) {
           app.progress(`Sending ${want[k].label} to ${rows[k].layer}`, 0.25 + (k / rows.length) * 0.45);

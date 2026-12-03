@@ -112,6 +112,12 @@ describe('unreal link', () => {
     const r = composeRead([{ data: w, rule: rule({ use: 'ramp', from: '#000000', to: '#ff8000', opacity: 0.5 }) }], 4).colour;
     expect(Array.from(r.subarray(0, 4))).toEqual([0, 0, 0, 0]);
     expect(Array.from(r.subarray(12, 16))).toEqual([128, 64, 0, 128]);
+    // biomes share each texel, so their colours are summed by weight whatever their order
+    const half = new Uint8Array([128]);
+    const red = rule({ use: 'ramp', from: '#ff0000', to: '#ff0000', shared: true }), blue = rule({ use: 'ramp', from: '#0000ff', to: '#0000ff', shared: true });
+    const ab = composeRead([{ data: half, rule: red }, { data: half, rule: blue }], 1).colour, ba = composeRead([{ data: half, rule: blue }, { data: half, rule: red }], 1).colour;
+    expect(Array.from(ab)).toEqual(Array.from(ba));
+    expect(Array.from(ab)).toEqual([128, 0, 128, 255]);
     // the strongest layer wins in a paint channel
     const two = composeRead([{ data: w, rule: rule({ use: 'silt' }) }, { data: other, rule: rule({ use: 'silt' }) }], 4).paint;
     expect([0, 4, 8, 12].map(i => two[i])).toEqual([255, 64, 128, 255]);

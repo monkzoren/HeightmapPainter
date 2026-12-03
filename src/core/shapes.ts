@@ -56,6 +56,55 @@ export interface Biome {
   from: string; to: string; opacity: number;
 }
 
+/** A biome always fades over at least this many texels, so two biomes never meet in a hard line. */
+export const MIN_BIOME_BLEND = 6;
+
+/** The geometry of a biome's area: its shape, with the falloff never narrower than the minimum blend. */
+export function biomeGeo(s: Shape, cell: number): ShapeGeo {
+  const g = geoOf(s);
+  return g.falloff >= MIN_BIOME_BLEND * cell ? g : { ...g, falloff: MIN_BIOME_BLEND * cell };
+}
+
+/**
+ * How much of each texel belongs to each biome (0..1 per biome, never more than 1 together).
+ *
+ * Alone, a biome fades over its own blend width. Where biomes meet, both fade over the wider of
+ * their blend widths, so a biome with a narrow blend does not end in a line inside a neighbour
+ * with a wide one; then they share each texel in proportion to their strengths.
+ */
+export function biomeShares(shapes: Shape[], c: Ctx): Float32Array[] {
+  const n = c.w * c.h, geos = shapes.map(s => biomeGeo(s, c.cell));
+  const bounds = geos.map(g => shapeBounds(g, c.cell, c.fw ?? c.w, c.fh ?? c.h));
+  const own = geos.map(g => shapeField(g, c));
+  // each biome again, with the widest blend among the biomes it can touch
+  const wide = geos.map((g, i) => {
+    let f = g.falloff;
+    geos.forEach((o, j) => {
+      const a = bounds[i], b = bounds[j];
+      // grow the test by the other's blend: widening may be what makes them touch
+      const pad = Math.ceil(Math.max(g.falloff, o.falloff) / c.cell);
+      if (j !== i && a && b && a.x0 - pad <= b.x1 && b.x0 - pad <= a.x1 && a.y0 - pad <= b.y1 && b.y0 - pad <= a.y1) f = Math.max(f, o.falloff);
+    });
+    return f > g.falloff ? shapeField({ ...g, falloff: f }, c) : own[i];
+  });
+  const out = shapes.map(() => new Float32Array(n)), v = new Float64Array(shapes.length);
+  for (let i = 0; i < n; i++) {
+    let all = 0;
+    for (let b = 0; b < shapes.length; b++) all += wide[b][i];
+    if (all <= 0) continue;
+    let sum = 0;
+    for (let b = 0; b < shapes.length; b++) {
+      // the wide fade counts as far as other biomes are present here; elsewhere the biome keeps its own edge
+      const others = Math.min(1, all - wide[b][i]);
+      v[b] = own[b][i] + (wide[b][i] - own[b][i]) * others;
+      sum += v[b];
+    }
+    const k = sum > 1 ? 1 / sum : 1;
+    for (let b = 0; b < shapes.length; b++) out[b][i] = v[b] * k;
+  }
+  return out;
+}
+
 /** Colours given to new biomes in turn, so they can be told apart. */
 export const BIOME_COLOURS = ['#4f8f4a', '#c9a24b', '#5b86b5', '#a8603c', '#8a6fb0', '#4fa39a'];
 

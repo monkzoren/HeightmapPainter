@@ -7,7 +7,7 @@ import { RASTER } from './graph';
 import * as F from './filters';
 import { generate, defaultGen, type GenParams } from './generate';
 import type { Blend } from './terrain';
-import { geoOf, newShape, shapeField, type Shape, type ShapeGeo } from './shapes';
+import { biomeGeo, geoOf, newShape, shapeField, type Shape, type ShapeGeo } from './shapes';
 import { BELOW, liveNodes, type NodeGraph } from './nodegraph';
 
 export interface BlendP { mode: Blend; opacity: number; /** Multiplies the layer before blending (a shape's height). Default 1. */ gain?: number }
@@ -123,7 +123,7 @@ export function runWhole(id: string, inputs: Float32Array[], c: F.Ctx, params: a
 }
 
 /** What stackGraph needs to know about a layer. */
-export interface StackLayer { id: string; blend: Blend; opacity: number; visible: boolean; shape?: Shape; graph?: NodeGraph }
+export interface StackLayer { id: string; blend: Blend; opacity: number; visible: boolean; shape?: Shape; graph?: NodeGraph; biome?: unknown }
 
 /**
  * The layer stack as a graph: each visible layer blended over everything below it. A layer is
@@ -160,7 +160,7 @@ export function stackGraph(layers: StackLayer[], cell = 1, range = 1): Graph {
       nodes[out] = { id: out, op: 'blend', params: { mode: l.blend, opacity: l.opacity }, in: [below, src] };
     } else {
       // the strength field depends only on the geometry, so changing the height does not redraw it
-      nodes[src] = { id: src, op: 'shape', params: { ...geoOf(l.shape), cell }, in: [] };
+      nodes[src] = { id: src, op: 'shape', params: { ...(l.biome ? biomeGeo(l.shape, cell) : geoOf(l.shape)), cell }, in: [] };
       const fx = l.shape.mode === 'fx' && l.shape.fx && OPS[l.shape.fx.op] ? l.shape.fx : null;
       if (fx) {
         // a process applied to the ground below, kept only inside the shape

@@ -1,6 +1,6 @@
 import type { App } from '../app';
 import { BLENDS, type Layer, type LayerKind, type Terrain } from '../core/terrain';
-import { PROFILES, SHAPE_FX, SHAPE_PRESETS, newBiome, type Biome, type Shape } from '../core/shapes';
+import { MIN_BIOME_BLEND, PROFILES, SHAPE_FX, SHAPE_PRESETS, newBiome, type Biome, type Shape } from '../core/shapes';
 import { DEFAULT_SURFACE, LAYER_NAMES, DESERT_NAMES, TINT_NAMES, LOOKS, SURFACE_SECTIONS, matchColours, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceSettings } from '../core/surface';
 import { icon } from './icons';
 import { openResize, PROCESSES } from './dialogs';
@@ -45,7 +45,7 @@ export function renderLayers(list: HTMLElement, app: App) {
 
 const metres = (v: number) => `${Math.abs(v) >= 100 ? Math.round(v) : v.toFixed(1)} m`;
 /** Settings of a shape layer. Sizes are in metres; the ranges follow the terrain. */
-const SHAPE_SLIDERS: { k: keyof Shape; label: string; tip: string; only?: (s: Shape) => boolean; range: (s: Shape, t: Terrain) => [number, number, number]; fmt?: (v: number) => string }[] = [
+const SHAPE_SLIDERS: { k: keyof Shape; label: string; tip: string; only?: (s: Shape) => boolean; /** Shown instead of the plain slider for the same setting when the layer is a biome. */ biome?: boolean; range: (s: Shape, t: Terrain) => [number, number, number]; fmt?: (v: number) => string }[] = [
   { k: 'amount', label: 'Height', tip: 'Raise by this much; negative lowers', only: s => s.mode === 'add', range: (_s, t) => [-t.heightRange, t.heightRange, 0.5] },
   { k: 'amount', label: 'Level', tip: 'The height the ground is pulled to', only: s => s.mode === 'set', range: (_s, t) => [0, t.heightRange, 0.5] },
   { k: 'rx', label: 'Length', tip: 'Size along the shape', only: s => s.kind !== 'line', range: (_s, t) => [t.cell, t.worldSize / 2, t.cell / 2], fmt: v => metres(v * 2) },
@@ -53,6 +53,8 @@ const SHAPE_SLIDERS: { k: keyof Shape; label: string; tip: string; only?: (s: Sh
   { k: 'rx', label: 'Width', tip: 'Width of the flat top of the ridge', only: s => s.kind === 'line', range: (_s, t) => [0, t.worldSize / 4, t.cell / 2], fmt: v => metres(v * 2) },
   { k: 'rot', label: 'Turn', tip: 'Rotation', only: s => s.kind !== 'line', range: () => [-180, 180, 1], fmt: v => `${Math.round(v)}°` },
   { k: 'falloff', label: 'Falloff', tip: 'How far the shape fades into the ground around it', range: (_s, t) => [0, t.worldSize / 2, t.cell / 2] },
+  // a biome's falloff is where it blends into its neighbours: it has a minimum, so biomes never meet in a hard line
+  { k: 'falloff', label: 'Blend', tip: 'Width of the band where this biome fades into the ground and into neighbouring biomes', biome: true, range: (_s, t) => [MIN_BIOME_BLEND * t.cell, t.worldSize / 2, t.cell / 2] },
   { k: 'rough', label: 'Rough', tip: 'Breaks up the outline so it does not look drawn', range: () => [0, 1, 0.01], fmt: v => v.toFixed(2) },
   { k: 'roughScale', label: 'Grain', tip: 'Size of the irregularities', only: s => s.rough > 0, range: (_s, t) => [t.cell * 2, t.worldSize / 4, t.cell] },
   { k: 'seed', label: 'Seed', tip: 'A different irregular outline', only: s => s.rough > 0, range: () => [1, 99, 1], fmt: v => String(v) },
@@ -77,8 +79,8 @@ function shapeProps(s: Shape, t: Terrain, a: Layer): string {
     </div>
     ${s.mode === 'fx' && s.fx ? `<label class="slider" title="What happens to the ground inside the shape"><span>Effect</span><select data-fxop>${SHAPE_FX.map(id => `<option value="${id}" ${s.fx!.op === id ? 'selected' : ''}>${PROCESSES[id].title}</option>`).join('')}</select></label>
       ${PROCESSES[s.fx.op].params.map(d => { const v = Number(s.fx!.params[d.k]); return `<label class="slider"><span>${d.label}</span><input type="range" min="${d.min}" max="${d.max}" step="${d.step}" value="${v}" data-fxk="${d.k}"><output>${(d.fmt ?? String)(v)}</output></label>`; }).join('')}` : ''}
-    ${SHAPE_SLIDERS.filter(d => !d.only || d.only(s)).map(d => {
-      const [min, max, step] = d.range(s, t), v = s[d.k] as number;
+    ${SHAPE_SLIDERS.filter(d => (!d.only || d.only(s)) && (d.k !== 'falloff' || !!d.biome === !!a.biome)).map(d => {
+      const [min, max, step] = d.range(s, t), v = Math.max(min, s[d.k] as number);
       return `<label class="slider" title="${d.tip}"><span>${d.label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-sk="${d.k}"><output>${(d.fmt ?? metres)(v)}</output></label>`;
     }).join('')}
     <div class="seg" title="How the shape fades across its falloff">

@@ -18,6 +18,9 @@ uniform vec4 uBrush;            // x, y (sample coords), radius, visible
 uniform vec4 uRampA;            // ramp preview: a.xy, b.xy (sample coords) – used when uRampOn > 0
 uniform vec2 uRampB;
 uniform float uRampOn;
+uniform sampler2D uLight;       // RG8: sun visibility, ambient occlusion
+uniform float uHasLight;
+vec2 lightAt(vec2 s){ return uHasLight > .5 ? texture(uLight, (s + .5) / uTex).rg : vec2(1.); }
 
 float H(ivec2 p){ p = clamp(p, ivec2(0), ivec2(uTex) - 1); return texelFetch(uH, p, 0).r; }
 float Hs(vec2 s){ // bilinear, s in sample coords (integer = texel centre)
@@ -98,6 +101,77 @@ float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
 float fbm(vec2 p){ float a = .5, s = 0.; for(int i=0;i<5;i++){ s += a*vnoise(p); p = p*2.03 + vec2(17.1, 9.2); a *= .5; } return s/.96875; }
 float shapeM(float x){ return smoothstep(0., 1., (x - .5) * uContrast + .5); }
 
+// ---------------------------------------------------------------- Desert model
+// Desert model, measured on Sentinel-2 L2A reflectance over the Copernicus DEM of Wadi Rum:
+// colour is driven by the signed distance to the rock outline (F.a, metres / 100).
+// Open sand is saturated red-orange right up to the rock, varying redder / more orange in
+// broad patches with pale wind sheets; a faint debris halo and pale fallen blocks sit at the
+// foot; rock is pale with dark varnished walls, a slightly darker rim and dark joint cracks.
+// Slots: C0 rock varnish, C1 rock pale, C2 debris, C3 orange sand, C4 red sand, T0 pale sheets and wadis, T1 brown rock.
+uniform sampler2D uF;
+uniform int uModel;
+uniform float uWorld;
+float jointLines(vec2 m, float ang, float sp, float wdt, float seed, float px){
+  vec2 d = vec2(cos(ang), sin(ang));
+  float u = dot(m, d) / sp + (fbm(m / 350. + seed) - .5) * 1.6;
+  float k = floor(u + .5), off = abs(u - k) * sp;
+  // antialiased: a line thinner than a pixel is drawn one pixel wide and proportionally fainter
+  float we = max(wdt, px * 1.5);
+  float line = (1. - smoothstep(we * .4, we, off)) * wdt / we;
+  float gate = smoothstep(.42, .58, fbm(vec2(k * 7.31 + seed, dot(m, vec2(-d.y, d.x)) / 260.)));
+  return line * gate;
+}
+vec3 desert(vec2 uv, out vec4 w, out float idx){
+  vec2 m = uv * vec2(uAspect, 1.) * uWorld;             // metres
+  vec4 A = texture(uA, uv), B = texture(uB, uv), D = texture(uD, uv), F = texture(uF, uv), P = texture(uP, uv);
+  float slope = A.g * 90.;
+  float sd = F.a * 100.;                                  // metres to the rock outline, + inside
+  float edgeN = fbm(m / 40. + 5.) - .5;
+  float rock = max(smoothstep(-6., 8., sd + edgeN * 20.) * (1. - P.r), P.a);
+  vec2 ax = normalize(uWindV + 1e-6), ay = vec2(-ax.y, ax.x);
+  vec2 q = vec2(dot(m, ax), dot(m, ay));
+  // sand: mostly red, broad redder / more orange patches, streaked along the wind
+  float patchN = fbm(m / (3000. / max(.15, uMacro)) + 3.) - .5;
+  float streak = fbm(vec2(q.x / 1600., q.y / 170.) + 7.) - .5;
+  float fineS = fbm(vec2(q.x / 120., q.y / 9.) + 1.) - .5;
+  float far = smoothstep(-100., -500., sd);
+  float red = clamp(.55 + patchN * 1.8 * uMacroBroad + streak * .7 * uWindStr + far * .15, 0., 1.);
+  vec3 sand = mix(uC3, uC4, red) * (1. + fineS * .02 * uWindStr);
+  // pale sand sheets, long and wind-aligned
+  float sheet = smoothstep(.12, .3, fbm(vec2(q.x / 1400., q.y / 260.) + 13.) - .5 + streak * .3) * uSheet;
+  sand = mix(sand, uT0, sheet * .7);
+  // sand ramps against the rock: paler, pinker sand over the last ~200 m (measured: less red
+  // near the rock once shadows are excluded), with a little dark debris right at the foot
+  float haloN = fbm(m / 120. + 21.) - .5;
+  float halo = smoothstep(-220., -15., sd + haloN * 120.) * uDebrisAmt;
+  sand = mix(sand, mix(uT0, uC1, .25), halo * .5);
+  float foot = smoothstep(-20., 0., sd + haloN * 24.) * uDebrisAmt;
+  float scree = max(foot * .6, P.g);
+  sand = mix(sand, uC2, scree * .5);
+  // wadis: drainage across the sand
+  float wadi = max(smoothstep(uFlowThr - .04, uFlowThr + .04, B.b) * (1. - rock) * uFlowAmt, P.b);
+  sand = mix(sand, uT0, wadi * .6);
+  // rock: pale; varnished rim over the first tens of metres, dark steep walls, joint cracks
+  float steep = smoothstep(30., 60., slope);
+  float relief = clamp(.5 + D.r * .6 + D.g * .15, 0., 1.);
+  float inner = smoothstep(0., 60., sd + edgeN * 30.);
+  float pale = clamp((.82 + .18 * inner) * (1. - .35 * steep) * (.88 + .12 * relief) + uBleach * .25, 0., 1.);
+  vec3 rockC = mix(uC0, uC1, pale);
+  rockC = mix(rockC, uT1, smoothstep(.1, .3, fbm(m / 2600. + 41.) - .5) * .7 * uMacroBroad);   // browner formations
+  float sp = max(2., uStrataScale) * 9., px = length(fwidth(m));
+  float cracks = max(jointLines(m, 1.75, sp, 11., 1., px), jointLines(m, .3, sp * 1.6, 12., 9., px) * .8);
+  cracks = max(cracks, jointLines(m, 1.75, sp * .37, 5., 4., px) * .6);
+  rockC = mix(rockC, uC0 * .35, clamp(cracks * uStrata * 1.3, 0., 1.));
+  rockC *= 1. + (fbm(m / 18. + 9.) - .5) * .25;
+  float r = clamp(rock, 0., 1.);
+  vec3 lin = mix(sand, rockC, r);
+  lin *= 1. + (hash(floor(m / 4.)) - .5) * .05 * (1. + uSpeck * 3.);
+  float sandW = 1. - r;
+  w = vec4(sandW * (1. - scree) * (1. - wadi), sandW * scree, sandW * wadi * (1. - scree), r);
+  idx = r > .5 ? (pale < .5 ? 0. : 1.) : scree > .5 ? 2. : red > .5 ? 4. : 3.;
+  return lin;
+}
+
 // sel: 1 albedo, 2 splat, 3/4/5 weights, 6 masks RGBA, 7 sim B raw, 8 sim C raw, 9 index/4, 10 wind view, 11 index colours
 vec4 surface(vec2 uv, int sel){
   vec2 np = uv * vec2(uAspect, 1.) * uJitScale;
@@ -108,6 +182,18 @@ vec4 surface(vec2 uv, int sel){
   vec4 Cw = texture(uC, wuv);
   if (sel == 7) return texture(uB, uv);
   if (sel == 8) return texture(uC, uv);
+  if (uModel == 1 && sel != 10) {
+    vec4 dw; float di;
+    vec3 dl = desert(uv, dw, di);
+    if (sel == 6) return dw;
+    if (sel == 2) return vec4(dw.rgb, 1.);
+    if (sel == 3) return vec4(vec3(dw.r + dw.b), 1.);
+    if (sel == 4) return vec4(vec3(dw.g), 1.);
+    if (sel == 5) return vec4(vec3(dw.a), 1.);
+    if (sel == 9) return vec4(vec3(di / 4.), 1.);
+    if (sel == 11) return vec4(toSRGB(di < .5 ? uC0 : di < 1.5 ? uC1 : di < 2.5 ? uC2 : di < 3.5 ? uC3 : uC4), 1.);
+    return vec4(toSRGB(max(dl, vec3(0.))), 1.);
+  }
 
   float slope = A.g;
   float flatM = 1. - smoothstep(uSlopeCut - .04, uSlopeCut + .04, slope);
@@ -193,15 +279,33 @@ ${SURFACE}
 uniform vec2 uOrigin;      // screen px of texel (0,0) corner
 uniform float uZoom;       // screen px per texel
 uniform float uViewH, uRowOff, uWipe;
-uniform int uMode;         // display: 0 height 1 shaded 2 slope 3 elevation 4 albedo 5 splat 6 wind 7 index 8 compare
+uniform int uMode;         // display: 0 height 1 shaded 2 slope 3 elevation 4 albedo 5 splat 6 wind 7 index 8 compare 9 satellite
 uniform int uExport;       // >0: render a surface layer at source resolution (sel code)
 uniform vec3 uBg;
 out vec4 o;
 
+// satellite: albedo lit by the sun, with cast shadows, sky light and occlusion.
+// s = texel coordinate, uv = 0..1. Also rendered as an export (code 20) for calibration.
+vec3 satellite(vec2 s, vec2 uv){
+  vec3 alb = uHasSurface > .5 ? pow(surface(uv, 1).rgb, vec3(2.2)) : vec3(.42, .33, .24);
+  vec2 g = grad(s);
+  vec3 n = normalize(vec3(-g, 1.));
+  vec2 L = lightAt(s);
+  float diff = clamp(dot(n, uSun), 0., 1.) * L.x;
+  float sky = (.55 + .45 * n.z) * L.y;
+  // fill light: blue sky from above plus warm light bounced off the surrounding ground
+  vec3 fill = vec3(.22, .26, .34) * sky + alb * .55 * (1. - .5 * n.z) * L.y;
+  vec3 lin = alb * (diff * vec3(1.0, .97, .92) * 1.85 + fill);
+  lin = lin / (1. + lin * .18);                      // gentle shoulder, like a sensor
+  vec3 c = toSRGB(lin * 1.02);
+  c = mix(vec3(dot(c, vec3(.2126, .7152, .0722))), c, .95); // haze mutes saturation a little
+  return mix(c, vec3(.62, .66, .72), .02);                    // a breath of atmosphere
+}
+
 void main(){
   if (uExport > 0) {
     vec2 px = vec2(gl_FragCoord.x, gl_FragCoord.y + uRowOff);
-    o = surface(px / uTex, uExport);
+    o = uExport == 20 ? vec4(satellite(px - .5, px / uTex), 1.) : surface(px / uTex, uExport);
     return;
   }
   vec2 px = vec2(gl_FragCoord.x, uViewH - gl_FragCoord.y);
@@ -214,7 +318,9 @@ void main(){
   vec2 s = t - .5, uv = t / uTex;
   float h = Hs(s), shade;
   vec3 c;
-  if (uMode >= 4 && uHasSurface > .5) {
+  if (uMode == 9) {
+    c = satellite(s, uv);
+  } else if (uMode >= 4 && uHasSurface > .5) {
     int sel = uMode == 4 ? 1 : uMode == 5 ? 2 : uMode == 6 ? 10 : 11;
     if (uMode == 8) {
       float d = gl_FragCoord.x - uWipe;
@@ -290,7 +396,9 @@ void main(){
     base = pow(terrainColor(uMode, vS, h, shade), vec3(2.2));
   }
   float hemi = .5 + .5 * n.y;
-  vec3 lin = base * (diff * vec3(1., .96, .9) * 1.25 + mix(vec3(.10, .09, .08), vec3(.20, .24, .30), hemi));
+  vec2 L = lightAt(vS);
+  vec3 lin = base * (diff * L.x * vec3(1., .96, .9) * 1.5 + (mix(vec3(.10, .09, .08), vec3(.22, .26, .34), hemi) + base * .45 * (1. - .5 * n.y)) * L.y);
+  lin = lin / (1. + lin * .18);
   vec3 c = toSRGB(lin);
   c = overlays(c, vS, h);
   float fog = clamp((length(vW - uEye) - uFogDist) / (uFogDist * 3.), 0., .85);
@@ -320,3 +428,24 @@ void main(){
   float fres = pow(1. - clamp(v.y, 0., 1.), 3.);
   o = vec4(mix(vec3(.08, .24, .36), vec3(.55, .68, .78), fres), .55 + .35 * fres);
 }`;
+
+// Sky behind the 3D view: haze at the horizon, blue overhead, a glow around the sun.
+export const FS_SKY = `#version 300 es
+precision highp float;
+uniform mat4 uInvVP;
+uniform vec3 uEye, uSunW;
+uniform vec2 uView;
+out vec4 o;
+vec3 toSRGB(vec3 c){ return mix(c*12.92, 1.055*pow(max(c, vec3(0.)), vec3(1./2.4)) - .055, step(.0031308, c)); }
+void main(){
+  vec2 ndc = gl_FragCoord.xy / uView * 2. - 1.;
+  vec4 p = uInvVP * vec4(ndc, 1., 1.);
+  vec3 d = normalize(p.xyz / p.w - uEye);
+  float up = clamp(d.y, -.2, 1.);
+  vec3 zenith = vec3(.16, .32, .62), horizon = vec3(.72, .74, .76);
+  vec3 c = mix(horizon, zenith, pow(smoothstep(-.02, .6, up), .55));
+  float s = max(dot(d, normalize(uSunW)), 0.);
+  c += vec3(1., .85, .6) * (pow(s, 900.) * 6. + pow(s, 12.) * .22);
+  o = vec4(toSRGB(c * .9), 1.);
+}`;
+export const SKY_HORIZON_SRGB = [0.84, 0.85, 0.86];

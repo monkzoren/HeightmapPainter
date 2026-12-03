@@ -57,8 +57,9 @@ export function openNewTerrain(app: App, asLayer = false) {
   let worldSize = asLayer ? t!.worldSize : load('genWorld', 2016);
   let range = asLayer ? t!.heightRange : load('genRange', 512);
   let blend: Blend = 'normal';
-  const slider = (k: keyof GenParams, label: string, min: number, max: number, step: number, fmt: (v: number) => string = v => String(v)) =>
-    `<label class="srow"><span>${label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${g[k]}" data-g="${k}"><output>${fmt(g[k] as number)}</output></label>`;
+  const fmts: Record<string, (v: number) => string> = {};
+  const slider = (k: keyof GenParams, label: string, min: number, max: number, step: number, fmt: (v: number) => string = v => String(v)) => (fmts[k] = fmt,
+    `<label class="srow"><span>${label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${g[k]}" data-g="${k}"><output>${fmt(g[k] as number)}</output></label>`);
   const m = modal(`
     <header><h2>${asLayer ? 'Add generated layer' : 'New terrain'}</h2><button class="icon-btn" data-act="close">${icon('close')}</button></header>
     <div class="gen">
@@ -84,15 +85,32 @@ export function openNewTerrain(app: App, asLayer = false) {
     </footer>`, 'wide');
   const el = m.el;
   const renderSliders = () => {
-    el.querySelector('#gen-sliders')!.innerHTML =
-      slider('scale', 'Feature scale', 0.5, 12, 0.1, v => v.toFixed(1)) +
-      slider('detail', 'Detail', 1, 12, 1) +
-      slider('roughness', 'Roughness', 0.2, 0.8, 0.01, v => v.toFixed(2)) +
-      slider('warp', 'Warp', 0, 2, 0.01, v => v.toFixed(2)) +
-      slider('falloff', 'Island falloff', 0, 0.5, 0.01, v => (v ? v.toFixed(2) : 'off')) +
-      slider('terraces', 'Terraces', 0, 24, 1, v => (v ? String(v) : 'off')) +
-      slider('base', 'Base height', 0, 1, 0.01, pct) +
-      slider('height', 'Height', 0, 1, 0.01, pct);
+    el.querySelector('#gen-sliders')!.innerHTML = g.preset === 'jebels'
+      ? slider('cover', 'Rock cover', 0.05, 0.9, 0.01, pct) +
+        slider('scale', 'Massif size', 1, 12, 0.1, v => `${(1.5 * v / 4).toFixed(1)} km`) +
+        slider('windDir', 'Grain direction', 0, 179, 1, v => `${v}°`) +
+        slider('detail', 'Joint slots', 0, 12, 1) +
+        slider('roughness', 'Dissection', 0, 1, 0.01, v => v.toFixed(2)) +
+        slider('warp', 'Ragged edges', 0, 2, 0.01, v => v.toFixed(2)) +
+        slider('base', 'Valley floor', 0, 1, 0.01, pct) +
+        slider('height', 'Wall height', 0.05, 1, 0.01, v => `${Math.round(v * range)} m`)
+      : g.preset === 'dunes'
+      ? slider('windDir', 'Wind from', 0, 359, 1, v => `${v}°`) +
+        slider('scale', 'Dune size', 0.5, 3, 0.05, v => v.toFixed(2)) +
+        slider('roughness', 'Sand supply', 0.2, 0.8, 0.01, v => (v < 0.35 ? 'barchans ' : v < 0.5 ? 'patchy ' : 'sand sea ') + v.toFixed(2)) +
+        slider('warp', 'Wind spread', 0, 2, 0.01, v => (v > 0.9 ? 'linear ' : v > 0.3 ? 'mixed ' : 'steady ') + v.toFixed(2)) +
+        slider('detail', 'Maturity', 1, 12, 1) +
+        slider('base', 'Floor height', 0, 1, 0.01, pct) +
+        slider('height', 'Dune height', 0.05, 1, 0.01, pct)
+      : slider('scale', 'Feature scale', 0.5, 12, 0.1, v => v.toFixed(1)) +
+        slider('detail', 'Detail', 1, 12, 1) +
+        slider('roughness', 'Roughness', 0.2, 0.8, 0.01, v => v.toFixed(2)) +
+        slider('warp', 'Warp', 0, 2, 0.01, v => v.toFixed(2)) +
+        slider('falloff', 'Island falloff', 0, 0.5, 0.01, v => (v ? v.toFixed(2) : 'off')) +
+        slider('terraces', 'Terraces', 0, 24, 1, v => (v ? String(v) : 'off')) +
+        slider('base', 'Base height', 0, 1, 0.01, pct) +
+        slider('height', 'Height', 0, 1, 0.01, pct);
+    el.querySelector<HTMLElement>('#gen-kind')!.closest('.srow')!.toggleAttribute('hidden', g.preset === 'dunes' || g.preset === 'jebels');
   };
   renderSliders();
 
@@ -104,7 +122,7 @@ export function openNewTerrain(app: App, asLayer = false) {
     timer = window.setTimeout(async () => {
       const my = ++seq;
       try {
-        const d = await app.terrainJobs.run<Float32Array>({ cmd: 'generate', w: 256, h: 256, params: g });
+        const d = await app.terrainJobs.run<Float32Array>({ cmd: 'generate', w: 256, h: 256, params: { ...g, world: worldSize, range } });
         if (my !== seq || !el.isConnected) return;
         const c = previewCanvas(d, 256, 256, worldSize, range);
         big.getContext('2d')!.drawImage(c, 0, 0, 256, 256);
@@ -150,7 +168,7 @@ export function openNewTerrain(app: App, asLayer = false) {
       if (!asLayer) { store('genSize', size); store('genWorld', worldSize); store('genRange', range); }
       m.close();
       const W = asLayer ? t!.w : size, H = asLayer ? t!.h : size;
-      const data = await app.runTerrainJob({ cmd: 'generate', w: W, h: H, params: g }, 'Generating terrain');
+      const data = await app.runTerrainJob({ cmd: 'generate', w: W, h: H, params: { ...g, world: worldSize, range } }, g.preset === 'dunes' ? 'Simulating wind-blown sand' : 'Generating terrain');
       if (!data) return;
       const label = GEN_PRESETS.find(p => p.id === g.preset)!.label;
       if (asLayer) {
@@ -176,7 +194,7 @@ export function openNewTerrain(app: App, asLayer = false) {
       const out = inp.parentElement!.querySelector('output');
       if (out) {
         const v = Number(inp.value);
-        out.textContent = k === 'base' || k === 'height' ? pct(v) : k === 'falloff' ? (v ? v.toFixed(2) : 'off') : k === 'terraces' ? (v ? String(v) : 'off') : k === 'detail' ? String(v) : v.toFixed(k === 'scale' ? 1 : 2);
+        out.textContent = (fmts[k] ?? String)(v);
       }
       refresh();
     }

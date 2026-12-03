@@ -659,3 +659,5 @@ details.sec:first-child { border-top: 0; }
 .ex-item small { line-height: 1.3; }
 .modal.wide { max-height: calc(100vh - 48px); }
 .ex-grid { grid-template-columns: 1.6fr 1fr; }
+.looks { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 8px; }
+.looks .chip { height: 26px; padding: 0 10px; font-size: 11.5px; }

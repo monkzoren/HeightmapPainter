@@ -5,7 +5,9 @@ import { TileRecorder } from './core/history';
 import { JobRunner, isCancel } from './core/jobs';
 import { DEFAULT_SURFACE, type SurfaceData, type SurfaceSettings } from './core/surface';
 import { smoothstep } from './core/noise';
+import { zoneStats, initialSlots, correctSlots, zoneError, MAIN_ZONES, type ZoneStats } from './core/calibrate';
 import { Renderer, DISPLAYS, type Display } from './render/renderer';
+import { computeLightmap } from './render/lightmap';
 import type { TerrainJob } from './workers/terrain.worker';
 import type { Platform, ProjectMeta } from './platform';
 import { saveProject, loadProject, metaOf, thumbnail, canvasBlob, type SavedView } from './project';
@@ -75,6 +77,7 @@ export class App {
     data: null as SurfaceData | null, stale: false, running: false, ms: 0,
     P: null as Uint8ClampedArray | null, W: 0, H: 0, paintDirty: false,
     windWanted: false, windRunning: false, refPixels: null as Uint8ClampedArray | null,
+    refBitmap: null as ImageBitmap | null, calibrating: false, calibReport: null as { target: ZoneStats; rendered: ZoneStats } | null,
   };
   terrainJobs = new JobRunner<TerrainJob>(() => new Worker(new URL('./workers/terrain.worker.ts', import.meta.url), { type: 'module' }));
   surfaceJobs = new JobRunner<any>(() => new Worker(new URL('./workers/surface.worker.ts', import.meta.url), { type: 'module' }));
@@ -85,6 +88,7 @@ export class App {
   busy = false;
 
   private saveTimer = 0;
+  private lightTimer = 0;
   private dirty = false;
   private saving: Promise<void> | null = null;
   private stroke: Stroke | null = null;
@@ -148,7 +152,9 @@ export class App {
     if (this.surf.P) this.r.setPaint(this.surf.P, this.surf.W, this.surf.H);
     if (opts.view) this.applyView(opts.view);
     [this.r.minH, this.r.maxH] = t.range();
+    this.r.setLight(null);
     try { this.r.setTerrain(t); } catch (e: any) { toast(e.message, 'err'); }
+    this.scheduleLight(0);
     this.r.fit();
     store('lastProject', t.id);
     this.refreshAll();
@@ -195,6 +201,7 @@ export class App {
     [this.r.minH, this.r.maxH] = t.range();
     this.r.updateAll();
     this.heightChanged();
+    this.scheduleLight();
     this.refreshPanels();
     if (save) this.scheduleSave();
   }
@@ -205,6 +212,16 @@ export class App {
     t.composite(r);
     this.r.updateRect(r);
     this.heightChanged();
+    if (!this.stroke) this.scheduleLight();
+  }
+
+  /** Recomputes cast shadows + occlusion shortly after the height or the sun changes. */
+  scheduleLight(delay = 200) {
+    clearTimeout(this.lightTimer);
+    this.lightTimer = window.setTimeout(() => {
+      if (!this.t || this.stroke) return;
+      try { this.r.setLight(computeLightmap(this.t, this.r.sun)); } catch (e) { console.error(e); }
+    }, delay);
   }
 
   private heightChanged() {
@@ -360,6 +377,73 @@ export class App {
   }
 
   // ================================================================== surface
+  /**
+   * Fit the Desert colour slots to the reference photo (see core/calibrate.ts): measure the
+   * photo per zone, then render the satellite view, compare and correct a few times.
+   */
+  async calibrateFromReference(passes = 6) {
+    const d = this.surf.data, bmp = this.surf.refBitmap, t = this.t;
+    if (!t || !bmp || this.surf.calibrating) return;
+    if (!d?.F || this.surf.stale) { toast('Analyse the surface first, then calibrate', 'err'); return; }
+    this.surf.calibrating = true; this.refreshPanels();
+    try {
+      const W = d.W, H = d.H, n = W * H, sd = new Float32Array(n);
+      for (let i = 0; i < n; i++) sd[i] = d.F[i * 4 + 3] * 100;
+      const cv = document.createElement('canvas');
+      cv.width = W; cv.height = H;
+      const cx = cv.getContext('2d', { willReadFrequently: true })!;
+      cx.imageSmoothingQuality = 'high';
+      cx.drawImage(bmp, 0, 0, W, H);
+      const target = zoneStats(cx.getImageData(0, 0, W, H).data, sd, n);
+      const found = Object.values(target).filter(Boolean).length;
+      if (found < 3) { toast('Not enough rock and sand in the reference to calibrate from', 'err'); return; }
+      this.S.model = 'desert';
+      let slots = initialSlots(target, [...this.S.colors, ...this.S.tints], this.r.sun.elevation);
+      let prev: { slots: string[]; rendered: ZoneStats } | undefined;
+      const apply = (sl: string[]) => { this.S.colors = sl.slice(0, 5); this.S.tints = sl.slice(5, 7); this.r.surfaceChanged(); };
+      const measure = async () => zoneStats(await this.renderSatelliteAt(W, H), sd, n);
+      for (let it = 0; it < passes; it++) {
+        apply(slots);
+        const got = await measure();
+        const next = correctSlots(slots, target, got, prev).slots;
+        prev = { slots, rendered: got };
+        slots = next;
+      }
+      apply(slots);
+      const final = await measure(), pc = (e: number) => Math.round((Math.exp(e) - 1) * 100);
+      const main = pc(zoneError(target, final, MAIN_ZONES)), dark = pc(zoneError(target, final, ['foot', 'rockMid', 'rockLo']));
+      this.surf.calibReport = { target, rendered: final };
+      this.surfaceSettingChanged('live');
+      toast(`Calibrated: sand and rock within ${main}% of the photo` + (dark > 2 * main + 5 ? `; shadowed rock ${dark}% off (needs more terrain detail)` : ''));
+    } catch (e: any) {
+      toast(`Calibration failed: ${e.message}`, 'err');
+    } finally {
+      this.surf.calibrating = false; this.refreshPanels();
+    }
+  }
+
+  /** The satellite view rendered at terrain resolution, box-filtered to W × H, as sRGB RGBA. */
+  async renderSatelliteAt(W: number, H: number): Promise<Uint8ClampedArray> {
+    const t = this.t!, acc = new Float32Array(W * H * 4), cnt = new Float32Array(W * H);
+    const sx = W / t.w, sy = H / t.h;
+    await this.r.renderSurface(20, async (px, y0, rows) => {
+      for (let r = 0; r < rows; r++) {
+        const ty = Math.min(H - 1, Math.floor((y0 + r) * sy));
+        for (let x = 0; x < t.w; x++) {
+          const o = (r * t.w + x) * 4, j = ty * W + Math.min(W - 1, Math.floor(x * sx));
+          acc[j * 4] += px[o]; acc[j * 4 + 1] += px[o + 1]; acc[j * 4 + 2] += px[o + 2]; cnt[j]++;
+        }
+      }
+    });
+    const out = new Uint8ClampedArray(W * H * 4);
+    for (let j = 0; j < W * H; j++) {
+      const c = Math.max(1, cnt[j]);
+      out[j * 4] = acc[j * 4] / c; out[j * 4 + 1] = acc[j * 4 + 1] / c; out[j * 4 + 2] = acc[j * 4 + 2] / c;
+      out[j * 4 + 3] = cnt[j] ? 255 : 0; // no sample (surface finer than the terrain): skipped when measuring
+    }
+    return out;
+  }
+
   async analyzeSurface() {
     const t = this.t;
     if (!t || this.surf.running) return;
@@ -528,7 +612,7 @@ export class App {
     if (v.exaggeration) this.r.exaggeration = v.exaggeration;
     this.r.meshQuality = load('meshQuality', 1024);
   }
-  viewChanged() { store('view', this.viewState()); this.r.draw(); this.refreshViewbar(); this.refreshSurfacePill(); this.scheduleSaveQuiet(); }
+  viewChanged() { store('view', this.viewState()); this.scheduleLight(60); this.r.draw(); this.refreshViewbar(); this.refreshSurfacePill(); this.scheduleSaveQuiet(); }
   private scheduleSaveQuiet() { if (this.t) { this.dirty = true; clearTimeout(this.saveTimer); this.saveTimer = window.setTimeout(() => void this.flush(), 2500); } }
 
   // ================================================================== UI refresh
@@ -795,6 +879,7 @@ export class App {
     const label = this.tools.find(x => x.id === st.tool)?.label ?? 'Sculpt';
     this.hist.push(st.rec.finish(label, (_l, r) => { this.regionChanged(r); this.scheduleSave(); }));
     this.scheduleSave();
+    this.scheduleLight();
   }
 
   brushChanged() {

@@ -77,31 +77,99 @@ export function normaliseWeights(maps: Uint8Array[]): Uint8Array[] {
 }
 
 /** Our three weight outputs, per colour model. */
-export function weightNames(model: 'desert' | 'sediment'): [string, string, string] {
+export function weightNames(model: Model): [string, string, string] {
   return model === 'desert' ? ['Sand', 'Debris', 'Rock'] : ['Silt', 'Debris', 'Bedrock'];
 }
 
-/** Name hints per output, best first. */
+type Model = 'desert' | 'sediment';
+
+/**
+ * Something the app can send as a paint layer. `sel` is the surface render it is read from and
+ * `ch` the channel; an index source is the texels where the index map equals `index`.
+ */
+export interface Source { id: string; label: string; group: 'Weights' | 'Masks' | 'Colour layers'; sel: number; ch: number; index?: number; tip: string }
+
+/** One row of the paint-layer mapping: an app source and the Unreal paint layer it fills ('' = not sent). */
+export interface MapRow { src: string; layer: string }
+
+/**
+ * Everything the app can send as a paint layer, for a colour model.
+ *  - Weights: the three blended weights; together they add up to 1.
+ *  - Masks: single masks that overlap the weights (for layers without weight blending).
+ *  - Colour layers: the five colour slots of the index map, one-hot; together they add up to 1.
+ */
+export function sources(model: Model): Source[] {
+  const w = weightNames(model);
+  const masks: [number, string, string][] = model === 'desert'
+    ? [[0, 'Dune sand', 'Sand outside the wadis'], [2, 'Wadi floors', 'Sand on the wadi floors']]
+    : [[2, 'Flow', 'Runoff channels'], [1, 'Debris (whole)', 'Debris, also where silt covers it']];
+  const slots = model === 'desert' ? ['Rock walls', 'Rock tops', 'Debris', 'Orange sand', 'Red sand'] : ['Bedrock', 'Flat rock', 'Debris', 'Silt', 'Sand'];
+  return [
+    ...w.map((label, k): Source => ({ id: `w${k}`, label, group: 'Weights', sel: 3 + k, ch: 0, tip: 'Blended weight; the three weights add up to 1' })),
+    ...masks.map(([ch, label, tip]): Source => ({ id: `m${ch}`, label, group: 'Masks', sel: 6, ch, tip })),
+    ...slots.map((label, k): Source => ({ id: `i${k}`, label, group: 'Colour layers', sel: 9, ch: 0, index: k, tip: 'Where this colour layer is on top (hard edge); the five add up to 1' })),
+  ];
+}
+
+/** The mapping a new landscape starts with: the three weights, not yet assigned. */
+export function defaultMap(): MapRow[] {
+  return [0, 1, 2].map(k => ({ src: `w${k}`, layer: '' }));
+}
+
+/** Index map (index / 4 as 8-bit) → 255 where the texel has that index, else 0. */
+export function indexMask(indexMap: Uint8Array, index: number): Uint8Array {
+  const out = new Uint8Array(indexMap.length);
+  for (let i = 0; i < out.length; i++) if (Math.round(indexMap[i] / 63.75) === index) out[i] = 255;
+  return out;
+}
+
+/**
+ * What is wrong with a mapping, or '' if it can be sent. `layers` are the landscape's paint layers.
+ * Rows that are not sent are ignored.
+ */
+export function mapProblem(map: MapRow[], layers: UeLayer[], model: Model): string {
+  const ids = new Set(sources(model).map(s => s.id)), seen = new Set<string>();
+  for (const r of map) {
+    if (!r.layer) continue;
+    if (!ids.has(r.src)) return `Choose what to send to ${r.layer}`;
+    if (!layers.some(l => l.name === r.layer && l.hasInfo)) return `The landscape has no paint layer "${r.layer}" with a layer info`;
+    if (seen.has(r.layer)) return `${r.layer} is filled twice: each Unreal layer can take one source`;
+    seen.add(r.layer);
+  }
+  return '';
+}
+
+/** True if the rows being sent can add up to more than 1 (they mix groups, or repeat a source). */
+export function mapOverlaps(map: MapRow[], model: Model): boolean {
+  const all = sources(model), sent = map.filter(r => r.layer).map(r => all.find(s => s.id === r.src)).filter(Boolean) as Source[];
+  return new Set(sent.map(s => s.group)).size > 1 || sent.some(s => s.group === 'Masks') || new Set(sent.map(s => s.id)).size < sent.length;
+}
+
+/** Name hints per weight, best first. */
 const HINTS: RegExp[][] = [
   [/sand|dune/i, /silt|mud|dust/i, /soil|dirt|ground/i, /grass/i],
   [/debris|scree|rubble|talus/i, /gravel|pebble/i, /stones?\b/i],
   [/bedrock|rock/i, /cliff|wall/i, /stone|slope|mountain/i],
 ];
 
-/** Best guess at which Unreal paint layer each of our outputs goes to ('' = not sent). */
-export function guessMapping(layers: UeLayer[], prev: string[] = []): string[] {
+/**
+ * Fills in the mapping for a landscape: layers the landscape does not have are unset, and with
+ * `guess` the unassigned weight rows get the paint layer whose name fits best.
+ */
+export function fitMap(map: MapRow[], layers: UeLayer[], guess: boolean): MapRow[] {
   const names = layers.filter(l => l.hasInfo).map(l => l.name);
-  const used = new Set<string>();
-  const keep = [0, 1, 2].map(k => (prev[k] && names.includes(prev[k]) ? prev[k] : ''));
-  keep.forEach(n => n && used.add(n));
-  return keep.map((n, k) => {
-    if (n) return n;
+  const out = map.map(r => ({ src: r.src, layer: names.includes(r.layer) ? r.layer : '' }));
+  if (!guess) return out;
+  const used = new Set(out.map(r => r.layer).filter(Boolean));
+  for (const r of out) {
+    const k = /^w[012]$/.test(r.src) ? Number(r.src[1]) : -1;
+    if (r.layer || k < 0) continue;
     for (const re of HINTS[k]) {
       const hit = names.find(x => !used.has(x) && re.test(x));
-      if (hit) { used.add(hit); return hit; }
+      if (hit) { used.add(hit); r.layer = hit; break; }
     }
-    return '';
-  });
+  }
+  return out;
 }
 
 /** Content-browser path for a texture we send: /Game/HeightmapPainter/T_<Landscape>_<Kind>. */

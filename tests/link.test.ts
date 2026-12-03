@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { heightsFromUnreal, normaliseWeights, guessMapping, texturePath, rowsPerRequest, ueToMetres, query, CHUNK } from '../src/link/protocol';
+import { heightsFromUnreal, normaliseWeights, fitMap, defaultMap, sources, indexMask, mapProblem, mapOverlaps, texturePath, rowsPerRequest, ueToMetres, query, CHUNK } from '../src/link/protocol';
 
 describe('unreal link', () => {
   it('maps 16-bit landscape heights to metres like Unreal does', () => {
@@ -36,14 +36,49 @@ describe('unreal link', () => {
     expect(Math.abs(out[0][4] - 196)).toBeLessThanOrEqual(1);
   });
 
-  it('guesses which paint layer each output goes to', () => {
-    const layers = [
-      { name: 'Grass', hasInfo: true }, { name: 'Cliff_Rock', hasInfo: true },
-      { name: 'Gravel', hasInfo: true }, { name: 'DesertSand', hasInfo: true }, { name: 'Snow', hasInfo: false },
-    ];
-    expect(guessMapping(layers)).toEqual(['DesertSand', 'Gravel', 'Cliff_Rock']);
-    expect(guessMapping(layers, ['Grass', '', 'Snow'])).toEqual(['Grass', 'Gravel', 'Cliff_Rock']); // no info: not kept
-    expect(guessMapping([{ name: 'Layer1', hasInfo: true }])).toEqual(['', '', '']);
+  const layers = [
+    { name: 'Grass', hasInfo: true }, { name: 'Cliff_Rock', hasInfo: true },
+    { name: 'Gravel', hasInfo: true }, { name: 'DesertSand', hasInfo: true }, { name: 'Snow', hasInfo: false },
+  ];
+
+  it('guesses which paint layer each weight goes to', () => {
+    expect(fitMap(defaultMap(), layers, true).map(r => r.layer)).toEqual(['DesertSand', 'Gravel', 'Cliff_Rock']);
+    // a chosen layer is kept, one without layer info is not, and other sources are never guessed
+    const prev = [{ src: 'w0', layer: 'Grass' }, { src: 'w1', layer: '' }, { src: 'w2', layer: 'Snow' }, { src: 'i4', layer: '' }];
+    expect(fitMap(prev, layers, true).map(r => r.layer)).toEqual(['Grass', 'Gravel', 'Cliff_Rock', '']);
+    // without guessing, "Don't send" stays
+    expect(fitMap(prev, layers, false).map(r => r.layer)).toEqual(['Grass', '', '', '']);
+    expect(fitMap(defaultMap(), [{ name: 'Layer1', hasInfo: true }], true).map(r => r.layer)).toEqual(['', '', '']);
+  });
+
+  it('lists what the app can send, per colour model', () => {
+    for (const model of ['sediment', 'desert'] as const) {
+      const s = sources(model);
+      expect(new Set(s.map(x => x.id)).size).toBe(s.length);
+      expect(s.filter(x => x.group === 'Weights').map(x => x.sel)).toEqual([3, 4, 5]);
+      expect(s.filter(x => x.group === 'Colour layers').map(x => x.index)).toEqual([0, 1, 2, 3, 4]);
+    }
+    expect(sources('sediment').find(x => x.id === 'm2')!.label).toBe('Flow');
+  });
+
+  it('turns the index map into one mask per colour layer', () => {
+    const idx = new Uint8Array([0, 64, 128, 191, 255, 64]); // index / 4 as rendered
+    const masks = [0, 1, 2, 3, 4].map(k => indexMask(idx, k));
+    expect(Array.from(masks[1])).toEqual([0, 255, 0, 0, 0, 255]);
+    for (let i = 0; i < idx.length; i++) expect(masks.reduce((a, m) => a + m[i], 0)).toBe(255);
+  });
+
+  it('checks a mapping before sending', () => {
+    const ok = [{ src: 'i4', layer: 'DesertSand' }, { src: 'w2', layer: 'Cliff_Rock' }, { src: 'm2', layer: '' }];
+    expect(mapProblem(ok, layers, 'sediment')).toBe('');
+    expect(mapProblem([...ok, { src: 'w0', layer: 'DesertSand' }], layers, 'sediment')).toMatch(/twice/);
+    expect(mapProblem([{ src: 'w0', layer: 'Snow' }], layers, 'sediment')).toMatch(/layer info/);
+    expect(mapProblem([{ src: '', layer: 'Grass' }], layers, 'sediment')).toMatch(/Choose/);
+    expect(mapProblem([{ src: 'm0', layer: 'Grass' }], layers, 'sediment')).toMatch(/Choose/); // a desert-only mask
+    expect(mapOverlaps(ok, 'sediment')).toBe(true); // weights and colour layers mixed
+    expect(mapOverlaps(defaultMap().map(r => ({ ...r, layer: 'x' })), 'sediment')).toBe(false);
+    expect(mapOverlaps([{ src: 'i0', layer: 'a' }, { src: 'i3', layer: 'b' }], 'desert')).toBe(false);
+    expect(mapOverlaps([{ src: 'w0', layer: 'a' }, { src: 'w0', layer: 'b' }], 'desert')).toBe(true);
   });
 
   it('builds safe asset paths and requests', () => {

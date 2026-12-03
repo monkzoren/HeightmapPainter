@@ -34,7 +34,10 @@ The link starts with the editor on `127.0.0.1:30090`. You can change the port or
 3. In Heightmap Painter, press **Unreal** in the top bar, then **Connect**.
 4. Choose the landscape and press **Pull heightmap**. It opens as a new project, linked to that landscape. Later pulls update it in place, and your paint and colours stay.
 5. Switch to **Surface** and let it analyse. Pick a look, calibrate, paint.
-6. Map the app's three weights (Sand/Silt, Debris, Rock/Bedrock) to your paint layers. The app guesses from the layer names.
+6. Under **Paint layers**, each row sends one thing from the app to one Unreal paint layer. It starts with the three weights (Sand/Silt, Debris, Rock/Bedrock), matched to your layers by name. Change either side of a row, remove it, or press **Add a layer** for more. The app can send:
+   - **Weights:** the three blended weights. They add up to 1.
+   - **Masks:** single masks such as Flow (runoff channels), or dune sand and wadi floors in the desert model. They overlap the weights, so use them for layers without weight blending.
+   - **Colour layers:** the five colour slots of the index map, each as a hard-edged mask. The five add up to 1.
    - Tick **Set the other paint layers to 0** so all layers add up to 1.
    - Tick the textures you want.
 7. Press **Send to Unreal**, or tick **Live**.

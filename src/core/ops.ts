@@ -148,7 +148,8 @@ export function stackGraph(layers: StackLayer[], cell = 1, range = 1): Graph {
       for (const n of l.graph.nodes) {
         if (!live.has(n.id) || !OPS[n.op]) continue;
         const id = `g:${l.id}:${n.id}`;
-        nodes[id] = { id, op: n.op, params: n.params, in: OPS[n.op].inputs.map((_p, k) => ref(n.in[k] ?? null)) };
+        // a shape node is placed in metres: it needs to know the size of a texel
+        nodes[id] = { id, op: n.op, params: n.op === 'shape' ? { ...n.params, cell } : n.params, in: OPS[n.op].inputs.map((_p, k) => ref(n.in[k] ?? null)) };
       }
       if (l.graph.out === null) continue; // nothing wired to the result: the layer changes nothing
       nodes[out] = { id: out, op: 'blend', params: { mode: l.blend, opacity: l.opacity }, in: [below, ref(l.graph.out)] };

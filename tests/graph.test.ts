@@ -4,6 +4,7 @@ import { OPS, stackGraph, runWhole } from '../src/core/ops';
 import { Terrain, type Blend } from '../src/core/terrain';
 import * as F from '../src/core/filters';
 import { mulberry } from '../src/core/noise';
+import { geoOf, newShape, shapeField } from '../src/core/shapes';
 import { connect, liveNodes, nodeId, removeNode, starterGraph, wouldLoop } from '../src/core/nodegraph';
 
 const W = 150, H = 110; // not a multiple of the tile size, so edge tiles are partial
@@ -256,6 +257,28 @@ describe('node graph layers', () => {
     l.graph = g; l.opacity = 0.5; l.version++;
     t.composite();
     expect(t.comp[777]).toBeCloseTo((base.data[777] + want[777]) / 2, 6);
+  });
+
+  it('uses a shape node as a mask, placed in metres', () => {
+    const t = new Terrain(W, H);
+    t.worldSize = (W - 1) * 4; t.heightRange = 100; // 4 m per texel
+    const base = t.addLayer({ name: 'base', blend: 'normal', data: noiseField(3) });
+    const geo = geoOf({ ...newShape('plateau', (W - 1) * 4, (H - 1) * 4), x: 300, y: 220, rx: 90, ry: 60, rot: 25, falloff: 50, rough: 0 });
+    const b = nodeId(), ter = nodeId(), sh = nodeId(), mix = nodeId();
+    t.addLayer({ name: 'nodes', kind: 'graph', blend: 'normal', graph: { out: mix, nodes: [
+      { id: b, op: 'below', params: {}, in: [], x: 0, y: 0 }, { id: ter, op: 'terrace', params: { steps: 6, sharpness: 1, offset: 0 }, in: [b], x: 0, y: 0 },
+      { id: sh, op: 'shape', params: geo, in: [], x: 0, y: 0 }, { id: mix, op: 'mix', params: { opacity: 1 }, in: [b, ter, sh], x: 0, y: 0 }] } });
+    t.composite();
+    const c = { ...ctx, cell: 4, range: 100 }, mask = shapeField(geo, c);
+    const want = runWhole('mix', [base.data, runWhole('terrace', [base.data], c, { steps: 6, sharpness: 1, offset: 0 }), mask], c, { opacity: 1 });
+    expect(maxDiff(t.comp, want)).toBeLessThan(1e-6);
+    const at = (mx: number, my: number) => Math.round(my / 4) * W + Math.round(mx / 4);
+    expect(mask[at(300, 220)]).toBe(1);                              // the mask sits where the metres say
+    expect(t.comp[at(40, 40)]).toBe(base.data[at(40, 40)]);          // outside the shape: untouched
+    // the same graph on a terrain twice as large in metres: the shape keeps its place in metres, so covers fewer texels
+    t.worldSize *= 2;
+    t.composite();
+    expect(maxDiff(t.comp, want)).toBeGreaterThan(1e-4);
   });
 
   it('edits without ever making a loop', () => {

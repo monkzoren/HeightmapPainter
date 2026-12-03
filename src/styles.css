@@ -675,6 +675,19 @@ details.sec:first-child { border-top: 0; }
 .ue-sec h4 { margin: 4px 0 8px; font-size: 12.5px; }
 .ue-sec .kv { grid-template-columns: 1fr minmax(0, 220px); }
 .ue-sec select { height: 28px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--panel-2); color: var(--text); padding: 0 6px; min-width: 0; }
+.gizmo { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: hidden; z-index: 3; }
+.gizmo path { fill: none; stroke: #fff; stroke-width: 1.5; vector-effect: non-scaling-stroke; filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.9)); }
+.gizmo .gz-fall { stroke-dasharray: 5 4; opacity: 0.75; }
+.gizmo .gz-h { fill: #fff; stroke: var(--accent); stroke-width: 2; pointer-events: all; cursor: pointer; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.6)); }
+.gizmo .gz-h:hover, .gizmo.dragging .gz-h { fill: var(--accent); stroke: #fff; }
+.gizmo .gz-move { cursor: move; }
+.gizmo .gz-falloff { fill: var(--panel); }
+.layers-card:has(.shape-props) { max-height: 72%; }
+.layer-props { overflow-y: auto; min-height: 0; flex: 0 1 auto; }
+.shape-props { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.shape-props .seg { margin: 2px 0; }
+.shape-props .seg button { flex: 1; }
+.shape-props .row { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .ue-map { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; align-items: center; gap: 6px; margin-bottom: 8px; }
 .ue-map select { width: 100%; }
 .ue-read { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 6px; margin-bottom: 8px; }

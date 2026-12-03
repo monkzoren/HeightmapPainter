@@ -3,6 +3,8 @@ import { History, layerSnapshot, type Entry } from './core/history';
 import { Stroke, applyRamp, DEFAULT_BRUSH, falloff, type BrushSettings, type SculptTool } from './core/brush';
 import { TileRecorder } from './core/history';
 import { JobRunner, isCancel } from './core/jobs';
+import { SHAPE_PRESETS, newShape, shapeBounds, type Shape } from './core/shapes';
+import { bindGizmo, updateGizmo } from './ui/gizmo';
 import { DEFAULT_SURFACE, previewSim, type SurfaceData, type SurfaceSettings } from './core/surface';
 import { smoothstep } from './core/noise';
 import { zoneStats, initialSlots, correctSlots, zoneError, MAIN_ZONES, type ZoneStats } from './core/calibrate';
@@ -136,6 +138,7 @@ export class App {
     bindCtxbar($('#ctxbar'), this);
     this.bindChrome();
     this.bindCanvas();
+    bindGizmo(this);
     this.bindKeys();
     this.bindPanels();
     this.bindDrop();
@@ -307,7 +310,58 @@ export class App {
 
   duplicateLayer(l: Layer) {
     const t = this.t!;
-    this.addLayer({ name: `${l.name} copy`, kind: l.kind, blend: l.blend, opacity: l.opacity, data: l.data.slice() }, t.layers.indexOf(l) + 1, 'Duplicate layer');
+    // a copied shape sits a little to the side, so it can be seen and grabbed
+    const d = t.worldSize * 0.03;
+    const shape = l.shape ? { ...l.shape, x: l.shape.x + d, y: l.shape.y + d, x2: l.shape.x2 + d, y2: l.shape.y2 + d } : undefined;
+    this.addLayer({ name: `${l.name} copy`, kind: l.kind, blend: l.blend, opacity: l.opacity, data: l.data.slice(), shape }, t.layers.indexOf(l) + 1, 'Duplicate layer');
+  }
+
+  // ------------------------------------------------------------------ shapes
+  /** Adds a shape layer (a preset from core/shapes.ts) in the middle of the terrain. */
+  addShape(preset: string) {
+    const t = this.t;
+    if (!t) return;
+    const def = SHAPE_PRESETS.find(p => p.id === preset) ?? SHAPE_PRESETS[0];
+    const shape = newShape(def.id, (t.w - 1) * t.cell, (t.h - 1) * t.cell);
+    // a levelled area starts at the height of the ground under it
+    if (shape.mode === 'set') shape.amount = Math.round(t.sample(shape.x / t.cell, shape.y / t.cell) * t.heightRange);
+    this.addLayer({ name: def.label, kind: 'shape', blend: 'add', shape }, undefined, `Add ${def.label.toLowerCase()}`);
+    if (this.ws !== 'sculpt') this.setWorkspace('sculpt');
+  }
+
+  /**
+   * Changes a shape while it is being dragged or a slider moves: only the area the shape left
+   * and the area it now covers are recomputed. Finish with commitShape.
+   */
+  editShape(l: Layer, next: Shape) {
+    const t = this.t;
+    if (!t || !l.shape) return;
+    const a = shapeBounds(l.shape, t.cell, t.w, t.h), b = shapeBounds(next, t.cell, t.w, t.h);
+    l.shape = next;
+    l.version++;
+    const r = a && b ? { x0: Math.min(a.x0, b.x0), y0: Math.min(a.y0, b.y0), x1: Math.max(a.x1, b.x1), y1: Math.max(a.y1, b.y1) } : a ?? b;
+    if (r && l.visible) this.regionChanged(r);
+  }
+
+  /** Ends an edit started with editShape: one undo step back to `before`. */
+  commitShape(l: Layer, before: Shape, label = 'Edit shape') {
+    const after = l.shape;
+    if (!after || JSON.stringify(after) === JSON.stringify(before)) return;
+    this.pushOp(label, () => { l.shape = before; l.version++; }, () => { l.shape = after; l.version++; });
+    this.layersChanged();
+  }
+
+  /** Turns a shape layer into stored heights, so it can be sculpted and merged. The terrain looks the same. */
+  rasteriseLayer(l: Layer) {
+    const t = this.t;
+    if (!t || !l.shape) return;
+    const before = { data: l.data, shape: l.shape as Shape | undefined, kind: l.kind, blend: l.blend, opacity: l.opacity };
+    const after: typeof before = { data: t.contribution(l), shape: undefined, kind: 'sculpt', blend: 'add', opacity: 1 };
+    const set = (s: typeof before) => { Object.assign(l, s); l.version++; };
+    set(after);
+    this.pushOp('Rasterise shape', () => set(before), () => set(after), after.data.byteLength);
+    this.layersChanged();
+    toast(`"${l.name}" is now a sculpt layer`);
   }
 
   /** Merges a layer into the one below it; the result looks identical. */
@@ -316,6 +370,7 @@ export class App {
     const idx = t.layers.indexOf(l);
     if (idx <= 0) { toast('Nothing below to merge into', 'err'); return; }
     const lower = t.layers[idx - 1];
+    if (l.shape || lower.shape) { toast(`Rasterise "${(l.shape ? l : lower).name}" first: a shape has no heights to merge`, 'err'); return; }
     const beforeLower = { data: lower.data, blend: lower.blend, opacity: lower.opacity, visible: lower.visible };
     const B = t.compositeBelow(lower);
     const apply = (base: Float32Array, layer: Layer, out: Float32Array) => {
@@ -714,6 +769,7 @@ export class App {
   refreshPanels() {
     renderLayers($('#layers'), this);
     renderInspector($('#inspector'), this);
+    updateGizmo(this);
   }
 
   refreshChrome() {
@@ -903,6 +959,7 @@ export class App {
     const layer = t.active;
     if (!layer) return;
     if (layer.locked) { toast(`"${layer.name}" is locked`, 'err'); return; }
+    if (layer.shape) { toast(`"${layer.name}" is a shape: move it with its handles, or pick a sculpt layer to paint on`, 'err'); return; }
     if (!layer.visible) { toast(`"${layer.name}" is hidden – show it to sculpt`, 'err'); return; }
     if (tool === 'ramp') { this.rampStart = s; this.r.ramp = [s[0], s[1], s[0], s[1]]; this.r.draw(); return; }
     this.stroke = new Stroke(t, layer, tool, this.brush, e.altKey, s);
@@ -1342,6 +1399,7 @@ function shell(app: App): string {
 
       <main class="stage" id="stage">
         <div id="canvas-host"></div>
+        <svg class="gizmo" id="gizmo" aria-label="Shape handles"></svg>
         <div class="ctxbar" id="ctxbar"></div>
         <div class="empty-state">
           <div class="empty-card">
@@ -1375,6 +1433,7 @@ function shell(app: App): string {
           <header><h3>Layers</h3>
             <div class="hdr-actions">
               <button class="mini" data-lact="add" title="New sculpt layer (${MOD}+Shift+N)">${icon('plus', 15)}</button>
+              <button class="mini" data-lact="shape" title="Add a shape: hill, plateau, pit, ridge, levelled area">${icon('ellipse', 15)}</button>
               <button class="mini" data-lact="dup" title="Duplicate layer (${MOD}+J)">${icon('duplicate', 15)}</button>
               <button class="mini" data-lact="merge" title="Merge down">${icon('merge', 15)}</button>
               <button class="mini danger" data-lact="del" title="Delete layer">${icon('trash', 15)}</button>
@@ -1402,6 +1461,7 @@ function shell(app: App): string {
 
   <div class="menu" id="new-menu"></div>
   <div class="menu" id="process-menu"></div>
+  <div class="menu" id="shape-menu"></div>
   <div class="menu" id="export-menu"></div>
   <div class="menu" id="display-menu"></div>
   <div class="menu wide" id="overlay-menu"></div>

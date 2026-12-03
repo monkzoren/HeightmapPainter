@@ -1,9 +1,10 @@
 import type { App } from '../app';
-import { BLENDS, type Layer, type LayerKind } from '../core/terrain';
+import { BLENDS, type Layer, type LayerKind, type Terrain } from '../core/terrain';
+import { PROFILES, SHAPE_PRESETS, type Shape } from '../core/shapes';
 import { DEFAULT_SURFACE, LAYER_NAMES, DESERT_NAMES, TINT_NAMES, LOOKS, SURFACE_SECTIONS, matchColours, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceSettings } from '../core/surface';
 import { icon } from './icons';
 import { openResize } from './dialogs';
-import { $, esc, toast } from './dom';
+import { $, esc, popup, toast } from './dom';
 
 const KIND_ICON: Record<LayerKind, string> = {
   base: 'mountain', sculpt: 'raise', generator: 'dice', erosion: 'erode', filter: 'wand', import: 'image', shape: 'ellipse',
@@ -29,11 +30,46 @@ export function renderLayers(list: HTMLElement, app: App) {
   if (!a) { props.innerHTML = ''; return; }
   if (focused && props.dataset.id === a.id) return; // don't rebuild under the user's pointer
   props.dataset.id = a.id;
+  const s = a.shape;
   props.innerHTML = `
-    <div class="seg blend-seg" title="How this layer combines with the layers below">
+    ${s?.mode === 'set' ? '' : `<div class="seg blend-seg" title="How this layer combines with the layers below">
       ${BLENDS.map(b => `<button data-blend="${b.id}" class="${a.blend === b.id ? 'on' : ''}" title="${b.tip}">${b.label}</button>`).join('')}
+    </div>`}
+    <label class="slider"><span>Opacity</span><input type="range" min="0" max="1" step="0.01" value="${a.opacity}" data-k="opacity"><output>${pct(a.opacity)}</output></label>
+    ${s ? shapeProps(s, t) : ''}`;
+}
+
+const metres = (v: number) => `${Math.abs(v) >= 100 ? Math.round(v) : v.toFixed(1)} m`;
+/** Settings of a shape layer. Sizes are in metres; the ranges follow the terrain. */
+const SHAPE_SLIDERS: { k: keyof Shape; label: string; tip: string; only?: (s: Shape) => boolean; range: (s: Shape, t: Terrain) => [number, number, number]; fmt?: (v: number) => string }[] = [
+  { k: 'amount', label: 'Height', tip: 'Raise by this much; negative lowers', only: s => s.mode === 'add', range: (_s, t) => [-t.heightRange, t.heightRange, 0.5] },
+  { k: 'amount', label: 'Level', tip: 'The height the ground is pulled to', only: s => s.mode === 'set', range: (_s, t) => [0, t.heightRange, 0.5] },
+  { k: 'rx', label: 'Length', tip: 'Size along the shape', only: s => s.kind !== 'line', range: (_s, t) => [t.cell, t.worldSize / 2, t.cell / 2], fmt: v => metres(v * 2) },
+  { k: 'ry', label: 'Width', tip: 'Size across the shape', only: s => s.kind !== 'line', range: (_s, t) => [t.cell, t.worldSize / 2, t.cell / 2], fmt: v => metres(v * 2) },
+  { k: 'rx', label: 'Width', tip: 'Width of the flat top of the ridge', only: s => s.kind === 'line', range: (_s, t) => [0, t.worldSize / 4, t.cell / 2], fmt: v => metres(v * 2) },
+  { k: 'rot', label: 'Turn', tip: 'Rotation', only: s => s.kind !== 'line', range: () => [-180, 180, 1], fmt: v => `${Math.round(v)}°` },
+  { k: 'falloff', label: 'Falloff', tip: 'How far the shape fades into the ground around it', range: (_s, t) => [0, t.worldSize / 2, t.cell / 2] },
+  { k: 'rough', label: 'Rough', tip: 'Breaks up the outline so it does not look drawn', range: () => [0, 1, 0.01], fmt: v => v.toFixed(2) },
+  { k: 'roughScale', label: 'Grain', tip: 'Size of the irregularities', only: s => s.rough > 0, range: (_s, t) => [t.cell * 2, t.worldSize / 4, t.cell] },
+  { k: 'seed', label: 'Seed', tip: 'A different irregular outline', only: s => s.rough > 0, range: () => [1, 99, 1], fmt: v => String(v) },
+];
+
+function shapeProps(s: Shape, t: Terrain): string {
+  return `<div class="shape-props">
+    <div class="seg" title="What the shape does to the ground">
+      <button data-smode="add" class="${s.mode === 'add' ? 'on' : ''}" title="Adds its height to the ground (negative lowers it)">Raise / lower</button>
+      <button data-smode="set" class="${s.mode === 'set' ? 'on' : ''}" title="Pulls the ground to one height: building sites, lake beds, roads">Level to height</button>
     </div>
-    <label class="slider"><span>Opacity</span><input type="range" min="0" max="1" step="0.01" value="${a.opacity}" data-k="opacity"><output>${pct(a.opacity)}</output></label>`;
+    ${SHAPE_SLIDERS.filter(d => !d.only || d.only(s)).map(d => {
+      const [min, max, step] = d.range(s, t), v = s[d.k] as number;
+      return `<label class="slider" title="${d.tip}"><span>${d.label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-sk="${d.k}"><output>${(d.fmt ?? metres)(v)}</output></label>`;
+    }).join('')}
+    <div class="seg" title="How the shape fades across its falloff">
+      ${PROFILES.map(p => `<button data-sprofile="${p.id}" class="${s.profile === p.id ? 'on' : ''}" title="${p.tip}">${p.label}</button>`).join('')}
+    </div>
+    <div class="row"><button class="pill-btn" data-act="rasterise" title="Turns the shape into stored heights you can sculpt on and merge. It can no longer be moved.">Rasterise</button>
+      <span class="muted small">Drag the handles on the terrain to move and size it.</span></div>
+  </div>`;
 }
 
 export function bindLayers(list: HTMLElement, app: App) {
@@ -90,6 +126,19 @@ export function bindLayers(list: HTMLElement, app: App) {
     const a = t.active;
     switch (b.dataset.lact) {
       case 'add': app.addLayer({ name: 'Sculpt', kind: 'sculpt' }); break;
+      case 'shape': {
+        const m = $('#shape-menu');
+        m.innerHTML = `<div class="menu-label">Add a shape</div>` + SHAPE_PRESETS.map(p =>
+          `<button class="menu-item" data-shape="${p.id}">${icon(p.icon, 16)}<span>${p.label}<small>${p.tip}</small></span></button>`).join('');
+        m.onclick = ev => {
+          const it = (ev.target as HTMLElement).closest('[data-shape]') as HTMLElement | null;
+          if (!it) return;
+          m.classList.remove('open');
+          app.addShape(it.dataset.shape!);
+        };
+        popup(m, b);
+        break;
+      }
       case 'dup': if (a) app.duplicateLayer(a); break;
       case 'merge': if (a) app.mergeDown(a); break;
       case 'del': if (a) app.deleteLayer(a); break;
@@ -100,9 +149,46 @@ export function bindLayers(list: HTMLElement, app: App) {
   const props = $('#layer-props');
   let startOpacity: number | null = null;
   props.addEventListener('click', e => {
-    const b = (e.target as HTMLElement).closest('[data-blend]') as HTMLElement | null;
+    const tg = e.target as HTMLElement, b = tg.closest('[data-blend]') as HTMLElement | null;
     const a = app.t?.active;
     if (b && a && a.blend !== b.dataset.blend) app.setLayerProps(a, { blend: b.dataset.blend as Layer['blend'] }, 'Blend mode');
+    if (!a?.shape) return;
+    // shape settings that are buttons: one undo step each
+    const mode = (tg.closest('[data-smode]') as HTMLElement | null)?.dataset.smode as Shape['mode'] | undefined;
+    const profile = (tg.closest('[data-sprofile]') as HTMLElement | null)?.dataset.sprofile as Shape['profile'] | undefined;
+    if (mode && mode !== a.shape.mode) {
+      const t = app.t!, before = a.shape;
+      // switching keeps the shape meaningful: a level starts at the ground under it, a raise at a tenth of the range
+      const amount = mode === 'set' ? Math.round(t.sample(before.x / t.cell, before.y / t.cell) * t.heightRange) : Math.round(t.heightRange * 0.1);
+      app.editShape(a, { ...before, mode, amount });
+      app.commitShape(a, before, 'Shape mode');
+      props.dataset.id = '';
+      app.refreshPanels();
+    } else if (profile && profile !== a.shape.profile) {
+      const before = a.shape;
+      app.editShape(a, { ...before, profile });
+      app.commitShape(a, before, 'Shape profile');
+      props.dataset.id = '';
+      app.refreshPanels();
+    } else if (tg.closest('[data-act=rasterise]')) app.rasteriseLayer(a);
+  });
+  let startShape: Shape | null = null;
+  props.addEventListener('input', e => {
+    const el = e.target as HTMLInputElement, a = app.t?.active, k = el.dataset.sk as keyof Shape | undefined;
+    if (!a?.shape || !k) return;
+    startShape ??= a.shape;
+    app.editShape(a, { ...a.shape, [k]: Number(el.value) });
+    const d = SHAPE_SLIDERS.find(x => x.k === k && (!x.only || x.only(a.shape!)));
+    el.parentElement!.querySelector('output')!.textContent = (d?.fmt ?? metres)(Number(el.value));
+  });
+  props.addEventListener('change', e => {
+    const el = e.target as HTMLInputElement, a = app.t?.active;
+    if (!a?.shape || !el.dataset.sk || !startShape) return;
+    const before = startShape;
+    startShape = null;
+    app.commitShape(a, before);
+    // some sliders only show for certain settings (roughness size once the edge is rough)
+    if (el.dataset.sk === 'rough' && (before.rough > 0) !== (a.shape.rough > 0)) { props.dataset.id = ''; app.refreshPanels(); }
   });
   props.addEventListener('input', e => {
     const el = e.target as HTMLInputElement, a = app.t?.active;

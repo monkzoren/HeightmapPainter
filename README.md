@@ -127,6 +127,7 @@ src/                     front end (TypeScript)
   core/filters.ts        erosion and processes
   core/graph.ts          evaluation core: operator graph, tiled and cached by content
   core/ops.ts            the operators (blend, processes, generator); the layer stack as a graph
+  core/shapes.ts         shape layers: ellipse, rectangle and line footprints with a falloff
   core/surface.ts        surface (sediment & albedo) settings
   core/calibrate.ts      colour calibration from a reference photo
   workers/               terrain jobs, surface simulation

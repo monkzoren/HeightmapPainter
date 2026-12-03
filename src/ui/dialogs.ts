@@ -525,7 +525,7 @@ export function openResize(app: App) {
     m.close();
     const k = L / Math.max(t.w, t.h), W = t.w >= t.h ? L : Math.round(t.w * k), H = t.h >= t.w ? L : Math.round(t.h * k);
     if (W === t.w && H === t.h) return;
-    for (const l of t.layers) { l.data = resample(l.data, t.w, t.h, W, H); l.version++; }
+    for (const l of t.layers) { if (!l.shape) l.data = resample(l.data, t.w, t.h, W, H); l.version++; } // shapes are in metres: nothing to resample
     t.w = W; t.h = H; t.comp = new Float32Array(W * H);
     t.composite();
     app.setTerrain(t, { surface: app.S });

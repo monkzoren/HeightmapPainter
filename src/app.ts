@@ -1222,7 +1222,12 @@ export class App {
     $$('.pin').forEach(b => b.addEventListener('click', () => this.togglePin(b.dataset.pin!)));
     for (const [panel, edge] of [[side, 'right'], [hist, 'bottom']] as const) {
       let tm = 0;
-      const show = () => { clearTimeout(tm); panel.classList.add('reveal'); };
+      const show = () => {
+        clearTimeout(tm);
+        // the projects strip slides over the canvas only, not over a pinned side panel
+        if (edge === 'bottom') panel.style.right = `${Math.max(8, window.innerWidth - stage.getBoundingClientRect().right)}px`;
+        panel.classList.add('reveal');
+      };
       const hide = () => {
         clearTimeout(tm);
         tm = window.setTimeout(() => {

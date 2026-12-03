@@ -49,10 +49,11 @@
 DEFINE_LOG_CATEGORY_STATIC(LogHeightmapPainterLink, Log, All);
 
 // 5.4 turned the route handler from a TFunction into a delegate.
+// Variadic: a lambda's capture list has commas, which would split a one-argument macro.
 #if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 4)
-#define HP_HANDLER(Lambda) FHttpRequestHandler::CreateLambda(Lambda)
+#define HP_HANDLER(...) FHttpRequestHandler::CreateLambda(__VA_ARGS__)
 #else
-#define HP_HANDLER(Lambda) FHttpRequestHandler(Lambda)
+#define HP_HANDLER(...) FHttpRequestHandler(__VA_ARGS__)
 #endif
 
 namespace HeightmapPainterLink

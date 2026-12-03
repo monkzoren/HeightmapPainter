@@ -651,7 +651,8 @@ details.sec:first-child { border-top: 0; }
 .layer-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; min-height: 0; flex: 1; }
 .layer-list .empty { color: var(--text-3); padding: 10px 8px; font-size: 12px; line-height: 1.5; cursor: default; }
 .kv input { color: var(--text); }
-.gen-params .seg button { padding: 0 8px; }
+.gen-params .srow .seg { justify-self: stretch; display: flex; min-width: 0; }
+.gen-params .seg button { padding: 0 2px; flex: 1 1 auto; min-width: 0; font-size: 11.5px; white-space: nowrap; }
 .layer-list { min-height: 112px; }
 .layers-card { flex: 0 0 auto; }
 .ex-group .ex-items { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px; }

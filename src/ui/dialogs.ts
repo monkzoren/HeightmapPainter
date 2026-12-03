@@ -1,5 +1,5 @@
 import { App, MOD, load, store } from '../app';
-import { Terrain, SIZE_PRESETS, resample, type Blend, type Layer } from '../core/terrain';
+import { Terrain, SIZE_PRESETS, isProcedural, resample, type Blend, type Layer } from '../core/terrain';
 import { PRESETS as GEN_PRESETS, defaultGen, type GenParams, type Preset } from '../core/generate';
 import { DEFAULT_HYDRAULIC } from '../core/filters';
 import { decodeBrowser, decodePNG, decodeRaw16, decodeRaw32, decodeTIFF, guessRawSize, type HeightImage } from '../io/formats';
@@ -525,7 +525,7 @@ export function openResize(app: App) {
     m.close();
     const k = L / Math.max(t.w, t.h), W = t.w >= t.h ? L : Math.round(t.w * k), H = t.h >= t.w ? L : Math.round(t.h * k);
     if (W === t.w && H === t.h) return;
-    for (const l of t.layers) { if (!l.shape) l.data = resample(l.data, t.w, t.h, W, H); l.version++; } // shapes are in metres: nothing to resample
+    for (const l of t.layers) { if (!isProcedural(l)) l.data = resample(l.data, t.w, t.h, W, H); l.version++; } // shapes are in metres and node graphs have no heights: nothing to resample
     t.w = W; t.h = H; t.comp = new Float32Array(W * H);
     t.composite();
     app.setTerrain(t, { surface: app.S });

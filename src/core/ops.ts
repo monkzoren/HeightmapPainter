@@ -8,6 +8,7 @@ import * as F from './filters';
 import { generate, defaultGen, type GenParams } from './generate';
 import type { Blend } from './terrain';
 import { geoOf, newShape, shapeField, type Shape, type ShapeGeo } from './shapes';
+import { BELOW, liveNodes, type NodeGraph } from './nodegraph';
 
 export interface BlendP { mode: Blend; opacity: number; /** Multiplies the layer before blending (a shape's height). Default 1. */ gain?: number }
 
@@ -53,6 +54,33 @@ const mix: OpDef<{ opacity: number }> = {
   },
 };
 
+/** Where the ground is steep: 0 below `lo` degrees, 1 above `hi`. A mask for mixes. */
+const slopemask: OpDef<{ lo: number; hi: number }> = {
+  id: 'slopemask', label: 'Slope mask', inputs: ['height'], defaults: { lo: 10, hi: 30 },
+  reach: () => 1,
+  run([h], c, p) {
+    const out = new Float32Array(h.length), k = c.range / c.cell, span = Math.max(1e-6, p.hi - p.lo);
+    for (let y = 0; y < c.h; y++) for (let x = 0; x < c.w; x++) {
+      const i = y * c.w + x, xl = x > 0 ? i - 1 : i, xr = x < c.w - 1 ? i + 1 : i, yu = y > 0 ? i - c.w : i, yd = y < c.h - 1 ? i + c.w : i;
+      const deg = (Math.atan(Math.hypot((h[xr] - h[xl]) / Math.max(1, xr - xl), (h[yd] - h[yu]) / Math.max(1, (yd - yu) / c.w)) * k) * 180) / Math.PI;
+      const t = Math.min(1, Math.max(0, (deg - p.lo) / span));
+      out[i] = t * t * (3 - 2 * t);
+    }
+    return out;
+  },
+};
+
+/** Where the ground is high: 0 below `lo`, 1 above `hi` (fractions of the height range). A mask for mixes. */
+const heightmask: OpDef<{ lo: number; hi: number }> = {
+  id: 'heightmask', label: 'Height mask', inputs: ['height'], defaults: { lo: 0.3, hi: 0.6 },
+  reach: () => 0,
+  run([h], _c, p) {
+    const out = new Float32Array(h.length), span = Math.max(1e-6, p.hi - p.lo);
+    for (let i = 0; i < out.length; i++) { const t = Math.min(1, Math.max(0, (h[i] - p.lo) / span)); out[i] = t * t * (3 - 2 * t); }
+    return out;
+  },
+};
+
 /** The strength field of a shape (core/shapes.ts). `cell` is the metres per texel it was placed on. */
 const shape: OpDef<ShapeGeo & { cell: number }> = {
   id: 'shape', label: 'Shape', inputs: [], defaults: { ...geoOf(newShape('hill', 1000, 1000)), cell: 1 },
@@ -64,7 +92,7 @@ const one = <P>(id: string, label: string, defaults: P, reach: OpDef<P>['reach']
   ({ id, label, inputs: ['height'], defaults, reach, run: ([h], c, p, prog) => fn(h, c, p, prog) });
 
 export const OPS: Record<string, OpDef> = Object.fromEntries(([
-  blend, level, mix, shape,
+  blend, level, mix, shape, slopemask, heightmask,
   // three box-blur passes of the rounded radius, each reading that far to both sides
   one<F.SmoothP>('smooth', 'Smooth', { radius: 4, keepDetail: 0 }, p => Math.max(1, Math.round(p.radius)) * 3, F.smooth),
   one<F.TerraceP>('terrace', 'Terraces', { steps: 10, sharpness: 0.6, offset: 0 }, () => 0, F.terrace),
@@ -95,7 +123,7 @@ export function runWhole(id: string, inputs: Float32Array[], c: F.Ctx, params: a
 }
 
 /** What stackGraph needs to know about a layer. */
-export interface StackLayer { id: string; blend: Blend; opacity: number; visible: boolean; shape?: Shape }
+export interface StackLayer { id: string; blend: Blend; opacity: number; visible: boolean; shape?: Shape; graph?: NodeGraph }
 
 /**
  * The layer stack as a graph: each visible layer blended over everything below it. A layer is
@@ -109,6 +137,24 @@ export function stackGraph(layers: StackLayer[], cell = 1, range = 1): Graph {
   for (const l of layers) {
     if (!l.visible || l.opacity <= 0) continue;
     const src = `${l.shape ? 's' : 'r'}:${l.id}`, out = `b:${l.id}`;
+    if (l.graph) {
+      // the layer's own node graph, spliced in: its 'below' nodes are the stack so far
+      const live = liveNodes(l.graph), byId = new Map(l.graph.nodes.map(n => [n.id, n]));
+      // a node whose operator is unknown here feeds zeros, like an unconnected input
+      const ref = (id: string | null): string | null => {
+        const n = byId.get(id ?? '');
+        return !n || !live.has(n.id) ? null : n.op === BELOW ? below : OPS[n.op] ? `g:${l.id}:${n.id}` : null;
+      };
+      for (const n of l.graph.nodes) {
+        if (!live.has(n.id) || !OPS[n.op]) continue;
+        const id = `g:${l.id}:${n.id}`;
+        nodes[id] = { id, op: n.op, params: n.params, in: OPS[n.op].inputs.map((_p, k) => ref(n.in[k] ?? null)) };
+      }
+      if (l.graph.out === null) continue; // nothing wired to the result: the layer changes nothing
+      nodes[out] = { id: out, op: 'blend', params: { mode: l.blend, opacity: l.opacity }, in: [below, ref(l.graph.out)] };
+      below = out;
+      continue;
+    }
     if (!l.shape) {
       nodes[src] = { id: src, op: RASTER, params: { key: l.id }, in: [] };
       nodes[out] = { id: out, op: 'blend', params: { mode: l.blend, opacity: l.opacity }, in: [below, src] };

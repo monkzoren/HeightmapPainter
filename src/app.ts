@@ -1,10 +1,12 @@
-import { Terrain, type Layer, type Rect } from './core/terrain';
+import { Terrain, type Layer, type Rect, isProcedural } from './core/terrain';
 import { History, layerSnapshot, type Entry } from './core/history';
 import { Stroke, applyRamp, DEFAULT_BRUSH, falloff, type BrushSettings, type SculptTool } from './core/brush';
 import { TileRecorder } from './core/history';
 import { JobRunner, isCancel } from './core/jobs';
 import { SHAPE_PRESETS, geoOf, newShape, shapeBounds, shapeField, type Biome, type Shape } from './core/shapes';
 import { bindGizmo, updateGizmo } from './ui/gizmo';
+import { openNodeEditor, syncNodeEditor } from './ui/nodes';
+import { starterGraph, type NodeGraph } from './core/nodegraph';
 import { DEFAULT_SURFACE, previewSim, type SurfaceData, type SurfaceSettings } from './core/surface';
 import { smoothstep } from './core/noise';
 import { zoneStats, initialSlots, correctSlots, zoneError, MAIN_ZONES, type ZoneStats } from './core/calibrate';
@@ -316,7 +318,7 @@ export class App {
     // a copied shape sits a little to the side, so it can be seen and grabbed
     const d = t.worldSize * 0.03;
     const shape = l.shape ? { ...l.shape, x: l.shape.x + d, y: l.shape.y + d, x2: l.shape.x2 + d, y2: l.shape.y2 + d } : undefined;
-    this.addLayer({ name: `${l.name} copy`, kind: l.kind, blend: l.blend, opacity: l.opacity, data: l.data.slice(), shape }, t.layers.indexOf(l) + 1, 'Duplicate layer');
+    this.addLayer({ name: `${l.name} copy`, kind: l.kind, blend: l.blend, opacity: l.opacity, data: l.data.slice(), shape, graph: l.graph, biome: l.biome && { ...l.biome, volume: undefined } }, t.layers.indexOf(l) + 1, 'Duplicate layer');
   }
 
   // ------------------------------------------------------------------ biomes
@@ -348,6 +350,31 @@ export class App {
     if (now || this.biomeColours) this.link.applyRead();
     this.biomeColours = now;
   }
+
+  // ------------------------------------------------------------------ node graph layers
+  /** Adds a layer whose result comes from a node graph, and opens its editor. */
+  addGraphLayer() {
+    const l = this.addLayer({ name: 'Node graph', kind: 'graph', blend: 'normal', graph: starterGraph() }, undefined, 'Add node graph');
+    if (l) openNodeEditor(this, l);
+  }
+
+  /** Changes a layer's node graph while it is being edited. Finish with commitGraph. */
+  editGraph(l: Layer, next: NodeGraph) {
+    if (!l.graph) return;
+    l.graph = next;
+    l.version++;
+    this.layersChanged(false);
+  }
+
+  /** Ends an edit started with editGraph: one undo step back to `before`. */
+  commitGraph(l: Layer, before: NodeGraph, label = 'Edit nodes') {
+    const after = l.graph;
+    if (!after || after === before) return;
+    this.pushOp(label, () => { l.graph = before; l.version++; }, () => { l.graph = after; l.version++; });
+    this.layersChanged();
+  }
+
+  toastLoop() { toast('That connection would make a loop', 'err'); }
 
   // ------------------------------------------------------------------ shapes
   /** Adds a shape layer (a preset from core/shapes.ts) in the middle of the terrain. */
@@ -384,15 +411,15 @@ export class App {
     this.layersChanged();
   }
 
-  /** Turns a shape layer into stored heights, so it can be sculpted and merged. The terrain looks the same. */
+  /** Turns a shape or node graph layer into stored heights, so it can be sculpted and merged. The terrain looks the same. */
   rasteriseLayer(l: Layer) {
     const t = this.t;
-    if (!t || !l.shape) return;
-    const before = { data: l.data, shape: l.shape as Shape | undefined, kind: l.kind, blend: l.blend, opacity: l.opacity };
-    const after: typeof before = { data: t.contribution(l), shape: undefined, kind: 'sculpt', blend: 'add', opacity: 1 };
+    if (!t || !isProcedural(l)) return;
+    const before = { data: l.data, shape: l.shape, graph: l.graph, biome: l.biome, kind: l.kind, blend: l.blend, opacity: l.opacity };
+    const after: typeof before = { data: t.contribution(l), shape: undefined, graph: undefined, biome: undefined, kind: 'sculpt', blend: 'add', opacity: 1 };
     const set = (s: typeof before) => { Object.assign(l, s); l.version++; };
     set(after);
-    this.pushOp('Rasterise shape', () => set(before), () => set(after), after.data.byteLength);
+    this.pushOp('Rasterise layer', () => set(before), () => set(after), after.data.byteLength);
     this.layersChanged();
     toast(`"${l.name}" is now a sculpt layer`);
   }
@@ -403,7 +430,7 @@ export class App {
     const idx = t.layers.indexOf(l);
     if (idx <= 0) { toast('Nothing below to merge into', 'err'); return; }
     const lower = t.layers[idx - 1];
-    if (l.shape || lower.shape) { toast(`Rasterise "${(l.shape ? l : lower).name}" first: a shape has no heights to merge`, 'err'); return; }
+    if (isProcedural(l) || isProcedural(lower)) { toast(`Rasterise "${(isProcedural(l) ? l : lower).name}" first: it has no heights of its own to merge`, 'err'); return; }
     const beforeLower = { data: lower.data, blend: lower.blend, opacity: lower.opacity, visible: lower.visible };
     const B = t.compositeBelow(lower);
     const apply = (base: Float32Array, layer: Layer, out: Float32Array) => {
@@ -803,6 +830,7 @@ export class App {
     renderLayers($('#layers'), this);
     renderInspector($('#inspector'), this);
     updateGizmo(this);
+    syncNodeEditor(this);
   }
 
   refreshChrome() {
@@ -993,6 +1021,7 @@ export class App {
     if (!layer) return;
     if (layer.locked) { toast(`"${layer.name}" is locked`, 'err'); return; }
     if (layer.shape) { toast(`"${layer.name}" is a shape: move it with its handles, or pick a sculpt layer to paint on`, 'err'); return; }
+    if (layer.graph) { toast(`"${layer.name}" is a node graph: edit its nodes, or pick a sculpt layer to paint on`, 'err'); return; }
     if (!layer.visible) { toast(`"${layer.name}" is hidden – show it to sculpt`, 'err'); return; }
     if (tool === 'ramp') { this.rampStart = s; this.r.ramp = [s[0], s[1], s[0], s[1]]; this.r.draw(); return; }
     this.stroke = new Stroke(t, layer, tool, this.brush, e.altKey, s);
@@ -1495,6 +1524,7 @@ function shell(app: App): string {
   <div class="menu" id="new-menu"></div>
   <div class="menu" id="process-menu"></div>
   <div class="menu" id="shape-menu"></div>
+  <div class="node-editor" id="node-editor" tabindex="-1"></div>
   <div class="menu" id="export-menu"></div>
   <div class="menu" id="display-menu"></div>
   <div class="menu wide" id="overlay-menu"></div>

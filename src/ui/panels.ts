@@ -5,9 +5,10 @@ import { DEFAULT_SURFACE, LAYER_NAMES, DESERT_NAMES, TINT_NAMES, LOOKS, SURFACE_
 import { icon } from './icons';
 import { openResize, PROCESSES } from './dialogs';
 import { $, esc, popup, toast } from './dom';
+import { openNodeEditor } from './nodes';
 
 const KIND_ICON: Record<LayerKind, string> = {
-  base: 'mountain', sculpt: 'raise', generator: 'dice', erosion: 'erode', filter: 'wand', import: 'image', shape: 'ellipse',
+  base: 'mountain', sculpt: 'raise', generator: 'dice', erosion: 'erode', filter: 'wand', import: 'image', shape: 'ellipse', graph: 'merge',
 };
 
 const pct = (v: number) => `${Math.round(v * 100)}%`;
@@ -36,7 +37,10 @@ export function renderLayers(list: HTMLElement, app: App) {
       ${BLENDS.map(b => `<button data-blend="${b.id}" class="${a.blend === b.id ? 'on' : ''}" title="${b.tip}">${b.label}</button>`).join('')}
     </div>`}
     <label class="slider"><span>Opacity</span><input type="range" min="0" max="1" step="0.01" value="${a.opacity}" data-k="opacity"><output>${pct(a.opacity)}</output></label>
-    ${s ? shapeProps(s, t, a) : ''}`;
+    ${s ? shapeProps(s, t, a) : ''}
+    ${a.graph ? `<div class="shape-props"><div class="row"><button class="pill-btn primary" data-act="nodes">${icon('merge', 13)} Edit nodes…</button>
+      <button class="pill-btn" data-act="rasterise" title="Turns the result into stored heights you can sculpt on and merge. The nodes are gone after that.">Rasterise</button></div>
+      <p class="muted small">This layer is made from the terrain below it by a node graph: ${a.graph.nodes.length} node${a.graph.nodes.length === 1 ? '' : 's'}.</p></div>` : ''}`;
 }
 
 const metres = (v: number) => `${Math.abs(v) >= 100 ? Math.round(v) : v.toFixed(1)} m`;
@@ -143,12 +147,13 @@ export function bindLayers(list: HTMLElement, app: App) {
       case 'shape': {
         const m = $('#shape-menu');
         m.innerHTML = `<div class="menu-label">Add a shape</div>` + SHAPE_PRESETS.map(p =>
-          `<button class="menu-item" data-shape="${p.id}">${icon(p.icon, 16)}<span>${p.label}<small>${p.tip}</small></span></button>`).join('');
+          `<button class="menu-item" data-shape="${p.id}">${icon(p.icon, 16)}<span>${p.label}<small>${p.tip}</small></span></button>`).join('') +
+          `<div class="menu-sep"></div><button class="menu-item" data-shape="@graph">${icon('merge', 16)}<span>Node graph<small>Wire up processes, masks and mixes on the terrain below</small></span></button>`;
         m.onclick = ev => {
           const it = (ev.target as HTMLElement).closest('[data-shape]') as HTMLElement | null;
           if (!it) return;
           m.classList.remove('open');
-          app.addShape(it.dataset.shape!);
+          if (it.dataset.shape === '@graph') app.addGraphLayer(); else app.addShape(it.dataset.shape!);
         };
         popup(m, b);
         break;
@@ -186,6 +191,12 @@ export function bindLayers(list: HTMLElement, app: App) {
       props.dataset.id = '';
       app.refreshPanels();
     } else if (tg.closest('[data-act=rasterise]')) app.rasteriseLayer(a);
+  });
+  props.addEventListener('click', e => {
+    const a = app.t?.active, tg = e.target as HTMLElement;
+    if (!a?.graph) return;
+    if (tg.closest('[data-act=nodes]')) openNodeEditor(app, a);
+    else if (tg.closest('[data-act=rasterise]')) app.rasteriseLayer(a);
   });
   let startShape: Shape | null = null;
   props.addEventListener('input', e => {

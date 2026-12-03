@@ -4,6 +4,7 @@ import { OPS, stackGraph, runWhole } from '../src/core/ops';
 import { Terrain, type Blend } from '../src/core/terrain';
 import * as F from '../src/core/filters';
 import { mulberry } from '../src/core/noise';
+import { connect, liveNodes, removeNode, starterGraph, wouldLoop } from '../src/core/nodegraph';
 
 const W = 150, H = 110; // not a multiple of the tile size, so edge tiles are partial
 const D: Domain = { w: W, h: H, cell: 2, range: 100 };
@@ -228,6 +229,53 @@ describe('terrain compositing on the graph', () => {
     for (const l of t.layers) { l.data = new Float32Array(1200).fill(0.1); l.version++; }
     t.composite();
     expect(maxDiff(t.comp, reference(t))).toBe(0);
+  });
+});
+
+describe('node graph layers', () => {
+  const D2: Domain = { w: W, h: H, cell: 2, range: 100 };
+  it('makes the layer from the terrain below, through the wired nodes', () => {
+    const t = new Terrain(W, H);
+    t.worldSize = (W - 1) * 2; t.heightRange = 100;
+    const base = t.addLayer({ name: 'base', blend: 'normal', data: noiseField(3) });
+    const g = starterGraph();
+    const l = t.addLayer({ name: 'nodes', kind: 'graph', blend: 'normal', graph: g });
+    expect(l.data.length).toBe(0);
+    t.composite();
+    // by hand: terraces where the slope mask says so
+    const c = { ...ctx, cell: t.cell, range: 100 };
+    const ter = runWhole('terrace', [base.data], c, g.nodes[1].params), mask = runWhole('slopemask', [base.data], c, g.nodes[2].params);
+    const want = runWhole('mix', [base.data, ter, mask], c, { opacity: 1 });
+    expect(maxDiff(t.comp, want)).toBeLessThan(1e-6);
+    expect(Math.max(...mask)).toBeGreaterThan(0.5);
+    // nothing wired to the result: the layer changes nothing
+    l.graph = { ...g, out: null }; l.version++;
+    t.composite();
+    expect(maxDiff(t.comp, base.data)).toBe(0);
+    // half opacity is half way
+    l.graph = g; l.opacity = 0.5; l.version++;
+    t.composite();
+    expect(t.comp[777]).toBeCloseTo((base.data[777] + want[777]) / 2, 6);
+  });
+
+  it('edits without ever making a loop', () => {
+    const g = starterGraph(), [below, terrace, slope, mix] = g.nodes.map(n => n.id);
+    expect(wouldLoop(g, mix, terrace)).toBe(true);
+    expect(connect(g, mix, terrace, 0)).toBeNull();
+    expect(connect(g, terrace, terrace, 0)).toBeNull();
+    const re = connect(g, slope, mix, 1)!;
+    expect(re.nodes.find(n => n.id === mix)!.in).toEqual([below, slope, slope]);
+    expect(connect(g, null, mix, 2)!.nodes.find(n => n.id === mix)!.in[2]).toBeNull();
+    const cut = removeNode(g, terrace);
+    expect(cut.nodes.length).toBe(3);
+    expect(cut.nodes.find(n => n.id === mix)!.in).toEqual([below, null, slope]);
+    expect(removeNode(g, mix).out).toBeNull();
+    expect([...liveNodes(cut)].sort()).toEqual([below, slope, mix].sort());
+    // a graph with an unknown operator still evaluates: that node feeds zeros
+    const odd = { ...g, nodes: g.nodes.map(n => (n.id === terrace ? { ...n, op: 'from-the-future' } : n)) };
+    const ev = new Evaluator(D2, OPS, new Map([['b', new Raster(noiseField(3), W, H, 32)]]), { tile: 32 });
+    const out = ev.field(stackGraph([{ id: 'b', blend: 'normal', opacity: 1, visible: true }, { id: 'n', blend: 'normal', opacity: 1, visible: true, graph: odd }], 2, 100));
+    expect(out.length).toBe(W * H);
   });
 });
 

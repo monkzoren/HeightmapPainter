@@ -8,6 +8,10 @@
 import { Evaluator, Raster } from './graph';
 import { OPS, stackGraph } from './ops';
 import type { Biome, Shape } from './shapes';
+import type { NodeGraph } from './nodegraph';
+
+/** True for a layer whose heights are made from settings (a shape, a node graph) rather than stored. */
+export const isProcedural = (l: { shape?: unknown; graph?: unknown }) => !!(l.shape || l.graph);
 
 /** Tile size for compositing: small, so a brush stamp re-blends little more than it touched. */
 const STACK_TILE = 64;
@@ -15,7 +19,7 @@ const STACK_TILE = 64;
 const STACK_BUDGET = 512 * 1024 * 1024;
 
 export type Blend = 'normal' | 'add' | 'max' | 'min';
-export type LayerKind = 'base' | 'sculpt' | 'generator' | 'erosion' | 'filter' | 'import' | 'shape';
+export type LayerKind = 'base' | 'sculpt' | 'generator' | 'erosion' | 'filter' | 'import' | 'shape' | 'graph';
 
 export interface Layer {
   id: string;
@@ -31,6 +35,8 @@ export interface Layer {
   shape?: Shape;
   /** Set on a shape layer that is a biome. */
   biome?: Biome;
+  /** Set on a node graph layer: the graph that makes its result from the terrain below (core/nodegraph.ts). */
+  graph?: NodeGraph;
   /** Bumped on every change; the autosave compares it with savedVersion. */
   version: number;
   savedVersion: number;
@@ -72,7 +78,7 @@ export class Terrain {
   addLayer(o: Partial<Layer> & { name: string }, index = this.layers.length): Layer {
     const l: Layer = {
       id: newId(), kind: 'sculpt', blend: 'add', opacity: 1, visible: true, locked: false,
-      data: o.shape ? new Float32Array(0) : new Float32Array(this.n), version: 1, savedVersion: 0, ...o,
+      data: o.shape || o.graph ? new Float32Array(0) : new Float32Array(this.n), version: 1, savedVersion: 0, ...o,
     };
     this.layers.splice(index, 0, l);
     return l;
@@ -91,15 +97,17 @@ export class Terrain {
   /** Brings the evaluator's view of the layers' heights up to date. `r`: only this rectangle changed. */
   private sync(r?: Rect) {
     const { w, h } = this;
-    if (!this.ev || this.ev.domain.w !== w || this.ev.domain.h !== h) {
+    const d = this.ev?.domain, cell = this.cell, range = this.heightRange;
+    if (!this.ev || !d || d.w !== w || d.h !== h) {
       this.rasters = new Map();
       this.seen = new Map();
-      // blending does not depend on the world scale, so the cache survives a change of it
-      this.ev = new Evaluator({ w, h, cell: 1, range: 1 }, OPS, this.rasters, { tile: STACK_TILE, budget: STACK_BUDGET });
     }
+    // operators see the true scale (slopes, sizes in metres), so a change of it starts a new evaluator
+    if (!this.ev || !d || d.w !== w || d.h !== h || d.cell !== cell || d.range !== range)
+      this.ev = new Evaluator({ w, h, cell, range }, OPS, this.rasters, { tile: STACK_TILE, budget: STACK_BUDGET });
     const live = new Set<string>();
     for (const l of this.layers) {
-      if (l.shape) continue; // no stored heights: the graph draws it from its settings
+      if (l.shape || l.graph) continue; // no stored heights: made from its settings
       live.add(l.id);
       let ra = this.rasters.get(l.id);
       if (!ra || ra.data !== l.data) {

@@ -37,6 +37,11 @@ export interface OpDef<P = any> {
    * unconnected input is zeros.
    */
   run(inputs: Float32Array[], c: Ctx, p: P, prog?: Prog): Float32Array;
+  /**
+   * False for operators as cheap as copying their result (the layer blend): they are computed
+   * each time instead of stored, which costs less time and no memory. Default true.
+   */
+  cache?: boolean;
 }
 
 export interface GNode {
@@ -67,6 +72,15 @@ export class Raster {
       for (let tx = Math.floor(Math.max(0, x0) / T); tx <= Math.floor(Math.min(this.w - 1, x1) / T); tx++) this.ver[ty * this.tw + tx]++;
   }
   version(tx: number, ty: number) { return this.ver[ty * this.tw + tx]; }
+  /**
+   * Makes this raster count as a newer state of `old` (the same heights stored in a new array):
+   * every tile gets a version `old` never had, so nothing cached for `old` is taken for this one.
+   */
+  after(old: Raster) {
+    let m = 0;
+    for (const v of old.ver) if (v > m) m = v;
+    this.ver.fill(m + 1);
+  }
 }
 
 /** Throws if the graph cannot be evaluated: a missing node, an unknown operator, a loop. */
@@ -93,6 +107,9 @@ function hash(s: string): string {
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 }
+
+/** A cheap point operator is computed directly for windows up to this many texels, and in blocks this wide beyond. */
+const DIRECT_SIDE = 512, DIRECT = DIRECT_SIDE * DIRECT_SIDE;
 
 export interface EvalOptions {
   /** Tile size in texels. */
@@ -128,20 +145,58 @@ export class Evaluator {
     return { x0, y0, w: Math.min(T, this.domain.w - x0), h: Math.min(T, this.domain.h - y0) };
   }
 
-  /** A window of a node's result (the graph's output and the whole field by default). */
+  /** A window of a node's result (the graph's output and the whole field by default). The array is yours. */
   field(g: Graph, node = g.out, win: Win = { x0: 0, y0: 0, w: this.domain.w, h: this.domain.h }, prog?: Prog): Float32Array {
     if (!this.depth) checkGraph({ nodes: g.nodes, out: node }, this.ops);
     return this.request(() => {
-      const out = new Float32Array(win.w * win.h), T = this.tile;
-      const tx0 = Math.floor(win.x0 / T), tx1 = Math.floor((win.x0 + win.w - 1) / T), ty0 = Math.floor(win.y0 / T), ty1 = Math.floor((win.y0 + win.h - 1) / T);
-      for (let ty = ty0; ty <= ty1; ty++) for (let tx = tx0; tx <= tx1; tx++) {
-        const t = this.tileData(g, node, tx, ty, prog), tw = this.tileWin(tx, ty);
-        const x0 = Math.max(win.x0, tw.x0), x1 = Math.min(win.x0 + win.w, tw.x0 + tw.w);
-        const y0 = Math.max(win.y0, tw.y0), y1 = Math.min(win.y0 + win.h, tw.y0 + tw.h);
-        for (let y = y0; y < y1; y++) out.set(t.subarray((y - tw.y0) * tw.w + x0 - tw.x0, (y - tw.y0) * tw.w + x1 - tw.x0), (y - win.y0) * win.w + x0 - win.x0);
-      }
-      return out;
+      const out = this.read(g, node, win, prog);
+      return this.shared ? out.slice() : out;
     });
+  }
+
+  /** Set by read(): true if what it returned is stored heights or a cached tile, not a fresh array. */
+  private shared = false;
+
+  /** Like field(), but may return an array that must not be written into. */
+  private read(g: Graph, node: string, win: Win, prog?: Prog): Float32Array {
+    const n = g.nodes[node], d = this.domain;
+    if (n.op === RASTER) {
+      const r = this.raster(n);
+      this.shared = true;
+      if (!r) return this.zeros(win.w * win.h);
+      if (win.w === d.w) return r.data.subarray(win.y0 * d.w, (win.y0 + win.h) * d.w); // whole rows: no copy
+      const out = new Float32Array(win.w * win.h);
+      for (let y = 0; y < win.h; y++) { const o = (y + win.y0) * d.w + win.x0; out.set(r.data.subarray(o, o + win.w), y * win.w); }
+      this.shared = false;
+      return out;
+    }
+    if (this.ops[n.op].cache === false && this.reachOf(n) === 0 && win.w * win.h <= DIRECT) {
+      // a cheap point operator: computed for exactly the window asked for, with no tiles in between
+      const ins = n.in.map(i => (i ? this.read(g, i, win, prog) : this.zeros(win.w * win.h)));
+      const out = this.run(n, ins, win, prog);
+      this.shared = false;
+      return out;
+    }
+    const T = this.ops[n.op].cache === false && this.reachOf(n) === 0 ? DIRECT_SIDE : this.tile;
+    const tx0 = Math.floor(win.x0 / T), tx1 = Math.floor((win.x0 + win.w - 1) / T), ty0 = Math.floor(win.y0 / T), ty1 = Math.floor((win.y0 + win.h - 1) / T);
+    const out = new Float32Array(win.w * win.h);
+    for (let ty = ty0; ty <= ty1; ty++) for (let tx = tx0; tx <= tx1; tx++) {
+      // the part of this block that is inside the window
+      const bx0 = Math.max(win.x0, tx * T), bx1 = Math.min(win.x0 + win.w, (tx + 1) * T, d.w);
+      const by0 = Math.max(win.y0, ty * T), by1 = Math.min(win.y0 + win.h, (ty + 1) * T, d.h);
+      let t: Float32Array, tw: Win;
+      if (T === this.tile) { t = this.tileData(g, node, tx, ty, prog); tw = this.tileWin(tx, ty); }
+      else { tw = { x0: bx0, y0: by0, w: bx1 - bx0, h: by1 - by0 }; t = this.read(g, node, tw, prog); } // a large window of a cheap operator, block by block
+      for (let y = by0; y < by1; y++) out.set(t.subarray((y - tw.y0) * tw.w + bx0 - tw.x0, (y - tw.y0) * tw.w + bx1 - tw.x0), (y - win.y0) * win.w + bx0 - win.x0);
+    }
+    this.shared = false;
+    return out;
+  }
+
+  private raster(n: GNode): Raster | undefined {
+    const r = this.rasters.get(n.params.key), d = this.domain;
+    if (r && (r.w !== d.w || r.h !== d.h)) throw new Error(`Raster "${n.params.key}" is ${r.w} × ${r.h}; the terrain is ${d.w} × ${d.h}`);
+    return r;
   }
 
   /** One tile of a node's result. The array may belong to the cache or be the stored heights: do not write into it. */
@@ -247,27 +302,35 @@ export class Evaluator {
       const key = 'F' + this.sig(g, id, 0, 0);
       let f = this.get(key);
       if (!f) {
-        const ins = n.in.map(i => (i ? this.field(g, i, whole, prog) : new Float32Array(d.w * d.h)));
+        const ins = n.in.map(i => (i ? this.read(g, i, whole, prog) : this.zeros(d.w * d.h)));
         f = this.run(n, ins, whole, prog);
         this.put(key, f);
       }
       return crop(f, whole);
     }
-    if (n.op === RASTER) {
-      // stored heights are read in place: caching them would keep a second copy of every layer
-      const r = this.rasters.get(n.params.key);
-      if (!r) return new Float32Array(tw.w * tw.h);
-      if (r.w !== d.w || r.h !== d.h) throw new Error(`Raster "${n.params.key}" is ${r.w} × ${r.h}; the terrain is ${d.w} × ${d.h}`);
-      return crop(r.data, { x0: 0, y0: 0, w: d.w, h: d.h });
-    }
-    const key = 'T' + this.sig(g, id, tx, ty);
-    let t = this.get(key);
+    if (n.op === RASTER) return this.read(g, id, tw, prog);
+    const keep = this.ops[n.op].cache !== false;
+    const key = keep ? 'T' + this.sig(g, id, tx, ty) : '';
+    let t = keep ? this.get(key) : undefined;
     if (t) return t;
-    const win = this.grown(tx, ty, reach);
-    const ins = n.in.map(i => (i ? this.field(g, i, win, prog) : new Float32Array(win.w * win.h)));
-    t = crop(this.run(n, ins, win, prog), win);
-    this.put(key, t);
+    if (reach === 0) {
+      // reads nothing around the tile: the input tiles are used as they are, without copying
+      const ins = n.in.map(i => (i ? this.tileData(g, i, tx, ty, prog) : this.zeros(tw.w * tw.h)));
+      t = this.run(n, ins, tw, prog);
+    } else {
+      const win = this.grown(tx, ty, reach);
+      const ins = n.in.map(i => (i ? this.read(g, i, win, prog) : this.zeros(win.w * win.h)));
+      t = crop(this.run(n, ins, win, prog), win);
+    }
+    if (keep) this.put(key, t);
     return t;
+  }
+
+  private zero = new Float32Array(0);
+  /** A read-only run of zeros (an unconnected input). */
+  private zeros(n: number): Float32Array {
+    if (this.zero.length < n) this.zero = new Float32Array(n);
+    return this.zero.length === n ? this.zero : this.zero.subarray(0, n);
   }
 
   private run(n: GNode, ins: Float32Array[], win: Win, prog?: Prog): Float32Array {

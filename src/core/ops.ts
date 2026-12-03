@@ -14,6 +14,7 @@ export interface BlendP { mode: Blend; opacity: number }
 const blend: OpDef<BlendP> = {
   id: 'blend', label: 'Blend', inputs: ['below', 'layer'], defaults: { mode: 'add', opacity: 1 },
   reach: () => 0,
+  cache: false,
   run([below, d], _c, p) {
     const out = new Float32Array(below.length), a = p.opacity;
     switch (p.mode) {

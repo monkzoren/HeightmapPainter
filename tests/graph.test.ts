@@ -149,3 +149,85 @@ describe('evaluation core', () => {
     expect(() => small.field(graph('src', src))).toThrow(/4 × 4/);
   });
 });
+
+describe('terrain compositing on the graph', () => {
+  // the compositor as it was before the graph: every visible layer, bottom to top
+  const reference = (t: Terrain, upTo = t.layers.length) => {
+    const out = new Float32Array(t.n);
+    for (const l of t.layers.slice(0, upTo)) {
+      if (!l.visible || l.opacity <= 0) continue;
+      const d = l.data, a = l.opacity;
+      for (let i = 0; i < out.length; i++) {
+        const c = out[i];
+        switch (l.blend) {
+          case 'add': out[i] = c + d[i] * a; break;
+          case 'normal': out[i] = c + (d[i] - c) * a; break;
+          case 'max': if (d[i] > c) out[i] = c + (d[i] - c) * a; break;
+          case 'min': if (d[i] < c) out[i] = c + (d[i] - c) * a; break;
+        }
+      }
+    }
+    return out;
+  };
+  const make = () => {
+    const t = new Terrain(W, H);
+    (['normal', 'add', 'max', 'min'] as Blend[]).forEach((blend, k) => t.addLayer({ name: `L${k}`, blend, opacity: [1, 0.7, 0.9, 0.4][k], data: noiseField(20 + k) }));
+    t.composite();
+    return t;
+  };
+
+  it('follows every kind of change to the stack', () => {
+    const t = make();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    // a brush stamp: heights change inside a rectangle, and only that rectangle is asked for
+    const l = t.layers[1], r = { x0: 60, y0: 20, x1: 75, y1: 70 };
+    for (let y = r.y0; y <= r.y1; y++) for (let x = r.x0; x <= r.x1; x++) l.data[y * W + x] += 0.3;
+    t.composite(r);
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    // layer settings
+    t.layers[2].opacity = 0.2; t.layers[0].visible = false; t.layers[3].blend = 'add';
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    // heights replaced by another array, as undo and merge do, then put back
+    const top = t.layers[3], kept = top.data;
+    top.data = noiseField(99); top.version++;
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    top.data = kept; top.version++;
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    // heights rewritten in place, with the version bumped
+    t.layers[1].data.fill(0.25); t.layers[1].version++;
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    // layers removed, added and reordered
+    const gone = t.layers.splice(2, 1)[0];
+    t.addLayer({ name: 'new', blend: 'add', data: noiseField(5) });
+    t.layers.unshift(gone);
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    // no layers at all
+    t.layers = [];
+    t.composite();
+    expect(t.comp.every(v => v === 0)).toBe(true);
+  });
+
+  it('gives what is below a layer', () => {
+    const t = make();
+    expect(maxDiff(t.compositeBelow(t.layers[2]), reference(t, 2))).toBe(0);
+    expect(t.compositeBelow(t.layers[0]).every(v => v === 0)).toBe(true);
+    const below = t.compositeBelow(t.layers[3]);
+    below.fill(7); // the caller's own array: the layers are untouched
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+  });
+
+  it('survives a resize', () => {
+    const t = make();
+    t.w = 40; t.h = 30; t.comp = new Float32Array(1200);
+    for (const l of t.layers) { l.data = new Float32Array(1200).fill(0.1); l.version++; }
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+  });
+});
+

@@ -615,7 +615,7 @@ details.sec:first-child { border-top: 0; }
   background: var(--panel); border: 1px solid var(--line-2); border-radius: 14px; box-shadow: var(--shadow); padding: 10px 12px 12px;
 }
 .process-card.show { display: flex; animation: pop 0.14s var(--ease); }
-.process-card header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.process-card header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; cursor: move; touch-action: none; }
 .process-card h3 { margin: 0; font-size: 13px; display: flex; gap: 6px; align-items: center; }
 .process-card .srow { grid-template-columns: 112px 1fr 48px; }
 .process-card footer { display: flex; gap: 6px; margin-top: 8px; align-items: center; }

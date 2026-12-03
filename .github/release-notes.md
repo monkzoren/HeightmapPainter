@@ -1,4 +1,4 @@
-Heightmap Painter 0.4.0
+Heightmap Painter 0.4.1
 
 ## Downloads
 - **Windows:** `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer. Uses the WebView2 runtime that ships with Windows 10/11.
@@ -7,6 +7,9 @@ Heightmap Painter 0.4.0
 - **Unreal Engine 5.2 plugin:** `HeightmapPainterLink-plugin.zip` (source; unzip into your project's `Plugins` folder, replacing the old one, see [unreal/README.md](https://github.com/monkzoren/HeightmapPainter/blob/main/unreal/README.md))
 
 Builds are not code-signed yet: on Windows choose **More info → Run anyway** at the SmartScreen prompt; on macOS right-click → Open.
+
+## New in 0.4.1
+- **The node editor can be resized:** drag its bottom-right corner. It stays inside the window and remembers its size.
 
 ## New in 0.4.0
 **Update the Unreal plugin too.** The app and the plugin now speak protocol 4; with the 0.3 plugin, pulling and sending paint layers still work, and the app tells you what needs the new one. The new plugin code has not been compiled in an engine yet: please report build errors as an issue.

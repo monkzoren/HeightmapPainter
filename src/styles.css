@@ -690,10 +690,16 @@ details.sec:first-child { border-top: 0; }
 .layers-card:has(.shape-props) { max-height: 72%; }
 .layer-props { overflow-y: auto; min-height: 0; flex: 0 1 auto; }
 .node-editor {
-  position: fixed; left: 96px; bottom: 56px; z-index: 28; width: min(900px, calc(100vw - 440px)); height: min(330px, calc(100vh - 160px)); display: none; flex-direction: column;
+  /* placed from the top, so resizing from the bottom-right corner grows it under the pointer */
+  position: fixed; left: 96px; top: max(70px, calc(100vh - 390px)); z-index: 28; width: min(900px, calc(100vw - 440px)); height: min(330px, calc(100vh - 160px)); display: none; flex-direction: column;
+  resize: both; min-width: 420px; min-height: 180px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px);
   background: var(--panel); border: 1px solid var(--line-2); border-radius: 14px; box-shadow: var(--shadow); outline: 0; overflow: hidden;
 }
 .node-editor.show { display: flex; }
+/* a grip that can be seen, over the browser's own resize corner */
+.node-editor::after { content: ''; position: absolute; right: 3px; bottom: 3px; width: 10px; height: 10px; pointer-events: none;
+  border-right: 2px solid var(--text-3); border-bottom: 2px solid var(--text-3); border-radius: 0 0 4px 0; }
+.node-editor .ne-scroll { scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
 .node-editor header { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); cursor: move; touch-action: none; }
 .node-editor header h3 { margin: 0; font-size: 13px; display: flex; gap: 6px; align-items: center; white-space: nowrap; }
 .node-editor select { height: 26px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--panel-2); color: var(--text); padding: 0 6px; min-width: 0; }

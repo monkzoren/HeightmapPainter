@@ -3,6 +3,7 @@
 // disconnect it; the node marked Result is what the layer becomes.
 
 import type { App } from '../app';
+import { load, store } from '../app';
 import type { Layer, Terrain } from '../core/terrain';
 import { PROFILES, geoOf, newShape, type ShapeGeo } from '../core/shapes';
 import { BLENDS } from '../core/terrain';
@@ -97,6 +98,7 @@ export function openNodeEditor(app: App, layer: Layer) {
   const el = $('#node-editor');
   el.classList.add('show');
   makeMovable(el, 'header');
+  keepSize(el);
   bind(app, el);
   syncNodeEditor(app);
 }
@@ -145,6 +147,32 @@ function nodeHtml(n: UNode, g: NodeGraph, live: boolean, sel: boolean, t: Terrai
     ${slidersOf(d, t).map(s => { const v = Number(n.params[s.k] ?? d.defaults[s.k]); return `<label class="ne-row"><span>${s.label}</span><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${v}" data-nk="${s.k}"><output>${(s.fmt ?? String)(v)}</output></label>`; }).join('')}
     ${d.note ? `<p class="muted small">${d.note}</p>` : ''}
   </div>`;
+}
+
+/** The panel is resized by its bottom-right corner; the size is kept for next time. It never reaches outside the window. */
+function keepSize(el: HTMLElement) {
+  if (!el.dataset.sized) {
+    el.dataset.sized = '1';
+    const saved = load<{ w: number; h: number } | null>('nodeEditorSize', null);
+    if (saved) { el.style.width = `${saved.w}px`; el.style.height = `${saved.h}px`; }
+    let timer = 0;
+    new ResizeObserver(() => {
+      if (!el.classList.contains('show')) return;
+      // while it is being resized: stop at the window's edge, from where the panel is
+      const r = el.getBoundingClientRect(), maxW = window.innerWidth - 8 - r.left, maxH = window.innerHeight - 8 - r.top;
+      if (r.width > maxW + 0.5) el.style.width = `${Math.max(200, maxW)}px`;
+      if (r.height > maxH + 0.5) el.style.height = `${Math.max(120, maxH)}px`;
+      if (!el.style.width) return; // only a size the user set is remembered
+      clearTimeout(timer);
+      timer = window.setTimeout(() => store('nodeEditorSize', { w: el.offsetWidth, h: el.offsetHeight }), 300);
+    }).observe(el);
+  }
+  // on opening: a remembered size may not fit where the panel starts, so move it up and left until it does
+  const r = el.getBoundingClientRect(), w = Math.min(r.width, window.innerWidth - 16), h = Math.min(r.height, window.innerHeight - 16);
+  if (w < r.width) el.style.width = `${w}px`;
+  if (h < r.height) el.style.height = `${h}px`;
+  if (r.left + w > window.innerWidth - 8) el.style.left = `${Math.max(8, window.innerWidth - 8 - w)}px`;
+  if (r.top + h > window.innerHeight - 8) el.style.top = `${Math.max(8, window.innerHeight - 8 - h)}px`;
 }
 
 let bound = false;

@@ -219,7 +219,8 @@ export function renderInspector(el: HTMLElement, app: App) {
         <div class="swatch-grid two">${TINT_NAMES[S.model].map((n, i) => `<label><input type="color" value="${S.tints[i]}" data-tint="${i}"><span>${n}</span></label>`).join('')}</div>
         <div class="row">
           <button class="pill-btn" data-act="ref">${icon('image', 14)} ${app.r.hasRef ? 'Change reference' : 'Reference image…'}</button>
-          <button class="pill-btn" data-act="match" ${sd.refPixels ? '' : 'disabled'} title="Set the five colours and two tints from the reference image">Match</button>
+          <button class="pill-btn" data-act="calibrate" ${sd.refBitmap && sd.data?.F && !sd.calibrating ? '' : 'disabled'} title="Desert model: measure rock, sand ramps and open sand in a reference photo of this same area (north up, same extent) and fit the colours so the Satellite view matches it. Set the sun to the photo's sun first.">${sd.calibrating ? 'Calibrating…' : 'Calibrate'}</button>
+          <button class="pill-btn" data-act="match" ${sd.refPixels ? '' : 'disabled'} title="Quick match: take colours from the reference image's brightness bands (any image, no alignment needed)">Match</button>
           <button class="pill-btn" data-act="resetColours">Reset</button>
         </div>
         ${app.r.display === 'compare' ? `<label class="srow"><span>Wipe</span><input type="range" min="0" max="1" step="0.001" value="${S.wipe}" data-k="wipe" data-kind="live"><output>${pct(S.wipe)}</output></label>` : ''}
@@ -294,6 +295,7 @@ export function bindInspector(el: HTMLElement, app: App) {
         try {
           const bmp = await createImageBitmap(new Blob([f.bytes]));
           app.r.setReference(bmp);
+          app.surf.refBitmap = bmp;
           const cv = document.createElement('canvas');
           cv.width = cv.height = 96;
           const cx = cv.getContext('2d', { willReadFrequently: true })!;
@@ -305,6 +307,7 @@ export function bindInspector(el: HTMLElement, app: App) {
         } catch (err: any) { toast(`Could not load the image: ${err.message}`, 'err'); }
         break;
       }
+      case 'calibrate': void app.calibrateFromReference(); break;
       case 'match': {
         if (!app.surf.refPixels) return;
         const m = matchColours(app.surf.refPixels);

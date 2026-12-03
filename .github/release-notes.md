@@ -1,4 +1,4 @@
-Heightmap Painter 0.1.0
+Heightmap Painter 0.2.0
 
 ## Downloads
 - **Windows:** `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer. Uses the WebView2 runtime that ships with Windows 10/11.
@@ -6,6 +6,13 @@ Heightmap Painter 0.1.0
 - **Linux:** `.deb` or `.AppImage`
 
 Builds are not code-signed yet: on Windows choose **More info → Run anyway** at the SmartScreen prompt; on macOS right-click → Open.
+
+## New in 0.2.0
+- **Calibrate from a reference photo:** load a satellite or aerial photo of the same area (north up, same extent), set the sun to match it, press **Calibrate**. The app measures open sand, sand ramps, debris and rock in the photo, then renders its own satellite view and corrects the colours until they match (typically within a few percent for sand and rock).
+- **Desert colours measured on real data:** the Desert colour model is calibrated on Sentinel-2 imagery over the Copernicus DEM of Wadi Rum. Colour follows the distance to the rock edge: red open sand, pale sand ramps that build up onto the rock, pale rock with dark walls and joint cracks. No more hard cut-out outlines.
+- **Jebels generator:** blocks build up gradually from the sand (ramp, wall, dome) and are weathered by erosion.
+- **Satellite image export:** the lit satellite view at full resolution.
+- **Fix:** hydraulic erosion no longer digs runaway trenches along the map border.
 
 ## Highlights
 - Generate terrain from presets (hills, mountains, alpine, dunes, mesas, canyons, island) or open 16-bit PNG, R16, RAW, R32 and TIFF heightmaps

@@ -284,10 +284,28 @@ uniform int uExport;       // >0: render a surface layer at source resolution (s
 uniform vec3 uBg;
 out vec4 o;
 
+// satellite: albedo lit by the sun, with cast shadows, sky light and occlusion.
+// s = texel coordinate, uv = 0..1. Also rendered as an export (code 20) for calibration.
+vec3 satellite(vec2 s, vec2 uv){
+  vec3 alb = uHasSurface > .5 ? pow(surface(uv, 1).rgb, vec3(2.2)) : vec3(.42, .33, .24);
+  vec2 g = grad(s);
+  vec3 n = normalize(vec3(-g, 1.));
+  vec2 L = lightAt(s);
+  float diff = clamp(dot(n, uSun), 0., 1.) * L.x;
+  float sky = (.55 + .45 * n.z) * L.y;
+  // fill light: blue sky from above plus warm light bounced off the surrounding ground
+  vec3 fill = vec3(.22, .26, .34) * sky + alb * .55 * (1. - .5 * n.z) * L.y;
+  vec3 lin = alb * (diff * vec3(1.0, .97, .92) * 1.85 + fill);
+  lin = lin / (1. + lin * .18);                      // gentle shoulder, like a sensor
+  vec3 c = toSRGB(lin * 1.02);
+  c = mix(vec3(dot(c, vec3(.2126, .7152, .0722))), c, .95); // haze mutes saturation a little
+  return mix(c, vec3(.62, .66, .72), .02);                    // a breath of atmosphere
+}
+
 void main(){
   if (uExport > 0) {
     vec2 px = vec2(gl_FragCoord.x, gl_FragCoord.y + uRowOff);
-    o = surface(px / uTex, uExport);
+    o = uExport == 20 ? vec4(satellite(px - .5, px / uTex), 1.) : surface(px / uTex, uExport);
     return;
   }
   vec2 px = vec2(gl_FragCoord.x, uViewH - gl_FragCoord.y);
@@ -301,20 +319,7 @@ void main(){
   float h = Hs(s), shade;
   vec3 c;
   if (uMode == 9) {
-    // satellite: albedo lit by the sun, with cast shadows, sky light and occlusion
-    vec3 alb = uHasSurface > .5 ? pow(surface(uv, 1).rgb, vec3(2.2)) : vec3(.42, .33, .24);
-    vec2 g = grad(s);
-    vec3 n = normalize(vec3(-g, 1.));
-    vec2 L = lightAt(s);
-    float diff = clamp(dot(n, uSun), 0., 1.) * L.x;
-    float sky = (.55 + .45 * n.z) * L.y;
-    // fill light: blue sky from above plus warm light bounced off the surrounding ground
-    vec3 fill = vec3(.22, .26, .34) * sky + alb * .55 * (1. - .5 * n.z) * L.y;
-    vec3 lin = alb * (diff * vec3(1.0, .97, .92) * 1.85 + fill);
-    lin = lin / (1. + lin * .18);                      // gentle shoulder, like a sensor
-    c = toSRGB(lin * 1.02);
-    c = mix(vec3(dot(c, vec3(.2126, .7152, .0722))), c, .95); // haze mutes saturation a little
-    c = mix(c, vec3(.62, .66, .72), .02);                       // a breath of atmosphere
+    c = satellite(s, uv);
   } else if (uMode >= 4 && uHasSurface > .5) {
     int sel = uMode == 4 ? 1 : uMode == 5 ? 2 : uMode == 6 ? 10 : 11;
     if (uMode == 8) {

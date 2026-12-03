@@ -85,8 +85,8 @@ export const SURFACE_SECTIONS: { title: string; note?: string; sliders: SliderDe
 ];
 
 export const LAYER_NAMES = ['Bedrock', 'Flat rock', 'Debris', 'Silt', 'Sand'];
-export const DESERT_NAMES = ['Rock walls', 'Rock tops', 'Scree', 'Pale sand', 'Red sand'];
-export const TINT_NAMES = { sediment: ['Warm tint', 'Cool tint'], desert: ['Wadis', 'Gravel plains'] };
+export const DESERT_NAMES = ['Rock walls', 'Rock tops', 'Debris', 'Orange sand', 'Red sand'];
+export const TINT_NAMES = { sediment: ['Warm tint', 'Cool tint'], desert: ['Pale ramps, wadis', 'Brown rock'] };
 
 export function hexLin(hex: string): [number, number, number] {
   const v = parseInt(hex.slice(1), 16);

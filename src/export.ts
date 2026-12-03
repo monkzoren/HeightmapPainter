@@ -4,7 +4,7 @@ import type { App } from './app';
 import { resample, type Terrain } from './core/terrain';
 import { encodeOBJ, encodePNG16, encodePNG8, encodeRaw16, encodeRaw32, normalMap, zipStore } from './io/formats';
 
-export type OutputId = 'png16' | 'r16' | 'raw' | 'r32' | 'obj' | 'normal' | 'slope' | 'albedo' | 'splat' | 'weights' | 'index' | 'houdini' | 'info';
+export type OutputId = 'png16' | 'r16' | 'raw' | 'r32' | 'obj' | 'normal' | 'slope' | 'albedo' | 'satellite' | 'splat' | 'weights' | 'index' | 'houdini' | 'info';
 
 export interface OutputDef { id: OutputId; label: string; file: (b: string) => string; group: 'Height' | 'Mesh & maps' | 'Surface'; tip: string; surface?: boolean }
 
@@ -18,6 +18,7 @@ export const OUTPUTS: OutputDef[] = [
   { id: 'slope', label: 'Slope mask', file: b => `${b}_slope.png`, group: 'Mesh & maps', tip: '8-bit grey, 0 = flat, 255 = 90°' },
   { id: 'info', label: 'Import settings (.txt)', file: b => `${b}_import_settings.txt`, group: 'Mesh & maps', tip: 'Scale values to type into Unreal / Unity' },
   { id: 'albedo', label: 'Albedo', file: b => `${b}_Albedo.png`, group: 'Surface', tip: '8-bit sRGB colour', surface: true },
+  { id: 'satellite', label: 'Satellite image', file: b => `${b}_Satellite.png`, group: 'Surface', tip: 'Lit with the current sun, shadows and sky light, like an orbital photo (8-bit sRGB)', surface: true },
   { id: 'splat', label: 'Splat RGB', file: b => `${b}_Splat.png`, group: 'Surface', tip: 'R silt, G debris, B flow – import with sRGB off', surface: true },
   { id: 'weights', label: 'Weightmaps ×3', file: b => `${b}_Weight_*.png`, group: 'Surface', tip: 'Silt, debris, bedrock; greyscale, sum to 1', surface: true },
   { id: 'index', label: 'Index map', file: b => `${b}_Index.png`, group: 'Surface', tip: 'Layer index / 4, nearest filtering, sRGB off', surface: true },
@@ -116,6 +117,7 @@ export async function runExport(app: App, cfg: ExportConfig): Promise<string[]> 
       }
       case 'info': await write(def.file(cfg.base), new Blob([importSettings(t, W, H)], { type: 'text/plain' })); break;
       case 'albedo': await write(`${cfg.base}_Albedo.png`, await surfacePNG(app, 1, 3)); break;
+      case 'satellite': await write(`${cfg.base}_Satellite.png`, await surfacePNG(app, 20, 3)); break;
       case 'splat': await write(`${cfg.base}_Splat.png`, await surfacePNG(app, 2, 3)); break;
       case 'index': await write(`${cfg.base}_Index.png`, await surfacePNG(app, 9, 1)); break;
       case 'weights':

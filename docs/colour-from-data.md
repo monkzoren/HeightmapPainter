@@ -53,6 +53,29 @@ medians close to the rock come from shadows and rock fragments.
 The remaining difference is mostly geometry: the 30 m DEM has none of the fins, slots and
 domes that give the real rock its texture. A sharper heightmap closes that gap.
 
+## Calibrating in the app
+
+Load a reference photo of the same ground as the heightmap (north up, same extent) with
+**Reference image…**, set the sun to the photo's sun, analyse the surface and press
+**Calibrate**. The app:
+
+1. Measures seven zones in the photo by distance to the rock outline, using brightness
+   bands that skip shadows:
+   - open sand, split into its redder and more orange halves;
+   - sand ramps;
+   - debris at the foot;
+   - rock in three brightness bands.
+2. Makes a first guess of each colour slot by undoing flat-ground lighting.
+3. Renders its own satellite view, measures the same zones and corrects each slot. The step
+   size comes from how strongly that zone responded to its slot on the previous pass. A
+   slot whose zone barely responds is left at its first guess instead of being pushed to an
+   extreme.
+
+On the Wadi Rum data it gets the sand and rock tops within ~6 % of the photo, starting from
+the Sahara colours. The darkest rock tones stay lighter than the photo's (~50 %). Those are
+shadows in slots and fins that the 30 m DEM does not have, so the app reports them
+separately instead of turning the colours black.
+
 ## Repeating it for another place
 
 `tools/colour-calibration/` has the scripts. Set up and fetch the data first:

@@ -1,0 +1,151 @@
+import { describe, it, expect } from 'vitest';
+import { Evaluator, Raster, checkGraph, RASTER, type Graph, type GNode, type Domain } from '../src/core/graph';
+import { OPS, stackGraph, runWhole } from '../src/core/ops';
+import { Terrain, type Blend } from '../src/core/terrain';
+import * as F from '../src/core/filters';
+import { mulberry } from '../src/core/noise';
+
+const W = 150, H = 110; // not a multiple of the tile size, so edge tiles are partial
+const D: Domain = { w: W, h: H, cell: 2, range: 100 };
+const ctx: F.Ctx = { w: W, h: H, cell: 2, range: 100 };
+
+function noiseField(seed: number): Float32Array {
+  const r = mulberry(seed), a = new Float32Array(W * H);
+  for (let i = 0; i < a.length; i++) a[i] = r();
+  return F.boxBlur(a, W, H, 3, 2); // smooth enough to have slopes worth measuring
+}
+const node = (id: string, op: string, params: any, ...inputs: (string | null)[]): GNode => ({ id, op, params, in: inputs });
+const graph = (out: string, ...nodes: GNode[]): Graph => ({ out, nodes: Object.fromEntries(nodes.map(n => [n.id, n])) });
+const maxDiff = (a: Float32Array, b: Float32Array) => { let m = 0; for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i] - b[i])); return m; };
+const setup = (tile = 32) => {
+  const base = new Raster(noiseField(1), W, H, tile);
+  const rasters = new Map([['base', base]]);
+  return { base, rasters, ev: new Evaluator(D, OPS, rasters, { tile }) };
+};
+const src = node('src', RASTER, { key: 'base' });
+
+describe('evaluation core', () => {
+  it('gives the layer stack the same result as Terrain.composite', () => {
+    const t = new Terrain(W, H);
+    const modes: Blend[] = ['normal', 'add', 'max', 'min', 'add'];
+    modes.forEach((blend, k) => t.addLayer({ name: `L${k}`, blend, opacity: [1, 0.6, 0.8, 0.5, 1][k], data: noiseField(10 + k), visible: k !== 4 }));
+    t.composite();
+    const rasters = new Map(t.layers.map(l => [l.id, new Raster(l.data, W, H, 32)]));
+    const out = new Evaluator(D, OPS, rasters, { tile: 32 }).field(stackGraph(t.layers));
+    expect(maxDiff(out, t.comp)).toBe(0);
+    // an empty stack is flat zero
+    expect(new Evaluator(D, OPS, new Map(), { tile: 32 }).field(stackGraph([])).every(v => v === 0)).toBe(true);
+  });
+
+  it('evaluates every operator in tiles to what it gives on the whole field', () => {
+    const cases: [string, any][] = [
+      ['smooth', { radius: 3, keepDetail: 0.5 }], ['terrace', OPS.terrace.defaults], ['levels', { inLo: 0.2, inHi: 0.8, gamma: 1.7, outLo: 0.1, outHi: 0.9 }],
+      ['noise', { ...OPS.noise.defaults, slopeMask: 0.7 }], ['falloff', OPS.falloff.defaults], ['normalize', {}], ['invert', {}],
+      ['thermal', { talus: 20, iterations: 5, strength: 0.5 }],
+    ];
+    for (const [op, params] of cases) {
+      const { base, ev } = setup();
+      const tiled = ev.field(graph('n', src, node('n', op, params, 'src')));
+      const whole = runWhole(op, [base.data], ctx, params);
+      // running sums start in a different place in a tile, so allow rounding noise
+      expect(maxDiff(tiled, whole), op).toBeLessThan(1e-5);
+    }
+  });
+
+  it('returns any window, across tile borders', () => {
+    const { ev } = setup();
+    const g = graph('n', src, node('n', 'smooth', { radius: 2, keepDetail: 0 }, 'src'));
+    const whole = ev.field(g), win = { x0: 27, y0: 30, w: 70, h: 41 }, part = ev.field(g, 'n', win);
+    for (let y = 0; y < win.h; y++) for (let x = 0; x < win.w; x++) expect(part[y * win.w + x]).toBe(whole[(y + win.y0) * W + x + win.x0]);
+  });
+
+  it('re-runs only what a changed setting affects', () => {
+    const { ev } = setup();
+    const g = graph('lv', src, node('sm', 'smooth', { radius: 2, keepDetail: 0 }, 'src'), node('lv', 'levels', { ...OPS.levels.defaults }, 'sm'));
+    ev.field(g);
+    const tiles = ev.tilesX * ev.tilesY;
+    expect(ev.stats.runs).toEqual({ sm: tiles, lv: tiles });
+    ev.resetStats();
+    ev.field(g); // nothing changed: all from the cache
+    expect(ev.stats.runs).toEqual({});
+    g.nodes.lv = { ...g.nodes.lv, params: { ...g.nodes.lv.params, gamma: 2 } };
+    ev.field(g); // downstream setting: the smooth is reused
+    expect(ev.stats.runs).toEqual({ lv: tiles });
+    ev.resetStats();
+    g.nodes.sm = { ...g.nodes.sm, params: { radius: 3, keepDetail: 0 } };
+    ev.field(g); // upstream setting: both re-run
+    expect(ev.stats.runs).toEqual({ sm: tiles, lv: tiles });
+  });
+
+  it('re-runs only the tiles near a brush stroke', () => {
+    const { base, ev } = setup(32);
+    const g = graph('lv', src, node('sm', 'smooth', { radius: 2, keepDetail: 0 }, 'src'), node('lv', 'levels', { ...OPS.levels.defaults }, 'sm'));
+    const before = ev.field(g);
+    ev.resetStats();
+    // paint inside raster tile (1,1): the tiles that read from it are that one and its 8 neighbours
+    for (let y = 44; y < 52; y++) for (let x = 44; x < 52; x++) base.data[y * W + x] += 0.5;
+    base.touch(44, 44, 51, 51);
+    const after = ev.field(g);
+    expect(ev.tilesX * ev.tilesY).toBe(20);
+    expect(ev.stats.runs).toEqual({ sm: 9, lv: 9 });
+    expect(after[48 * W + 48]).not.toBe(before[48 * W + 48]);
+    expect(after[5 * W + 140]).toBe(before[5 * W + 140]);
+    expect(maxDiff(after, runWhole('smooth', [base.data], ctx, { radius: 2, keepDetail: 0 }))).toBeLessThan(1e-5);
+    // a point operator directly on the raster re-runs only the edited tile
+    const g2 = graph('lv', src, node('lv', 'levels', { ...OPS.levels.defaults }, 'src'));
+    ev.field(g2);
+    ev.resetStats();
+    base.data[40 * W + 40] += 0.5;
+    base.touch(40, 40, 40, 40);
+    ev.field(g2);
+    expect(ev.stats.runs).toEqual({ lv: 1 });
+  });
+
+  it('runs a whole-field operator once and shares it between tiles', () => {
+    const { base, ev } = setup();
+    const g = graph('lv', src, node('nm', 'normalize', {}, 'src'), node('lv', 'levels', { ...OPS.levels.defaults }, 'nm'));
+    ev.field(g);
+    expect(ev.stats.runs.nm).toBe(1);
+    ev.resetStats();
+    base.data[0] = 5; // a new highest point changes every texel
+    base.touch(0, 0, 0, 0);
+    const out = ev.field(g);
+    expect(ev.stats.runs).toEqual({ nm: 1, lv: ev.tilesX * ev.tilesY });
+    expect(Math.max(...out)).toBe(1);
+  });
+
+  it('evaluates a node that feeds two others once', () => {
+    const { ev } = setup();
+    const g = graph('mix', src, node('sm', 'smooth', { radius: 4, keepDetail: 0 }, 'src'), node('tr', 'terrace', OPS.terrace.defaults, 'sm'),
+      node('mix', 'blend', { mode: 'max', opacity: 1 }, 'sm', 'tr'));
+    ev.field(g);
+    expect(ev.stats.runs.sm).toBe(ev.tilesX * ev.tilesY);
+  });
+
+  it('generates a terrain as a source node', () => {
+    const ev = new Evaluator(D, OPS, new Map(), { tile: 64 });
+    const g = graph('f', node('gen', 'generate', { ...OPS.generate.defaults, seed: 7 }), node('f', 'falloff', OPS.falloff.defaults, 'gen'));
+    const out = ev.field(g);
+    expect(ev.stats.runs.gen).toBe(1);
+    expect(out[0]).toBeCloseTo(0, 5); // the falloff floors the corner
+    expect(Math.max(...out)).toBeGreaterThan(0.1);
+  });
+
+  it('stays inside its memory budget and still gives the right answer', () => {
+    const base = new Raster(noiseField(1), W, H, 32);
+    const ev = new Evaluator(D, OPS, new Map([['base', base]]), { tile: 32, budget: 20000 });
+    const g = graph('n', src, node('n', 'smooth', { radius: 2, keepDetail: 0 }, 'src'));
+    const out = ev.field(g);
+    expect(ev.cachedBytes).toBeLessThanOrEqual(20000);
+    expect(maxDiff(out, runWhole('smooth', [base.data], ctx, { radius: 2, keepDetail: 0 }))).toBeLessThan(1e-5);
+  });
+
+  it('refuses a graph it cannot evaluate', () => {
+    const { ev } = setup();
+    expect(() => ev.field(graph('a', node('a', 'levels', {}, 'b'), node('b', 'levels', {}, 'a')))).toThrow(/loop/);
+    expect(() => checkGraph(graph('a', node('a', 'nope', {})), OPS)).toThrow(/Unknown operator/);
+    expect(() => checkGraph(graph('a', node('a', 'levels', {}, 'gone')), OPS)).toThrow(/does not exist/);
+    const small = new Evaluator(D, OPS, new Map([['base', new Raster(new Float32Array(16), 4, 4)]]));
+    expect(() => small.field(graph('src', src))).toThrow(/4 × 4/);
+  });
+});

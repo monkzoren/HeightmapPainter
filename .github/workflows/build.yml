@@ -118,6 +118,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Package the Unreal plugin
+        run: cd unreal && zip -r ../dist/HeightmapPainterLink-plugin.zip HeightmapPainterLink README.md
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.v.outputs.version }}

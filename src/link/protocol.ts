@@ -4,12 +4,13 @@
 // The plugin serves on 127.0.0.1:<port>:
 //   GET  /hp/status                         JSON: engine, project, landscapes
 //   GET  /hp/heights?landscape=ID&y0=&y1=   rows y0..y1-1 of the landscape, uint16 little-endian
+//   GET  /hp/layer?landscape=ID&layer=NAME&y0=&y1=   rows of one paint layer's weights, uint8 (protocol 2)
 //   POST /hp/blob?id=&offset=&total=        one chunk of a large upload (kept until used)
 //   POST /hp/weights?landscape=ID           JSON body: paint-layer weights from uploaded blobs
 //   POST /hp/texture                        JSON body: texture asset from an uploaded RGBA blob
 
 export const DEFAULT_PORT = 30090;
-export const PROTOCOL = 1;
+export const PROTOCOL = 2;
 /** Largest single request or response body. */
 export const CHUNK = 4 * 1024 * 1024;
 
@@ -170,6 +171,66 @@ export function fitMap(map: MapRow[], layers: UeLayer[], guess: boolean): MapRow
     }
   }
   return out;
+}
+
+/** What a paint layer read from Unreal does in the app ('' = not read). */
+export type ReadUse = '' | 'silt' | 'debris' | 'flow' | 'rock' | 'ramp';
+/**
+ * How one Unreal paint layer is used. `lo`..`hi` (0..1) is the curve: weights at or below `lo`
+ * count as nothing, at or above `hi` as full. A ramp also has its two colours and an opacity.
+ */
+export interface ReadRule { use: ReadUse; lo: number; hi: number; from: string; to: string; opacity: number }
+export const DEFAULT_RULE: ReadRule = { use: '', lo: 0, hi: 1, from: '#6b4a2e', to: '#e8d9b0', opacity: 1 };
+
+/** The ways a read layer can drive the colour, named for the colour model. */
+export function readUses(model: Model): { id: ReadUse; label: string; tip: string }[] {
+  const d = model === 'desert';
+  return [
+    { id: 'silt', label: d ? 'Sand' : 'Silt (sediment)', tip: d ? 'Coloured as sand, also over rock' : 'Coloured as water-laid silt' },
+    { id: 'debris', label: 'Debris', tip: 'Coloured as debris / scree' },
+    { id: 'flow', label: d ? 'Wadi (water)' : 'Flow (water)', tip: d ? 'Coloured as a wadi floor' : 'Coloured as a runoff channel' },
+    { id: 'rock', label: d ? 'Rock' : 'Bare rock', tip: d ? 'Coloured as rock' : 'Bare rock: no silt, debris or flow from the simulation' },
+    { id: 'ramp', label: 'Colour ramp', tip: 'Its own gradient over the albedo: the first colour where the layer starts, the second where it is full' },
+  ];
+}
+
+const CHANNEL: Record<string, number> = { silt: 0, debris: 1, flow: 2, rock: 3 };
+
+/**
+ * Layers read from Unreal → what the surface shader takes: `paint` in the channels of the
+ * surface paint (silt, debris, flow, bare rock; the strongest layer wins per channel), and
+ * `colour`, the ramps blended in order (sRGB, premultiplied alpha).
+ */
+export function composeRead(layers: { data: Uint8Array; rule: ReadRule }[], n: number): { paint: Uint8Array; colour: Uint8Array } {
+  const paint = new Uint8Array(n * 4), colour = new Uint8Array(n * 4), acc = new Float32Array(n * 4);
+  let ramps = false;
+  for (const { data, rule } of layers) {
+    if (!rule.use) continue;
+    // the curve, as a table over the 256 weights
+    const lut = new Float32Array(256), span = Math.max(1 / 255, rule.hi - rule.lo);
+    for (let v = 0; v < 256; v++) lut[v] = Math.min(1, Math.max(0, (v / 255 - rule.lo) / span));
+    if (rule.use !== 'ramp') {
+      const c = CHANNEL[rule.use];
+      for (let i = 0; i < n; i++) { const v = Math.round(lut[data[i]] * 255); if (v > paint[i * 4 + c]) paint[i * 4 + c] = v; }
+      continue;
+    }
+    ramps = true;
+    const a = hexRGB(rule.from), b = hexRGB(rule.to);
+    for (let i = 0; i < n; i++) {
+      const t = lut[data[i]], al = t * rule.opacity;
+      if (al <= 0) continue;
+      const j = i * 4, k = 1 - al;
+      for (let c = 0; c < 3; c++) acc[j + c] = acc[j + c] * k + (a[c] + (b[c] - a[c]) * t) * al;
+      acc[j + 3] = acc[j + 3] * k + al;
+    }
+  }
+  if (ramps) for (let i = 0; i < n * 4; i++) colour[i] = Math.round(acc[i] * 255);
+  return { paint, colour };
+}
+
+function hexRGB(hex: string): [number, number, number] {
+  const v = parseInt(/^#[0-9a-f]{6}$/i.test(hex) ? hex.slice(1) : '808080', 16);
+  return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
 }
 
 /** Content-browser path for a texture we send: /Game/HeightmapPainter/T_<Landscape>_<Kind>. */

@@ -58,7 +58,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogHeightmapPainterLink, Log, All);
 
 namespace HeightmapPainterLink
 {
-	static constexpr int32 Protocol = 1;
+	static constexpr int32 Protocol = 2; // 2: GET /hp/layer
 	static constexpr int64 MaxBlobBytes = 1024ll * 1024 * 1024;
 	static constexpr int32 MaxBlobs = 32;
 
@@ -174,6 +174,19 @@ namespace HeightmapPainterLink
 		}
 		FLandscapeEditDataInterface Edit(Info);
 		Edit.GetHeightDataFast(X1, Y1, X2, Y2, Out, 0);
+	}
+
+	/** Reads one paint layer's final (merged) weights, 0..255. */
+	static void ReadWeights(ALandscape* Landscape, ULandscapeLayerInfoObject* Layer, int32 X1, int32 Y1, int32 X2, int32 Y2, uint8* Out)
+	{
+		ULandscapeInfo* Info = Landscape->GetLandscapeInfo();
+		TUniquePtr<FScopedSetLandscapeEditingLayer> Scope;
+		if (Landscape->HasLayersContent())
+		{
+			Scope = MakeUnique<FScopedSetLandscapeEditingLayer>(Landscape, FGuid());
+		}
+		FLandscapeEditDataInterface Edit(Info);
+		Edit.GetWeightDataFast(Layer, X1, Y1, X2, Y2, Out, 0);
 	}
 }
 
@@ -460,6 +473,39 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 		{
 			Body[i * 2] = uint8(Data[i] & 0xff);
 			Body[i * 2 + 1] = uint8(Data[i] >> 8);
+		}
+		return Bytes(MoveTemp(Body), TEXT("application/octet-stream"));
+	});
+
+	Bind(TEXT("/hp/layer"), EHttpServerRequestVerbs::VERB_GET, [this](const FHttpServerRequest& Request)
+	{
+		const FString* Id = Query(Request, TEXT("landscape"));
+		const FString* LayerName = Query(Request, TEXT("layer"));
+		ALandscape* Landscape = Id ? FindLandscape(*Id) : nullptr;
+		int32 MinX, MinY, MaxX, MaxY;
+		if (!Landscape || !Extent(Landscape, MinX, MinY, MaxX, MaxY))
+		{
+			return Text(TEXT("No such landscape in the open level"), EHttpServerResponseCodes::NotFound);
+		}
+		TArray<FName> Names;
+		TArray<ULandscapeLayerInfoObject*> Infos;
+		PaintLayers(Landscape->GetLandscapeInfo(), Names, Infos);
+		const int32 Index = LayerName ? Names.IndexOfByKey(FName(**LayerName)) : INDEX_NONE;
+		if (Index == INDEX_NONE)
+		{
+			return Text(TEXT("No such paint layer on the landscape"), EHttpServerResponseCodes::NotFound);
+		}
+		const int32 W = MaxX - MinX + 1, H = MaxY - MinY + 1;
+		int64 Y0 = 0, Y1 = 0;
+		if (!QueryInt(Request, TEXT("y0"), Y0) || !QueryInt(Request, TEXT("y1"), Y1) || Y0 < 0 || Y1 > H || Y1 <= Y0)
+		{
+			return Text(TEXT("Bad rows"), EHttpServerResponseCodes::BadRequest);
+		}
+		TArray<uint8> Body;
+		Body.SetNumZeroed(W * int32(Y1 - Y0));
+		if (Infos[Index]) // a layer without a layer info has never been painted: all zero
+		{
+			ReadWeights(Landscape, Infos[Index], MinX, MinY + int32(Y0), MaxX, MinY + int32(Y1) - 1, Body.GetData());
 		}
 		return Bytes(MoveTemp(Body), TEXT("application/octet-stream"));
 	});

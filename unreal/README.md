@@ -34,13 +34,19 @@ The link starts with the editor on `127.0.0.1:30090`. You can change the port or
 3. In Heightmap Painter, press **Unreal** in the top bar, then **Connect**.
 4. Choose the landscape and press **Pull heightmap**. It opens as a new project, linked to that landscape. Later pulls update it in place, and your paint and colours stay.
 5. Switch to **Surface** and let it analyse. Pick a look, calibrate, paint.
-6. Under **Paint layers**, each row sends one thing from the app to one Unreal paint layer. It starts with the three weights (Sand/Silt, Debris, Rock/Bedrock), matched to your layers by name. Change either side of a row, remove it, or press **Add a layer** for more. The app can send:
+6. Optional: under **Read paint layers**, use paint layers you already have in Unreal to colour the surface in the app. For each layer choose what it colours as:
+   - **Silt / Sand, Debris, Flow / Wadi (water), Rock:** the layer acts like surface paint of that kind, so the app colours it with its own model and it also shows up in the weights you send.
+   - **Colour ramp:** the layer gets its own gradient over the albedo, from the first colour where the layer starts to the second where it is full.
+   - **Curve from … to …** sets which weights count as nothing and as full, for a harder or softer edge.
+   - Layers are read when you choose a use, when you press **Read layers**, and with every pull. They are not saved in the project: they are read again from Unreal.
+   - A layer cannot be both read and sent back.
+7. Under **Send paint layers**, each row sends one thing from the app to one Unreal paint layer. It starts with the three weights (Sand/Silt, Debris, Rock/Bedrock), matched to your layers by name. Change either side of a row, remove it, or press **Add a layer** for more. The app can send:
    - **Weights:** the three blended weights. They add up to 1.
    - **Masks:** single masks such as Flow (runoff channels), or dune sand and wadi floors in the desert model. They overlap the weights, so use them for layers without weight blending.
    - **Colour layers:** the five colour slots of the index map, each as a hard-edged mask. The five add up to 1.
    - Tick **Set the other paint layers to 0** so all layers add up to 1.
    - Tick the textures you want.
-7. Press **Send to Unreal**, or tick **Live**.
+8. Press **Send to Unreal**, or tick **Live**.
 
 Each send is one undo step in Unreal. The landscape and the new textures are marked as modified; save them in Unreal to keep them.
 
@@ -55,6 +61,8 @@ Each send is one undo step in Unreal. The landscape and the new textures are mar
 ## Limitations
 
 - The app's terrain must have the same resolution as the landscape when you send. Pull from Unreal first; don't resize the terrain in the app.
+- Reading paint layers needs this version of the plugin (protocol 2). With an older plugin the app asks you to update it; everything else keeps working.
+- Live mode notices height edits in Unreal, not paint edits. After painting layers in Unreal, press **Read again**.
 - Heights only go from Unreal to the app. Sculpting you do on the app's Sculpt layer changes the weights, but not the landscape.
 - World Partition landscapes: only the loaded regions are read and written. Load the whole landscape first.
 - A landscape whose X and Y scales differ is read with the X scale.

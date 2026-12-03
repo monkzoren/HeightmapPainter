@@ -152,6 +152,7 @@ export class App {
     this.hist.clear();
     if (opts.surface) { this.S = opts.surface; this.r.surface = this.S; }
     this.surf.data = null; this.surf.stale = false;
+    this.link.dropRead();
     this.surf.P = opts.paint?.P ?? null; this.surf.W = opts.paint?.W ?? 0; this.surf.H = opts.paint?.H ?? 0; this.surf.paintDirty = false;
     this.r.setSurfaceData(null);
     if (this.surf.P) this.r.setPaint(this.surf.P, this.surf.W, this.surf.H);

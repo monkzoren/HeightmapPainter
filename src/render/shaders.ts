@@ -86,6 +86,11 @@ vec3 overlays(vec3 c, vec2 s, float h){
 // ---------------------------------------------------------------- surface (port)
 const SURFACE = `
 uniform sampler2D uA, uB, uP, uRef, uC, uD, uE;
+uniform sampler2D uQ, uO;      // read from Unreal: paint (same channels as uP), colour ramps (sRGB, premultiplied)
+// surface paint: what was painted here, or read from Unreal paint layers
+vec4 paintAt(vec2 uv){ return max(texture(uP, uv), texture(uQ, uv)); }
+// albedo with the colour ramps of the Unreal paint layers on top
+vec4 ramped(vec3 lin, vec2 uv){ vec4 O = texture(uO, uv); return vec4(toSRGB(max(lin, vec3(0.))) * (1. - O.a) + O.rgb, 1.); }
 uniform float uHasRef, uAspect, uHasSurface;
 uniform vec2 uWork;
 uniform float uWindStr;
@@ -127,7 +132,7 @@ float jointLines(vec2 m, float ang, float sp, float wdt, float seed, float px){
 }
 vec3 desert(vec2 uv, out vec4 w, out float idx){
   vec2 m = uv * vec2(uAspect, 1.) * uWorld;             // metres
-  vec4 A = texture(uA, uv), B = texture(uB, uv), D = texture(uD, uv), F = texture(uF, uv), P = texture(uP, uv);
+  vec4 A = texture(uA, uv), B = texture(uB, uv), D = texture(uD, uv), F = texture(uF, uv), P = paintAt(uv);
   float slope = A.g * 90.;
   float sd = F.a * 100.;                                  // metres to the rock outline, + inside
   float edgeN = fbm(m / 40. + 5.) - .5;
@@ -182,7 +187,7 @@ vec4 surface(vec2 uv, int sel){
   vec2 warp = (vec2(fbm(np), fbm(np + vec2(31.7, -12.3))) - .5) * uJitAmp * 14. / uWork;
   float grain = fbm(np * 3.1 + 5.);
   vec2 wuv = clamp(uv + warp, 0., 1.);
-  vec4 A = texture(uA, wuv), B = texture(uB, wuv), P = texture(uP, wuv);
+  vec4 A = texture(uA, wuv), B = texture(uB, wuv), P = paintAt(wuv);
   vec4 Cw = texture(uC, wuv);
   if (sel == 7) return texture(uB, uv);
   if (sel == 8) return texture(uC, uv);
@@ -196,7 +201,7 @@ vec4 surface(vec2 uv, int sel){
     if (sel == 5) return vec4(vec3(dw.a), 1.);
     if (sel == 9) return vec4(vec3(di / 4.), 1.);
     if (sel == 11) return vec4(toSRGB(di < .5 ? uC0 : di < 1.5 ? uC1 : di < 2.5 ? uC2 : di < 3.5 ? uC3 : uC4), 1.);
-    return vec4(toSRGB(max(dl, vec3(0.))), 1.);
+    return ramped(dl, uv);
   }
 
   float slope = A.g;
@@ -272,7 +277,7 @@ vec4 surface(vec2 uv, int sel){
   float fine = vnoise(sq * .5) * .6 + hash(floor(sq)) * .4;
   lin *= 1. + (fine - .5) * uSpeck * .22;
   lin *= 1. - uSpeck * .55 * step(.992, hash(floor(sq * .5) + 11.3)) * (.3 + .7 * steep + .7 * cor);
-  return vec4(toSRGB(max(lin, vec3(0.))), 1.);
+  return ramped(lin, wuv);
 }
 `;
 

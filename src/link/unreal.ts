@@ -9,8 +9,8 @@ import { isTauri } from '../platform';
 import { toast } from '../ui/dom';
 import {
   CHUNK, DEFAULT_PORT, heightsFromUnreal, normaliseWeights, query, rowsPerRequest, texturePath,
-  defaultMap, fitMap, indexMask, mapProblem, sources,
-  type MapRow, type UeLandscape, type UeStatus,
+  defaultMap, fitMap, indexMask, mapProblem, sources, composeRead, DEFAULT_RULE,
+  type MapRow, type ReadRule, type UeLandscape, type UeStatus,
 } from './protocol';
 
 export type TextureKind = 'albedo' | 'satellite' | 'weightsRGB';
@@ -24,6 +24,8 @@ interface Saved {
   port: number; landscape: string; clearOthers: boolean; textures: TextureKind[]; links: Record<string, string>;
   /** What goes to which paint layer, and the landscape the layer names were last guessed for. */
   map: MapRow[]; guessedFor: string;
+  /** How paint layers read from Unreal are used, by layer name. */
+  read: Record<string, ReadRule>;
   /** Before 0.4: the paint layers for the three weights. */
   mapping?: string[];
 }
@@ -52,7 +54,7 @@ async function makeTransport(getPort: () => number): Promise<Transport> {
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 export class UnrealLink {
-  cfg: Saved = load<Saved>('unreal', { port: DEFAULT_PORT, landscape: '', map: defaultMap(), guessedFor: '', clearOthers: true, textures: ['weightsRGB'], links: {} });
+  cfg: Saved = load<Saved>('unreal', { port: DEFAULT_PORT, landscape: '', map: defaultMap(), guessedFor: '', read: {}, clearOthers: true, textures: ['weightsRGB'], links: {} });
   status: UeStatus | null = null;
   error = '';
   busy = '';
@@ -74,6 +76,7 @@ export class UnrealLink {
     }
     delete c.mapping;
     c.guessedFor ??= '';
+    c.read ??= {};
   }
 
   save() { store('unreal', this.cfg); }
@@ -125,6 +128,7 @@ export class UnrealLink {
     const ls = this.landscape, app = this.app;
     if (!ls) return false;
     this.set('Reading landscape');
+    let pulled = false;
     try {
       const W = ls.width, H = ls.height, raw = new Uint16Array(W * H), step = rowsPerRequest(W);
       for (let y0 = 0; y0 < H; y0 += step) {
@@ -159,11 +163,78 @@ export class UnrealLink {
         app.newProject(nt);
       }
       this.pulledRev = ls.revision;
+      pulled = true;
       return true;
     } catch (e: any) {
       toast(`Could not read the landscape: ${e?.message ?? e}`, 'err');
       return false;
-    } finally { this.set(''); }
+    } finally {
+      this.set('');
+      // the paint layers come along with the heights
+      if (pulled && this.readLayers.length && this.status!.protocol >= 2) await this.readPaintLayers();
+    }
+  }
+
+  // ------------------------------------------------------------------ paint layers from Unreal
+  /** Weights read from the landscape's paint layers, at the landscape's resolution. */
+  private readData: { id: string; W: number; H: number; layers: Map<string, Uint8Array> } | null = null;
+
+  rule(layer: string): ReadRule { return this.cfg.read[layer] ?? DEFAULT_RULE; }
+  setRule(layer: string, patch: Partial<ReadRule>) { this.cfg.read[layer] = { ...this.rule(layer), ...patch }; this.save(); }
+  /** Layers of the chosen landscape that are read, in the landscape's order. */
+  get readLayers(): string[] { return (this.landscape?.layers ?? []).map(l => l.name).filter(n => this.rule(n).use); }
+  /** True if every layer that should be read has been. */
+  get readComplete(): boolean {
+    const ls = this.landscape, d = this.readData;
+    return !!ls && this.readLayers.every(n => d?.id === ls.id && d.layers.has(n));
+  }
+
+  /** Forgets what was read (the document changed). */
+  dropRead() {
+    if (!this.readData) return;
+    this.readData = null;
+    this.app.r.setImported(null);
+  }
+
+  /** Puts what was read on the surface, with the current rules. */
+  applyRead() {
+    const d = this.readData, app = this.app;
+    const used = d ? this.readLayers.filter(n => d.layers.has(n)).map(n => ({ data: d.layers.get(n)!, rule: this.rule(n) })) : [];
+    app.r.setImported(d && used.length ? { ...composeRead(used, d.W * d.H), W: d.W, H: d.H } : null);
+    app.editVersion++;
+    app.r.draw();
+    this.onChange();
+  }
+
+  /** Reads the weights of the layers that have a use; `all` re-reads the ones already read. */
+  async readPaintLayers(all = true): Promise<boolean> {
+    const ls = this.landscape, t = this.app.t;
+    if (!ls || !this.status) return false;
+    if (this.status.protocol < 2) { toast('Reading paint layers needs a newer Heightmap Painter Link plugin: update it in your Unreal project', 'err'); return false; }
+    if (!t || t.w !== ls.width || t.h !== ls.height) { toast('Pull the heightmap from this landscape first', 'err'); return false; }
+    if (!this.readData || this.readData.id !== ls.id || this.readData.W !== ls.width || this.readData.H !== ls.height) this.readData = { id: ls.id, W: ls.width, H: ls.height, layers: new Map() };
+    const d = this.readData, names = this.readLayers.filter(n => all || !d.layers.has(n));
+    for (const n of [...d.layers.keys()]) if (!this.rule(n).use) d.layers.delete(n);
+    if (!names.length) { this.applyRead(); return true; }
+    this.set('Reading paint layers');
+    try {
+      const W = ls.width, H = ls.height, step = Math.max(1, Math.floor(CHUNK / W));
+      for (let k = 0; k < names.length; k++) {
+        const out = new Uint8Array(W * H);
+        for (let y0 = 0; y0 < H; y0 += step) {
+          const y1 = Math.min(H, y0 + step);
+          this.app.progress(`Reading ${names[k]}`, (k + y0 / H) / names.length);
+          const b = await this.call('GET', `/hp/layer?${query({ landscape: ls.id, layer: names[k], y0, y1 })}`, undefined, 60);
+          if (b.byteLength !== (y1 - y0) * W) throw new Error('Unexpected weight data size');
+          out.set(new Uint8Array(b), y0 * W);
+        }
+        d.layers.set(names[k], out);
+      }
+      return true;
+    } catch (e: any) {
+      toast(`Could not read the paint layers: ${e?.message ?? e}`, 'err');
+      return false;
+    } finally { this.set(''); this.applyRead(); }
   }
 
   /** Why sending is not possible right now, or '' if it is. */
@@ -175,6 +246,8 @@ export class UnrealLink {
     if (!sd.data) return 'Run the surface analysis first';
     if (sd.stale) return 'The surface analysis is out of date: re-run it first';
     if (!this.cfg.map.some(r => r.layer) && !this.cfg.textures.length) return 'Map at least one paint layer or tick a texture';
+    const both = this.cfg.map.find(r => r.layer && this.rule(r.layer).use);
+    if (both) return `${both.layer} is both read from Unreal and sent back: choose one, or each send would feed the next`;
     return mapProblem(this.cfg.map, ls.layers, this.app.S.model);
   }
 

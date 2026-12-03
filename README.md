@@ -125,6 +125,8 @@ src/                     front end (TypeScript)
   core/history.ts        tile-based undo / redo
   core/generate.ts       terrain generators
   core/filters.ts        erosion and processes
+  core/graph.ts          evaluation core: operator graph, tiled and cached by content
+  core/ops.ts            the operators (blend, processes, generator); the layer stack as a graph
   core/surface.ts        surface (sediment & albedo) settings
   core/calibrate.ts      colour calibration from a reference photo
   workers/               terrain jobs, surface simulation

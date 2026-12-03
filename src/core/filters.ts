@@ -6,7 +6,14 @@ import { mulberry, fractal, smoothstep, type NoiseKind } from './noise';
 
 type Prog = (label: string, f: number) => void;
 
-export interface Ctx { w: number; h: number; /** metres per texel */ cell: number; /** metres for height 1 */ range: number }
+export interface Ctx {
+  w: number; h: number; /** metres per texel */ cell: number; /** metres for height 1 */ range: number;
+  /**
+   * Set when the array is a window of a larger field (tiled evaluation): the window's origin in
+   * the field and the field's size. Processes that depend on position use them.
+   */
+  ox?: number; oy?: number; fw?: number; fh?: number;
+}
 
 export function boxBlur(src: Float32Array, W: number, H: number, r: number, passes = 2): Float32Array {
   r = Math.max(1, Math.round(r));
@@ -93,7 +100,7 @@ export function invert(h: Float32Array): Float32Array {
 
 export interface NoiseP { scale: number; amount: number; detail: number; kind: NoiseKind; seed: number; slopeMask: number }
 export function addNoise(h: Float32Array, c: Ctx, p: NoiseP): Float32Array {
-  const out = new Float32Array(h.length), L = Math.max(c.w, c.h);
+  const out = new Float32Array(h.length), L = Math.max(c.fw ?? c.w, c.fh ?? c.h), ox = c.ox ?? 0, oy = c.oy ?? 0;
   const o = { octaves: Math.round(p.detail), lacunarity: 2.03, gain: 0.5, seed: p.seed, kind: p.kind };
   const k = c.range / c.cell;
   for (let y = 0; y < c.h; y++) for (let x = 0; x < c.w; x++) {
@@ -104,16 +111,16 @@ export function addNoise(h: Float32Array, c: Ctx, p: NoiseP): Float32Array {
       const s = Math.hypot(h[xr] - h[xl], h[yd] - h[yu]) * 0.5 * k;
       m = 1 - p.slopeMask + p.slopeMask * smoothstep(0.2, 0.9, s);
     }
-    out[i] = h[i] + (fractal((x / L) * p.scale, (y / L) * p.scale, o) - 0.5) * p.amount * m;
+    out[i] = h[i] + (fractal(((x + ox) / L) * p.scale, ((y + oy) / L) * p.scale, o) - 0.5) * p.amount * m;
   }
   return out;
 }
 
 export interface FalloffP { width: number; floor: number; roundness: number }
 export function edgeFalloff(h: Float32Array, c: Ctx, p: FalloffP): Float32Array {
-  const out = new Float32Array(h.length);
+  const out = new Float32Array(h.length), fw = c.fw ?? c.w, fh = c.fh ?? c.h, ox = c.ox ?? 0, oy = c.oy ?? 0;
   for (let y = 0; y < c.h; y++) for (let x = 0; x < c.w; x++) {
-    const dx = 1 - Math.abs((2 * x) / (c.w - 1) - 1), dy = 1 - Math.abs((2 * y) / (c.h - 1) - 1);
+    const dx = 1 - Math.abs((2 * (x + ox)) / (fw - 1) - 1), dy = 1 - Math.abs((2 * (y + oy)) / (fh - 1) - 1);
     // roundness blends a square border into a circular one
     const sq = Math.min(dx, dy), rd = 1 - Math.min(1, Math.hypot(1 - dx, 1 - dy));
     const d = sq + (rd - sq) * p.roundness;

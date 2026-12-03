@@ -1,7 +1,8 @@
 // Heavy terrain jobs off the UI thread: generators and whole-map processes.
 
 import { generate, type GenParams } from '../core/generate';
-import * as F from '../core/filters';
+import type * as F from '../core/filters';
+import { runWhole } from '../core/ops';
 
 export type FilterId = 'hydraulic' | 'thermal' | 'smooth' | 'terrace' | 'levels' | 'noise' | 'falloff' | 'invert' | 'normalize';
 
@@ -19,19 +20,7 @@ self.onmessage = (e: MessageEvent<{ jobId: number; job: TerrainJob }>) => {
     if (job.cmd === 'generate') {
       out = generate(job.w, job.h, job.params, f => prog('Generating terrain', f));
     } else {
-      const { data: h, ctx: c, params: p } = job;
-      switch (job.id) {
-        case 'hydraulic': out = F.hydraulic(h, c, p, prog); break;
-        case 'thermal': out = F.thermal(h, c, p, prog); break;
-        case 'smooth': out = F.smooth(h, c, p); break;
-        case 'terrace': out = F.terrace(h, c, p); break;
-        case 'levels': out = F.levels(h, c, p); break;
-        case 'noise': out = F.addNoise(h, c, p); break;
-        case 'falloff': out = F.edgeFalloff(h, c, p); break;
-        case 'invert': out = F.invert(h); break;
-        case 'normalize': out = F.normalize(h); break;
-        default: throw new Error('Unknown process');
-      }
+      out = runWhole(job.id, [job.data], job.ctx, job.params, prog);
     }
     post({ jobId, type: 'done', data: out }, [out.buffer]);
   } catch (err: any) {

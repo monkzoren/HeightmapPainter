@@ -38,7 +38,7 @@ export interface Platform {
   setLibraryDir(path: string, migrate: boolean): Promise<ProjectMeta[]>;
   pickFolder(): Promise<string | null>;
   revealPath(path: string): Promise<void>;
-  win: { minimize(): void; toggleMaximize(): void; close(): void; show(): void };
+  win: { minimize(): void; toggleMaximize(): void; close(): void; show(): void; startDragging(): void };
 }
 
 // ---------------------------------------------------------------- Tauri
@@ -102,6 +102,7 @@ async function tauriPlatform(): Promise<Platform> {
       toggleMaximize: () => void w.toggleMaximize(),
       close: () => void w.close(),
       show: () => { void w.show(); void w.setFocus(); },
+      startDragging: () => void w.startDragging(),
     },
   };
   return api;
@@ -212,7 +213,7 @@ async function browserPlatform(): Promise<Platform> {
     async setLibraryDir() { return api.listProjects(); },
     async pickFolder() { return null; },
     async revealPath() {},
-    win: { minimize() {}, toggleMaximize() {}, close() {}, show() {} },
+    win: { minimize() {}, toggleMaximize() {}, close() {}, show() {}, startDragging() {} },
   };
   return api;
 }

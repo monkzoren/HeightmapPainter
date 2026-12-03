@@ -641,6 +641,7 @@ export class App {
     document.body.classList.toggle('is-empty', empty);
     const ti = $<HTMLInputElement>('#doc-title');
     if (document.activeElement !== ti) ti.value = this.t?.title ?? '';
+    ti.size = Math.max(6, ti.value.length + 1); // only as wide as the name, so the bar beside it moves the window
     $$<HTMLButtonElement>('[data-needs-doc]').forEach(b => (b.disabled = empty));
   }
 
@@ -985,6 +986,7 @@ export class App {
     $('#surface-pill-btn').addEventListener('click', () => void this.analyzeSurface());
 
     const ti = $<HTMLInputElement>('#doc-title');
+    ti.addEventListener('input', () => { ti.size = Math.max(6, ti.value.length + 1); });
     ti.addEventListener('change', () => {
       if (!this.t) return;
       this.t.title = ti.value.trim() || 'Untitled terrain';
@@ -1017,7 +1019,13 @@ export class App {
     $('#win-min').addEventListener('click', () => p.win.minimize());
     $('#win-max').addEventListener('click', () => p.win.toggleMaximize());
     $('#win-close').addEventListener('click', async () => { await this.flush(); p.win.close(); });
-    $('.topbar').addEventListener('dblclick', e => { if ((e.target as HTMLElement).hasAttribute('data-tauri-drag-region')) p.win.toggleMaximize(); });
+    // the whole top bar moves the window, except its controls (the window has no system title bar)
+    $('.topbar').addEventListener('mousedown', e => {
+      if (e.button !== 0 || (e.target as HTMLElement).closest('button, input, select, a')) return;
+      e.preventDefault();
+      (document.activeElement as HTMLElement | null)?.blur();
+      if (e.detail === 2) p.win.toggleMaximize(); else p.win.startDragging();
+    });
     window.addEventListener('blur', () => void this.flush());
     document.addEventListener('visibilitychange', () => { if (document.hidden) void this.flush(); });
     window.addEventListener('beforeunload', () => void this.flush());
@@ -1199,8 +1207,8 @@ function shell(app: App): string {
     `<button class="tb ${cls}" id="${id}" title="${tip}" ${attrs}>${icon(ic, 20)}<span>${label}</span></button>`;
   return `
   <div class="app">
-    <header class="topbar" data-tauri-drag-region>
-      <div class="brand" data-tauri-drag-region><span class="logo">${icon('mountain', 18)}</span><b>Heightmap Painter</b></div>
+    <header class="topbar">
+      <div class="brand"><span class="logo">${icon('mountain', 18)}</span><b>Heightmap Painter</b></div>
       <div class="group">
         <div class="split">
           ${tb('btn-new', 'plus', 'New', `New terrain (${MOD}+N)`, 'accent')}
@@ -1212,7 +1220,7 @@ function shell(app: App): string {
         <button class="tb icon-only" id="btn-undo" title="Undo (${MOD}+Z)">${icon('undo', 18)}</button>
         <button class="tb icon-only" id="btn-redo" title="Redo (${MOD}+Shift+Z)">${icon('redo', 18)}</button>
       </div>
-      <div class="title-wrap" data-tauri-drag-region>
+      <div class="title-wrap">
         <input id="doc-title" spellcheck="false" aria-label="Terrain name">
       </div>
       <div class="seg ws-seg" role="tablist" aria-label="Workspace">

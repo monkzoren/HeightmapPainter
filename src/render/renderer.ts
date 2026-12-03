@@ -77,13 +77,16 @@ export class Renderer {
   }
 
   // ------------------------------------------------------------------ setup
-  private program(vs: string, fs: string): Prog {
+  private program(name: string, vs: string, fs: string): Prog {
     const gl = this.gl;
     const sh = (type: number, src: string) => {
       const s = gl.createShader(type)!;
       gl.shaderSource(s, src.trim());
       gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || 'shader error');
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        const kind = type === gl.VERTEX_SHADER ? 'vertex' : 'fragment';
+        throw new Error(`${name} ${kind} shader: ${gl.getShaderInfoLog(s) || 'compile failed'}`);
+      }
       return s;
     };
     const p = gl.createProgram()!;
@@ -91,7 +94,12 @@ export class Renderer {
     gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
     gl.bindAttribLocation(p, 0, 'p');
     gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) || 'link error');
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      const gpu = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+      const why = gl.getProgramInfoLog(p) || (gl.isContextLost() ? 'the GPU context was lost' : 'link failed, no log');
+      throw new Error(`${name} program: ${why} (${gpu})`);
+    }
     const u: Record<string, WebGLUniformLocation> = {};
     const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
     for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i)!; u[info.name] = gl.getUniformLocation(p, info.name)!; }
@@ -100,11 +108,11 @@ export class Renderer {
 
   private init() {
     const gl = this.gl;
-    this.p2d = this.program(VS_FULL, FS_2D);
-    this.pBake = this.program(VS_FULL, FS_BAKE);
-    this.p3d = this.program(VS_3D, FS_3D);
-    this.pWater = this.program(VS_WATER, FS_WATER);
-    this.pSky = this.program(VS_FULL, FS_SKY);
+    this.p2d = this.program('2D', VS_FULL, FS_2D);
+    this.pBake = this.program('bake', VS_FULL, FS_BAKE);
+    this.p3d = this.program('3D', VS_3D, FS_3D);
+    this.pWater = this.program('water', VS_WATER, FS_WATER);
+    this.pSky = this.program('sky', VS_FULL, FS_SKY);
     this.vao2d = gl.createVertexArray()!;
     gl.bindVertexArray(this.vao2d);
     const vb = gl.createBuffer();

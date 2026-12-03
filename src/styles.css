@@ -690,7 +690,7 @@ details.sec:first-child { border-top: 0; }
 .layers-card:has(.shape-props) { max-height: 72%; }
 .layer-props { overflow-y: auto; min-height: 0; flex: 0 1 auto; }
 .node-editor {
-  position: fixed; left: 96px; bottom: 56px; z-index: 28; width: min(900px, calc(100vw - 440px)); height: min(460px, calc(100vh - 160px)); display: none; flex-direction: column;
+  position: fixed; left: 96px; bottom: 56px; z-index: 28; width: min(900px, calc(100vw - 440px)); height: min(330px, calc(100vh - 160px)); display: none; flex-direction: column;
   background: var(--panel); border: 1px solid var(--line-2); border-radius: 14px; box-shadow: var(--shadow); outline: 0; overflow: hidden;
 }
 .node-editor.show { display: flex; }

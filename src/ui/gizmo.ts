@@ -3,7 +3,8 @@
 // the 2D and the 3D view, because every point goes through the renderer's project() and pick().
 
 import type { App } from '../app';
-import type { Shape } from '../core/shapes';
+import type { ShapeGeo } from '../core/shapes';
+import { editShapeNode, selectedShapeNode } from './nodes';
 
 type Handle = 'move' | 'rx' | 'ry' | 'falloff' | 'a' | 'b';
 const TIP: Record<Handle, string> = {
@@ -12,7 +13,7 @@ const TIP: Record<Handle, string> = {
 };
 
 /** Unit vectors of the shape's own axes, in metres space. */
-function axes(s: Shape): [[number, number], [number, number]] {
+function axes(s: ShapeGeo): [[number, number], [number, number]] {
   if (s.kind === 'line') {
     const vx = s.x2 - s.x, vy = s.y2 - s.y, L = Math.hypot(vx, vy) || 1;
     return [[vx / L, vy / L], [-vy / L, vx / L]];
@@ -20,10 +21,10 @@ function axes(s: Shape): [[number, number], [number, number]] {
   const a = (s.rot * Math.PI) / 180;
   return [[Math.cos(a), Math.sin(a)], [-Math.sin(a), Math.cos(a)]];
 }
-const centre = (s: Shape): [number, number] => (s.kind === 'line' ? [(s.x + s.x2) / 2, (s.y + s.y2) / 2] : [s.x, s.y]);
+const centre = (s: ShapeGeo): [number, number] => (s.kind === 'line' ? [(s.x + s.x2) / 2, (s.y + s.y2) / 2] : [s.x, s.y]);
 
 /** Outline of the shape grown by `grow` metres, as points in metres. */
-function outline(s: Shape, grow: number): [number, number][] {
+function outline(s: ShapeGeo, grow: number): [number, number][] {
   const [ax, ay] = axes(s), pts: [number, number][] = [];
   const at = (cx: number, cy: number, u: number, v: number) => pts.push([cx + ax[0] * u + ay[0] * v, cy + ax[1] * u + ay[1] * v]);
   if (s.kind === 'line') {
@@ -48,7 +49,7 @@ function outline(s: Shape, grow: number): [number, number][] {
 }
 
 /** Where each handle sits, in metres. */
-function handles(s: Shape): [Handle, number, number][] {
+function handles(s: ShapeGeo): [Handle, number, number][] {
   const [ax, ay] = axes(s), [cx, cy] = centre(s), rx = Math.abs(s.rx), ry = Math.abs(s.ry);
   if (s.kind === 'line') return [
     ['move', cx, cy], ['a', s.x, s.y], ['b', s.x2, s.y2],
@@ -61,7 +62,7 @@ function handles(s: Shape): [Handle, number, number][] {
 }
 
 /** The shape after dragging a handle to (mx, my) metres. `s0` and (gx, gy) are the shape and pointer at the start. */
-function dragged(h: Handle, s0: Shape, gx: number, gy: number, mx: number, my: number, minSize: number): Shape {
+function dragged(h: Handle, s0: ShapeGeo, gx: number, gy: number, mx: number, my: number, minSize: number): ShapeGeo {
   const s = { ...s0 }, [ax, ay] = axes(s0), [cx, cy] = centre(s0), dx = mx - cx, dy = my - cy;
   switch (h) {
     case 'move': s.x += mx - gx; s.y += my - gy; s.x2 += mx - gx; s.y2 += my - gy; break;
@@ -81,12 +82,28 @@ function dragged(h: Handle, s0: Shape, gx: number, gy: number, mx: number, my: n
   return s;
 }
 
-/** Redraws the handles for the active layer, or hides them. */
+/** What the handles belong to: a shape layer, or the shape node selected in the node editor. */
+interface Target { geo: ShapeGeo; locked: boolean; edit(next: ShapeGeo): void; commit(label: string): void }
+function target(app: App): Target | null {
+  const t = app.t;
+  if (!t || app.ws !== 'sculpt') return null;
+  const sn = selectedShapeNode();
+  if (sn && t.layers.includes(sn.layer) && sn.layer.graph) {
+    const { layer, node } = sn, before = layer.graph!;
+    return { geo: node.params as ShapeGeo, locked: layer.locked, edit: next => editShapeNode(app, layer, node.id, next), commit: label => app.commitGraph(layer, before, label) };
+  }
+  const l = t.active;
+  if (!l?.shape || !l.visible) return null;
+  const before = l.shape;
+  return { geo: before, locked: l.locked, edit: next => app.editShape(l, { ...l.shape!, ...next }), commit: label => app.commitShape(l, before, label) };
+}
+
+/** Redraws the handles for the selected shape, or hides them. */
 export function updateGizmo(app: App) {
   const svg = document.getElementById('gizmo');
   if (!svg) return;
-  const t = app.t, l = t?.active, s = l?.shape;
-  if (!t || !l || !s || !l.visible || app.ws !== 'sculpt') { if (svg.childElementCount) svg.replaceChildren(); drawn = ''; return; }
+  const t = app.t, s = target(app)?.geo;
+  if (!t || !s) { if (svg.childElementCount) svg.replaceChildren(); drawn = ''; return; }
   const box = svg.getBoundingClientRect();
   const scr = (mx: number, my: number): [number, number] | null => {
     const p = app.r.project(mx / t.cell, my / t.cell);
@@ -115,26 +132,26 @@ export function bindGizmo(app: App) {
   app.r.onDraw = () => { prev(); queueMicrotask(() => updateGizmo(app)); };
   window.addEventListener('resize', () => updateGizmo(app));
   svg.addEventListener('pointerdown', e => {
-    const h = (e.target as SVGElement).dataset?.h as Handle | undefined, t = app.t, l = t?.active;
-    if (!h || !t || !l?.shape || e.button !== 0) return;
+    const h = (e.target as SVGElement).dataset?.h as Handle | undefined, t = app.t, tg = target(app);
+    if (!h || !t || !tg || e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
-    if (l.locked) return;
-    const before = l.shape, g = app.r.pick(e.clientX, e.clientY);
+    if (tg.locked) return;
+    const before = tg.geo, g = app.r.pick(e.clientX, e.clientY);
     if (!g) return;
     const gx = g[0] * t.cell, gy = g[1] * t.cell;
     svg.classList.add('dragging');
     const move = (ev: PointerEvent) => {
       const p = app.r.pick(ev.clientX, ev.clientY);
-      if (!p || !l.shape) return; // off the terrain (3D view)
-      app.editShape(l, dragged(h, before, gx, gy, p[0] * t.cell, p[1] * t.cell, t.cell));
+      if (!p) return; // off the terrain (3D view)
+      tg.edit(dragged(h, before, gx, gy, p[0] * t.cell, p[1] * t.cell, t.cell));
       updateGizmo(app);
     };
     const up = () => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       svg.classList.remove('dragging');
-      app.commitShape(l, before, h === 'move' ? 'Move shape' : 'Resize shape');
+      tg.commit(h === 'move' ? 'Move shape' : 'Resize shape');
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);

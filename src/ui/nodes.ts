@@ -3,7 +3,8 @@
 // disconnect it; the node marked Result is what the layer becomes.
 
 import type { App } from '../app';
-import type { Layer } from '../core/terrain';
+import type { Layer, Terrain } from '../core/terrain';
+import { PROFILES, geoOf, newShape, type ShapeGeo } from '../core/shapes';
 import { BLENDS } from '../core/terrain';
 import { PRESETS, defaultGen } from '../core/generate';
 import { BELOW, connect, liveNodes, nodeId, removeNode, type NodeGraph, type UNode } from '../core/nodegraph';
@@ -12,7 +13,15 @@ import { icon } from './icons';
 import { $, esc, makeMovable } from './dom';
 
 interface Slider { k: string; label: string; min: number; max: number; step: number; fmt?: (v: number) => string }
-interface NodeDef { label: string; group: string; tip: string; inputs: string[]; sliders: Slider[]; selects?: { k: string; label: string; options: [string, string][] }[]; defaults: Record<string, any> }
+interface NodeDef {
+  label: string; group: string; tip: string; inputs: string[]; sliders: Slider[]; selects?: { k: string; label: string; options: [string, string][] }[]; defaults: Record<string, any>;
+  /** Sliders whose range follows the terrain (sizes in metres). */
+  sized?: (t: Terrain) => Slider[];
+  /** A line under the settings. */
+  note?: string;
+}
+const slidersOf = (d: NodeDef, t: Terrain | null): Slider[] => (d.sized && t ? [...d.sized(t), ...d.sliders] : d.sliders);
+const metres = (v: number) => `${Math.abs(v) >= 100 ? Math.round(v) : v.toFixed(1)} m`;
 
 const f2 = (v: number) => v.toFixed(2), deg = (v: number) => `${v}°`;
 const proc = (id: string, group: string, tip: string, extra: Partial<NodeDef> = {}): NodeDef =>
@@ -39,6 +48,13 @@ export const NODE_DEFS: Record<string, NodeDef> = {
   hydraulic: proc('hydraulic', 'Erosion', 'Rain carves channels and fans. Worked out in the background; takes a few seconds.'),
   normalize: { label: 'Normalise', group: 'Change', tip: 'Stretches to the full height range', inputs: ['Height'], sliders: [], defaults: {} },
   invert: { label: 'Invert', group: 'Change', tip: 'Turns hills into hollows', inputs: ['Height'], sliders: [], defaults: {} },
+  shape: {
+    label: 'Shape', group: 'Masks', tip: '1 inside a shape you place on the terrain, fading to 0 across its falloff', inputs: [], defaults: {},
+    note: 'Select this node to move and size it on the terrain.',
+    selects: [{ k: 'kind', label: 'Shape', options: [['ellipse', 'Ellipse'], ['rect', 'Rectangle'], ['line', 'Line']] }, { k: 'profile', label: 'Fade', options: PROFILES.map(p => [p.id, p.label]) }],
+    sized: t => [{ k: 'falloff', label: 'Falloff', min: 0, max: t.worldSize / 2, step: t.cell / 2, fmt: metres }, { k: 'roughScale', label: 'Grain', min: t.cell * 2, max: t.worldSize / 4, step: t.cell, fmt: metres }],
+    sliders: [{ k: 'rough', label: 'Rough', min: 0, max: 1, step: 0.01, fmt: f2 }, { k: 'seed', label: 'Seed', min: 1, max: 99, step: 1 }],
+  },
   slopemask: { label: 'Slope mask', group: 'Masks', tip: '1 where the ground is steep, 0 where it is flat', inputs: ['Height'], defaults: { lo: 10, hi: 30 },
     sliders: [{ k: 'lo', label: 'From', min: 0, max: 80, step: 1, fmt: deg }, { k: 'hi', label: 'To', min: 1, max: 89, step: 1, fmt: deg }] },
   heightmask: { label: 'Height mask', group: 'Masks', tip: '1 where the ground is high, 0 where it is low', inputs: ['Height'], defaults: { lo: 0.3, hi: 0.6 },
@@ -58,6 +74,20 @@ const wire = (a: [number, number], b: [number, number]) => { const d = Math.max(
 let open: { layer: Layer; shown: NodeGraph | null; sel: string | null } | null = null;
 
 export function nodeEditorOpen() { return !!open; }
+
+/** The shape node selected in the editor, if any: its handles are shown on the terrain. */
+export function selectedShapeNode(): { layer: Layer; node: UNode } | null {
+  const n = open?.sel ? open.layer.graph?.nodes.find(x => x.id === open!.sel) : undefined;
+  return open && n?.op === 'shape' ? { layer: open.layer, node: n } : null;
+}
+
+/** Moves or resizes a shape node from its handles on the terrain. Finish with app.commitGraph. */
+export function editShapeNode(app: App, layer: Layer, id: string, geo: ShapeGeo) {
+  if (!layer.graph) return;
+  const next = { ...layer.graph, nodes: layer.graph.nodes.map(n => (n.id === id ? { ...n, params: { ...geo } } : n)) };
+  if (open?.layer === layer) open.shown = next; // nothing in the editor shows the position: no redraw
+  app.editGraph(layer, next);
+}
 export function closeNodeEditor() { open = null; const el = document.getElementById('node-editor'); if (el) { el.classList.remove('show'); el.innerHTML = ''; } }
 
 /** Opens the editor for a node graph layer. */
@@ -95,14 +125,14 @@ function render(app: App) {
       <button class="mini" data-act="close" title="Close">${icon('close', 14)}</button></header>
     <div class="ne-scroll"><div class="ne-canvas" style="width:${W}px;height:${H}px">
       <svg class="ne-wires" width="${W}" height="${H}">${g.nodes.flatMap(n => n.in.map((src, k) => { const s = src ? byId.get(src) : null; return s ? `<path class="${live.has(n.id) ? '' : 'idle'}" d="${wire(outPort(s), inPort(n, k))}"/>` : ''; })).join('')}<path class="temp" d=""/></svg>
-      ${g.nodes.map(n => nodeHtml(n, g, live.has(n.id), st.sel === n.id)).join('')}
+      ${g.nodes.map(n => nodeHtml(n, g, live.has(n.id), st.sel === n.id, app.t)).join('')}
     </div></div>`;
   const nb = el.querySelector<HTMLElement>('.ne-scroll')!;
   nb.scrollLeft = sx; nb.scrollTop = sy;
   void app;
 }
 
-function nodeHtml(n: UNode, g: NodeGraph, live: boolean, sel: boolean): string {
+function nodeHtml(n: UNode, g: NodeGraph, live: boolean, sel: boolean, t: Terrain | null): string {
   const d = NODE_DEFS[n.op];
   if (!d) return `<div class="ne-node unknown" data-n="${n.id}" style="left:${n.x}px;top:${n.y}px;width:${NW}px"><div class="ne-head"><b>${esc(n.op)}</b></div><p class="muted small">This version does not know this node.</p></div>`;
   const result = g.out === n.id;
@@ -112,7 +142,8 @@ function nodeHtml(n: UNode, g: NodeGraph, live: boolean, sel: boolean): string {
       <i class="ne-port out" data-out="${n.id}" title="Drag to an input to connect"></i></div>
     ${d.inputs.map((name, k) => `<div class="ne-in"><i class="ne-port in${n.in[k] ? ' on' : ''}" data-in="${n.id}" data-port="${k}" title="${n.in[k] ? 'Click to disconnect' : 'Drop a connection here'}"></i>${name}</div>`).join('')}
     ${(d.selects ?? []).map(s => `<label class="ne-row"><span>${s.label}</span><select data-nk="${s.k}">${s.options.map(([v, l]) => `<option value="${v}" ${String(n.params[s.k]) === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`).join('')}
-    ${d.sliders.map(s => { const v = Number(n.params[s.k] ?? d.defaults[s.k]); return `<label class="ne-row"><span>${s.label}</span><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${v}" data-nk="${s.k}"><output>${(s.fmt ?? String)(v)}</output></label>`; }).join('')}
+    ${slidersOf(d, t).map(s => { const v = Number(n.params[s.k] ?? d.defaults[s.k]); return `<label class="ne-row"><span>${s.label}</span><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${v}" data-nk="${s.k}"><output>${(s.fmt ?? String)(v)}</output></label>`; }).join('')}
+    ${d.note ? `<p class="muted small">${d.note}</p>` : ''}
   </div>`;
 }
 
@@ -139,7 +170,9 @@ function bind(app: App, el: HTMLElement) {
     if (tg.classList.contains('ne-add') && tg.value) {
       const before = graph(), def = NODE_DEFS[tg.value], k = before.nodes.length;
       const sc = el.querySelector('.ne-scroll')!;
-      const n: UNode = { id: nodeId(), op: tg.value, params: { ...def.defaults }, in: def.inputs.map(() => null), x: sc.scrollLeft + 40 + (k % 5) * 24, y: sc.scrollTop + 30 + (k % 5) * 24 };
+      // a shape starts in the middle of the terrain, at a size that suits it
+      const t = app.t!, params = tg.value === 'shape' ? { ...geoOf(newShape('plateau', (t.w - 1) * t.cell, (t.h - 1) * t.cell)) } : { ...def.defaults };
+      const n: UNode = { id: nodeId(), op: tg.value, params, in: def.inputs.map(() => null), x: sc.scrollLeft + 40 + (k % 5) * 24, y: sc.scrollTop + 30 + (k % 5) * 24 };
       open.sel = n.id;
       app.editGraph(open.layer, { ...before, nodes: [...before.nodes, n], out: before.out });
       commit(before, `Add node: ${def.label}`);
@@ -160,7 +193,7 @@ function bind(app: App, el: HTMLElement) {
     if (!open) return;
     const tg = e.target as HTMLInputElement, id = (tg.closest('[data-n]') as HTMLElement | null)?.dataset.n, k = tg.dataset.nk;
     if (!id || !k || tg.type !== 'range') return;
-    const before = graph(), n = node(id)!, d = NODE_DEFS[n.op]?.sliders.find(s => s.k === k);
+    const before = graph(), n = node(id)!, def = NODE_DEFS[n.op], d = def ? slidersOf(def, app.t).find(s => s.k === k) : undefined;
     sliderStart ??= before;
     const next = { ...before, nodes: before.nodes.map(x => (x.id === id ? { ...x, params: { ...x.params, [k]: Number(tg.value) } } : x)) };
     open.shown = next; // the slider under the pointer stays: no redraw
@@ -200,8 +233,13 @@ function bind(app: App, el: HTMLElement) {
       return;
     }
     const box = tg.closest('.ne-node') as HTMLElement | null;
-    if (!box) { if (tg.closest('.ne-canvas') && open.sel) { open.sel = null; open.shown = null; syncNodeEditor(app); } return; }
-    if (open.sel !== box.dataset.n) { open.sel = box.dataset.n!; el.querySelectorAll('.ne-node').forEach(x => x.classList.toggle('sel', x === box)); el.querySelector<HTMLButtonElement>('[data-act=del]')!.disabled = false; }
+    if (!box) { if (tg.closest('.ne-canvas') && open.sel) { open.sel = null; open.shown = null; syncNodeEditor(app); app.r.draw(); } return; }
+    if (open.sel !== box.dataset.n) {
+      open.sel = box.dataset.n!;
+      el.querySelectorAll('.ne-node').forEach(x => x.classList.toggle('sel', x === box));
+      el.querySelector<HTMLButtonElement>('[data-act=del]')!.disabled = false;
+      app.r.draw(); // a selected shape node shows its handles on the terrain
+    }
     if (!tg.closest('.ne-head') || tg.closest('button')) return;
     // drag a node by its header; the wires follow when it is dropped
     e.preventDefault();

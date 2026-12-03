@@ -11,7 +11,7 @@ import { icon } from './icons';
 import { $, $$, esc, toast } from './dom';
 
 // ---------------------------------------------------------------- modal plumbing
-function modal(html: string, cls = ''): { el: HTMLElement; close: () => void; onClose: (f: () => void) => void } {
+export function modal(html: string, cls = ''): { el: HTMLElement; close: () => void; onClose: (f: () => void) => void } {
   const host = $('#modal');
   host.innerHTML = `<div class="modal ${cls}" role="dialog">${html}</div>`;
   host.classList.add('open');

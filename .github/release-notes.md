@@ -1,11 +1,16 @@
-Heightmap Painter 0.2.0
+Heightmap Painter 0.3.0
 
 ## Downloads
 - **Windows:** `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer. Uses the WebView2 runtime that ships with Windows 10/11.
 - **macOS:** `.dmg`
 - **Linux:** `.deb` or `.AppImage`
+- **Unreal Engine 5.2 plugin:** `HeightmapPainterLink-plugin.zip` (source; unzip into your project's `Plugins` folder, see [unreal/README.md](https://github.com/monkzoren/HeightmapPainter/blob/main/unreal/README.md))
 
 Builds are not code-signed yet: on Windows choose **More info → Run anyway** at the SmartScreen prompt; on macOS right-click → Open.
+
+## New in 0.3.0
+- **Unreal live link:** a small editor plugin for Unreal Engine 5.2. Press **Unreal** in the top bar to pull a landscape's heights straight from the open level, paint the surface here, and send it back as paint-layer weights (mapped to your layers, summing to 1) and/or textures (weights RGB, albedo, satellite) under `/Game/HeightmapPainter/`. **Live** re-reads the landscape whenever you sculpt it in Unreal and re-sends whenever you change the paint here.
+- The plugin was written against the 5.2 API but has not been compiled in an engine yet; the app side is tested against a mock of the plugin. Please report build errors as an issue.
 
 ## New in 0.2.0
 - **Calibrate from a reference photo:** load a satellite or aerial photo of the same area (north up, same extent), set the sun to match it, press **Calibrate**. The app measures open sand, sand ramps, debris and rock in the photo, then renders its own satellite view and corrects the colours until they match (typically within a few percent for sand and rock).

@@ -1,0 +1,84 @@
+// The Unreal Engine live-link dialog.
+
+import type { App } from '../app';
+import { modal } from './dialogs';
+import { icon } from './icons';
+import { esc } from './dom';
+import { TEXTURES, type TextureKind } from '../link/unreal';
+import { weightNames } from '../link/protocol';
+
+export function openUnreal(app: App) {
+  const L = app.link;
+  const m = modal('<div id="ue-body"></div>', 'ue');
+  const body = m.el.querySelector<HTMLElement>('#ue-body')!;
+
+  const render = () => {
+    const s = L.status, ls = L.landscape, busy = !!L.busy;
+    const names = weightNames(app.S.model);
+    const block = s ? L.sendBlocker() : '';
+    const layerOpts = (sel: string) => `<option value="">Don't send</option>` + (ls?.layers ?? []).map(l =>
+      `<option value="${esc(l.name)}" ${l.name === sel ? 'selected' : ''} ${l.hasInfo ? '' : 'disabled'}>${esc(l.name)}${l.hasInfo ? '' : ' (no layer info)'}</option>`).join('');
+    const missingInfo = ls?.layers.filter(l => !l.hasInfo).length ?? 0;
+    body.innerHTML = `
+      <header><h2>${icon('cube', 18)} Unreal Engine</h2><button class="icon-btn" data-act="close">${icon('close')}</button></header>
+      <div class="ue-row">
+        <label class="kv"><span>Port</span><input type="number" id="ue-port" min="1024" max="65535" value="${L.cfg.port}"></label>
+        <button class="pill-btn${s ? '' : ' primary'}" data-act="connect" ${busy ? 'disabled' : ''}>${s ? 'Refresh' : 'Connect'}</button>
+        <span class="ue-state ${s ? 'ok' : L.error ? 'err' : ''}">${s ? `Connected · ${esc(s.project)} · UE ${esc(s.engine)}` : L.error ? esc(L.error) : 'Not connected'}</span>
+      </div>
+      ${!s ? `<p class="note">Enable the <b>Heightmap Painter Link</b> plugin in the Unreal Editor (it starts with the editor on port ${L.cfg.port}), open the level with your landscape, then press Connect.</p>` : !s.landscapes.length ? `<p class="warn">${icon('info', 14)} No landscape in the open level.</p>` : `
+      <section class="ue-sec">
+        <h4>1 · Heightmap</h4>
+        <label class="kv"><span>Landscape</span><select id="ue-ls">${s.landscapes.map(l => `<option value="${esc(l.id)}" ${l.id === ls?.id ? 'selected' : ''}>${esc(l.label)}</option>`).join('')}</select></label>
+        ${ls ? `<p class="status">${ls.width} × ${ls.height} · ${(ls.scale.x / 100).toFixed(2)} m per vertex · ${(((Math.max(ls.width, ls.height) - 1) * ls.scale.x) / 100000).toFixed(2)} km${ls.scale.x !== ls.scale.y ? ' · <b class="warn-t">X and Y scale differ; the app uses X</b>' : ''}</p>` : ''}
+        <button class="pill-btn" data-act="pull" ${busy || !ls ? 'disabled' : ''}>${icon('import', 14)} ${L.linkedId === ls?.id ? 'Update from Unreal' : 'Pull heightmap'}</button>
+        <span class="muted small">${L.linkedId === ls?.id ? 'This project is linked to this landscape.' : 'Opens it as a new project.'}</span>
+      </section>
+      <section class="ue-sec">
+        <h4>2 · Paint layers</h4>
+        ${names.map((n, k) => `<label class="kv"><span>${n}</span><select data-map="${k}">${layerOpts(L.cfg.mapping[k] ?? '')}</select></label>`).join('')}
+        ${missingInfo ? `<p class="note">Layers marked "no layer info" need a layer info asset first: in Landscape mode → Paint, press + next to the layer.</p>` : ''}
+        <label class="check"><input type="checkbox" id="ue-clear" ${L.cfg.clearOthers ? 'checked' : ''}> Set the other paint layers to 0 (so the weights add up)</label>
+        <h4>Textures <span class="muted small">→ /Game/HeightmapPainter/</span></h4>
+        <div class="ue-tex">${TEXTURES.map(tx => `<label class="check" title="${esc(tx.tip)}"><input type="checkbox" data-tex="${tx.id}" ${L.cfg.textures.includes(tx.id) ? 'checked' : ''}> ${tx.label}</label>`).join('')}</div>
+      </section>
+      <section class="ue-sec">
+        <h4>3 · Send</h4>
+        ${block ? `<p class="note">${esc(block)}</p>` : ''}
+        <div class="row">
+          <button class="primary" data-act="push" ${busy || block ? 'disabled' : ''}>${icon('export', 15)} Send to Unreal</button>
+          <label class="check ue-live" title="Re-read the landscape whenever it is edited in Unreal (then re-analyse), and re-send whenever you change the surface here"><input type="checkbox" id="ue-live" ${L.live ? 'checked' : ''} ${ls ? '' : 'disabled'}> Live</label>
+        </div>
+        <p class="muted small">Each send is one undo step in Unreal. Save the level and the new textures there to keep them.</p>
+      </section>`}
+      ${L.busy ? `<p class="status">${esc(L.busy)}…</p>` : ''}`;
+    body.querySelectorAll('[data-act=close]').forEach(b => b.addEventListener('click', m.close));
+  };
+
+  body.addEventListener('click', e => {
+    const a = (e.target as HTMLElement).closest('[data-act]') as HTMLElement | null;
+    switch (a?.dataset.act) {
+      case 'connect': void L.connect(); break;
+      case 'pull': void L.pull(); break;
+      case 'push': void L.push(); break;
+    }
+  });
+  body.addEventListener('change', e => {
+    const el = e.target as HTMLInputElement;
+    if (el.id === 'ue-port') { const p = Math.round(Number(el.value)); if (p >= 1024 && p <= 65535) { L.cfg.port = p; L.status = null; } }
+    else if (el.id === 'ue-ls') { L.cfg.landscape = el.value; void L.connect(); }
+    else if (el.dataset.map !== undefined) L.cfg.mapping[Number(el.dataset.map)] = el.value;
+    else if (el.id === 'ue-clear') L.cfg.clearOthers = el.checked;
+    else if (el.dataset.tex) {
+      const id = el.dataset.tex as TextureKind;
+      L.cfg.textures = el.checked ? [...new Set([...L.cfg.textures, id])] : L.cfg.textures.filter(x => x !== id);
+    } else if (el.id === 'ue-live') { L.setLive(el.checked); return; }
+    L.save();
+    render();
+  });
+  const prev = L.onChange;
+  L.onChange = () => { prev(); render(); };
+  m.onClose(() => { L.onChange = prev; });
+  render();
+  if (!L.status) void L.connect(true);
+}

@@ -16,6 +16,7 @@ Built like [SnapNote](https://github.com/monkzoren/SnapNote): [Tauri 2](https://
 | **Surface** | The Desert Sediment & Albedo Painter, built in: droplet erosion, basin fill, flow accumulation and wind transport measured on your terrain drive albedo, splat, weightmaps and a layer index. All of its sliders, five layer colours + two mineral tints, reference-image colour matching and wipe compare, and paint-over brushes (silt, debris, flow, bare rock, erase). Looks save and load as JSON (old Sediment Painter settings files load too). The *Desert* colour model and the Wadi Rum look are calibrated on Sentinel-2 imagery over the Copernicus DEM ([how](docs/colour-from-data.md)), and **Calibrate** fits the colours to your own reference photo of the same area. |
 | **View** | 2D or 3D (orbit, pan, zoom). Display as shaded relief, raw height, elevation colours, slope, or the surface maps. Overlays: contour lines, water plane, clipped-height warning. Sun direction and height, 3D height exaggeration. Live readout of position, height in metres and slope. |
 | **Export** | Presets for **Unreal** (16-bit PNG or R16 + the exact X/Y/Z scale to type in), **Unity** (RAW, Windows or Mac byte order, 2ⁿ+1 sizes), **Houdini** (zip with 16-bit masks, simulation layers and a loader script), **Blender / generic** (PNG, OBJ mesh, normal map). Also R32 float in metres, slope mask, albedo, splat, weightmaps, index. Resample on export; pick a folder once and exports overwrite in place. <kbd>Ctrl+Shift+E</kbd> repeats the last export. |
+| **Unreal live link** | A small editor plugin for **Unreal Engine 5.2** ([unreal/](unreal/README.md)). Press **Unreal** in the top bar to pull a landscape's heights straight from the open level, paint the surface here, then send it back as **paint-layer weights** (mapped to your layers, summing to 1) and/or **textures** (weights RGB, albedo, satellite). **Live** re-reads the landscape whenever you sculpt it in Unreal and re-sends whenever you change the paint here. |
 | **Projects** | Autosaved to a library folder (Documents/Heightmap Painter by default). Put it in Google Drive, Dropbox or OneDrive to sync. Projects strip at the bottom edge, searchable gallery with <kbd>Ctrl+H</kbd>. Undo / redo for every stroke, process and layer change. |
 | **Clean by default** | Tool options appear in a small bar only for the active tool. The projects strip hides until you move to the bottom edge; the layers panel can be pinned or left to slide in. <kbd>Tab</kbd> toggles focus mode. |
 
@@ -102,6 +103,8 @@ tests/                   vitest unit tests
 ```
 
 ## Known limitations
+
+- The Unreal plugin was written against the 5.2 API but has not been compiled in an engine yet; the app side is tested against a mock of the plugin.
 
 - EXR and compressed / tiled TIFF can't be opened yet; save those as 16-bit PNG or uncompressed TIFF.
 - The surface simulation runs at up to 4096 px (2048 is a good default for big maps); its masks are upsampled to the terrain size on export.

@@ -1,6 +1,7 @@
 mod files;
 mod library;
 mod settings;
+mod unreal;
 
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
@@ -66,6 +67,7 @@ pub fn run() {
             files::pick_export_folder,
             files::write_file,
             files::reveal_path,
+            unreal::unreal_request,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Heightmap Painter");

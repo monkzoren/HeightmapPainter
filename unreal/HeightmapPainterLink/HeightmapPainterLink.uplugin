@@ -1,0 +1,22 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.3.0",
+	"FriendlyName": "Heightmap Painter Link",
+	"Description": "Live link with the Heightmap Painter desktop app: it reads landscape heights and writes paint-layer weights and textures back.",
+	"Category": "Editor",
+	"CreatedBy": "Heightmap Painter",
+	"CreatedByURL": "https://github.com/monkzoren/HeightmapPainter",
+	"DocsURL": "https://github.com/monkzoren/HeightmapPainter/blob/main/unreal/README.md",
+	"CanContainContent": false,
+	"IsBetaVersion": true,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "HeightmapPainterLink",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit",
+			"PlatformAllowList": [ "Win64", "Mac", "Linux" ]
+		}
+	]
+}

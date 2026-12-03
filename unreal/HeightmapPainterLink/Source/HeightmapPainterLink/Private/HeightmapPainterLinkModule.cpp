@@ -1,0 +1,685 @@
+// Heightmap Painter live link. Written against Unreal Engine 5.2.
+//
+// Requests are handled on the game thread (the HTTP server ticks there), so they can touch the
+// editor world directly. All requests must come from this machine, without a browser Origin and
+// with a loopback Host header, so web pages open in a browser cannot reach the editor.
+
+#include "HeightmapPainterLinkModule.h"
+#include "HeightmapPainterLinkSettings.h"
+
+#include "Runtime/Launch/Resources/Version.h"
+#include "Modules/ModuleManager.h"
+#include "Misc/App.h"
+#include "Misc/EngineVersion.h"
+#include "Misc/Crc.h"
+#include "Misc/PackageName.h"
+#include "HAL/PlatformTime.h"
+#include "UObject/UObjectGlobals.h"
+#include "UObject/Package.h"
+#include "EngineUtils.h"
+#include "Editor.h"
+#include "ScopedTransaction.h"
+#include "Engine/Texture2D.h"
+#include "AssetRegistry/AssetRegistryModule.h"
+#include "Framework/Notifications/NotificationManager.h"
+#include "Widgets/Notifications/SNotificationList.h"
+
+#include "Landscape.h"
+#include "LandscapeProxy.h"
+#include "LandscapeInfo.h"
+#include "LandscapeEdit.h"
+#include "LandscapeLayerInfoObject.h"
+
+#include "HttpServerModule.h"
+#include "IHttpRouter.h"
+#include "HttpPath.h"
+#include "HttpServerRequest.h"
+#include "HttpServerResponse.h"
+#include "HttpResultCallback.h"
+#include "IPAddress.h"
+
+#include "Dom/JsonObject.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonWriter.h"
+#include "Serialization/JsonSerializer.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
+
+#define LOCTEXT_NAMESPACE "HeightmapPainterLink"
+
+DEFINE_LOG_CATEGORY_STATIC(LogHeightmapPainterLink, Log, All);
+
+// 5.4 turned the route handler from a TFunction into a delegate.
+#if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 4)
+#define HP_HANDLER(Lambda) FHttpRequestHandler::CreateLambda(Lambda)
+#else
+#define HP_HANDLER(Lambda) FHttpRequestHandler(Lambda)
+#endif
+
+namespace HeightmapPainterLink
+{
+	static constexpr int32 Protocol = 1;
+	static constexpr int64 MaxBlobBytes = 1024ll * 1024 * 1024;
+	static constexpr int32 MaxBlobs = 32;
+
+	static TUniquePtr<FHttpServerResponse> Bytes(TArray<uint8>&& Body, const FString& Type, EHttpServerResponseCodes Code = EHttpServerResponseCodes::Ok)
+	{
+		TUniquePtr<FHttpServerResponse> Response = FHttpServerResponse::Create(MoveTemp(Body), Type);
+		Response->Code = Code;
+		return Response;
+	}
+
+	static TUniquePtr<FHttpServerResponse> Text(const FString& Message, EHttpServerResponseCodes Code)
+	{
+		FTCHARToUTF8 Utf8(*Message);
+		TArray<uint8> Body(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
+		return Bytes(MoveTemp(Body), TEXT("text/plain; charset=utf-8"), Code);
+	}
+
+	static TUniquePtr<FHttpServerResponse> Json(const TSharedRef<FJsonObject>& Object)
+	{
+		FString Out;
+		const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer = TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Out);
+		FJsonSerializer::Serialize(Object, Writer);
+		FTCHARToUTF8 Utf8(*Out);
+		TArray<uint8> Body(reinterpret_cast<const uint8*>(Utf8.Get()), Utf8.Length());
+		return Bytes(MoveTemp(Body), TEXT("application/json"));
+	}
+
+	static TSharedPtr<FJsonObject> ParseBody(const FHttpServerRequest& Request)
+	{
+		FUTF8ToTCHAR Conv(reinterpret_cast<const ANSICHAR*>(Request.Body.GetData()), Request.Body.Num());
+		const FString Str(Conv.Length(), Conv.Get());
+		TSharedPtr<FJsonObject> Object;
+		const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Str);
+		if (!FJsonSerializer::Deserialize(Reader, Object))
+		{
+			return nullptr;
+		}
+		return Object;
+	}
+
+	static const FString* Query(const FHttpServerRequest& Request, const TCHAR* Key)
+	{
+		return Request.QueryParams.Find(Key);
+	}
+
+	static bool QueryInt(const FHttpServerRequest& Request, const TCHAR* Key, int64& Out)
+	{
+		const FString* Value = Query(Request, Key);
+		if (!Value || Value->IsEmpty() || !Value->IsNumeric())
+		{
+			return false;
+		}
+		Out = FCString::Atoi64(**Value);
+		return true;
+	}
+
+	static bool ValidBlobId(const FString& Id)
+	{
+		if (Id.IsEmpty() || Id.Len() > 32)
+		{
+			return false;
+		}
+		for (const TCHAR C : Id)
+		{
+			if (!FChar::IsAlnum(C))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	static void Notify(const FText& Message, bool bError = false)
+	{
+		FNotificationInfo Info(Message);
+		Info.ExpireDuration = bError ? 6.f : 3.f;
+		Info.bUseSuccessFailIcons = true;
+		TSharedPtr<SNotificationItem> Item = FSlateNotificationManager::Get().AddNotification(Info);
+		if (Item.IsValid())
+		{
+			Item->SetCompletionState(bError ? SNotificationItem::CS_Fail : SNotificationItem::CS_Success);
+		}
+	}
+
+	static bool Extent(ALandscape* Landscape, int32& MinX, int32& MinY, int32& MaxX, int32& MaxY)
+	{
+		ULandscapeInfo* Info = Landscape ? Landscape->GetLandscapeInfo() : nullptr;
+		return Info && Info->GetLandscapeExtent(MinX, MinY, MaxX, MaxY);
+	}
+
+	/** Paint layers that can take weights (not the visibility layer). */
+	static void PaintLayers(ULandscapeInfo* Info, TArray<FName>& OutNames, TArray<ULandscapeLayerInfoObject*>& OutInfos)
+	{
+		for (const FLandscapeInfoLayerSettings& Layer : Info->Layers)
+		{
+			if (Layer.LayerInfoObj && Layer.LayerInfoObj == ALandscapeProxy::VisibilityLayer)
+			{
+				continue;
+			}
+			OutNames.Add(Layer.GetLayerName());
+			OutInfos.Add(Layer.LayerInfoObj);
+		}
+	}
+
+	/** Reads heights from the final (merged) heightmap, whatever edit layer is selected in Landscape mode. */
+	static void ReadHeights(ALandscape* Landscape, int32 X1, int32 Y1, int32 X2, int32 Y2, uint16* Out)
+	{
+		ULandscapeInfo* Info = Landscape->GetLandscapeInfo();
+		TUniquePtr<FScopedSetLandscapeEditingLayer> Scope;
+		if (Landscape->HasLayersContent())
+		{
+			Scope = MakeUnique<FScopedSetLandscapeEditingLayer>(Landscape, FGuid());
+		}
+		FLandscapeEditDataInterface Edit(Info);
+		Edit.GetHeightDataFast(X1, Y1, X2, Y2, Out, 0);
+	}
+}
+
+using namespace HeightmapPainterLink;
+
+// ------------------------------------------------------------------ lifecycle
+
+void FHeightmapPainterLinkModule::StartupModule()
+{
+	ModifiedHandle = FCoreUObjectDelegates::OnObjectModified.AddRaw(this, &FHeightmapPainterLinkModule::OnObjectModified);
+	ApplySettings();
+}
+
+void FHeightmapPainterLinkModule::ShutdownModule()
+{
+	FCoreUObjectDelegates::OnObjectModified.Remove(ModifiedHandle);
+	Stop();
+}
+
+void FHeightmapPainterLinkModule::ApplySettings()
+{
+	const UHeightmapPainterLinkSettings* Settings = GetDefault<UHeightmapPainterLinkSettings>();
+	if (!Settings->bEnabled)
+	{
+		Stop();
+		return;
+	}
+	if (Router.IsValid() && Port == Settings->Port)
+	{
+		return;
+	}
+	Stop();
+	Start(Settings->Port);
+}
+
+void FHeightmapPainterLinkModule::Stop()
+{
+	if (Router.IsValid())
+	{
+		for (const FHttpRouteHandle& Handle : Routes)
+		{
+			Router->UnbindRoute(Handle);
+		}
+	}
+	Routes.Reset();
+	Router.Reset();
+	Blobs.Reset();
+	Port = 0;
+}
+
+bool FHeightmapPainterLinkModule::IsAllowed(const FHttpServerRequest& Request, FString& OutWhy) const
+{
+	if (Request.PeerAddress.IsValid())
+	{
+		const FString Peer = Request.PeerAddress->ToString(false);
+		if (!(Peer.StartsWith(TEXT("127.")) || Peer == TEXT("::1") || Peer.StartsWith(TEXT("::ffff:127."))))
+		{
+			OutWhy = TEXT("Only this computer can use the live link");
+			return false;
+		}
+	}
+	for (const TPair<FString, TArray<FString>>& Header : Request.Headers)
+	{
+		if (Header.Key.Equals(TEXT("Origin"), ESearchCase::IgnoreCase))
+		{
+			OutWhy = TEXT("Browser requests are not accepted; use the Heightmap Painter desktop app");
+			return false;
+		}
+		if (Header.Key.Equals(TEXT("Host"), ESearchCase::IgnoreCase) && Header.Value.Num() > 0)
+		{
+			const FString Host = Header.Value[0];
+			const FString Suffix = FString::Printf(TEXT(":%d"), Port);
+			if (Host != TEXT("127.0.0.1") + Suffix && Host != TEXT("localhost") + Suffix && Host != TEXT("[::1]") + Suffix)
+			{
+				OutWhy = TEXT("Bad Host header");
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+void FHeightmapPainterLinkModule::OnObjectModified(UObject* Object)
+{
+	if (!Object || Tracks.Num() == 0)
+	{
+		return;
+	}
+	ALandscapeProxy* Proxy = Cast<ALandscapeProxy>(Object);
+	if (!Proxy)
+	{
+		Proxy = Object->GetTypedOuter<ALandscapeProxy>();
+	}
+	if (!Proxy)
+	{
+		return;
+	}
+	if (ALandscape* Landscape = Proxy->GetLandscapeActor())
+	{
+		if (FTrack* Track = Tracks.Find(Landscape->GetPathName()))
+		{
+			Track->LastTouched = FPlatformTime::Seconds();
+		}
+	}
+}
+
+TArray<ALandscape*> FHeightmapPainterLinkModule::Landscapes() const
+{
+	TArray<ALandscape*> Out;
+	UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+	if (!World)
+	{
+		return Out;
+	}
+	for (TActorIterator<ALandscape> It(World); It; ++It)
+	{
+		int32 MinX, MinY, MaxX, MaxY;
+		if (Extent(*It, MinX, MinY, MaxX, MaxY))
+		{
+			Out.Add(*It);
+		}
+	}
+	return Out;
+}
+
+ALandscape* FHeightmapPainterLinkModule::FindLandscape(const FString& Id) const
+{
+	for (ALandscape* Landscape : Landscapes())
+	{
+		if (Landscape->GetPathName() == Id)
+		{
+			return Landscape;
+		}
+	}
+	return nullptr;
+}
+
+uint32 FHeightmapPainterLinkModule::HashHeights(ALandscape* Landscape) const
+{
+	int32 MinX, MinY, MaxX, MaxY;
+	if (!Extent(Landscape, MinX, MinY, MaxX, MaxY))
+	{
+		return 0;
+	}
+	TArray<uint16> Data;
+	Data.SetNumZeroed((MaxX - MinX + 1) * (MaxY - MinY + 1));
+	ReadHeights(Landscape, MinX, MinY, MaxX, MaxY, Data.GetData());
+	return FCrc::MemCrc32(Data.GetData(), Data.Num() * sizeof(uint16));
+}
+
+// ------------------------------------------------------------------ routes
+
+void FHeightmapPainterLinkModule::Start(int32 InPort)
+{
+	// Listeners only bind once started; start them first so a busy port is reported here.
+	FHttpServerModule::Get().StartAllListeners();
+	Router = FHttpServerModule::Get().GetHttpRouter(InPort, /*bFailOnBindFailure*/ true);
+	if (!Router.IsValid())
+	{
+		UE_LOG(LogHeightmapPainterLink, Error, TEXT("Could not serve on port %d"), InPort);
+		Notify(FText::Format(LOCTEXT("PortFail", "Heightmap Painter Link could not use port {0}. Change it in Editor Preferences → Plugins."), InPort), true);
+		return;
+	}
+	Port = InPort;
+
+	// Wraps a handler with the access check and error handling.
+	auto Bind = [this](const TCHAR* Path, EHttpServerRequestVerbs Verbs, TFunction<TUniquePtr<FHttpServerResponse>(const FHttpServerRequest&)> Handler)
+	{
+		FHttpRouteHandle Handle = Router->BindRoute(FHttpPath(Path), Verbs, HP_HANDLER([this, Handler](const FHttpServerRequest& Request, const FHttpResultCallback& OnComplete)
+		{
+			FString Why;
+			if (!IsAllowed(Request, Why))
+			{
+				OnComplete(Text(Why, EHttpServerResponseCodes::Forbidden));
+				return true;
+			}
+			OnComplete(Handler(Request));
+			return true;
+		}));
+		if (Handle.IsValid())
+		{
+			Routes.Add(Handle);
+		}
+		else
+		{
+			UE_LOG(LogHeightmapPainterLink, Error, TEXT("Route %s is already in use on port %d"), Path, Port);
+		}
+	};
+
+	Bind(TEXT("/hp/status"), EHttpServerRequestVerbs::VERB_GET, [this](const FHttpServerRequest&)
+	{
+		const double Now = FPlatformTime::Seconds();
+		TArray<TSharedPtr<FJsonValue>> List;
+		for (ALandscape* Landscape : Landscapes())
+		{
+			ULandscapeInfo* Info = Landscape->GetLandscapeInfo();
+			int32 MinX, MinY, MaxX, MaxY;
+			Extent(Landscape, MinX, MinY, MaxX, MaxY);
+			const FString Id = Landscape->GetPathName();
+
+			// The revision moves only when the heights really change: re-hash after edits.
+			FTrack& Track = Tracks.FindOrAdd(Id);
+			if (!Track.bHashed || Now - Track.LastTouched < 5.0)
+			{
+				const uint32 Hash = HashHeights(Landscape);
+				if (Track.bHashed && Hash != Track.Hash)
+				{
+					Track.Revision++;
+				}
+				Track.Hash = Hash;
+				Track.bHashed = true;
+			}
+
+			const FVector Scale = Landscape->GetActorScale3D();
+			TSharedRef<FJsonObject> ScaleJson = MakeShared<FJsonObject>();
+			ScaleJson->SetNumberField(TEXT("x"), Scale.X);
+			ScaleJson->SetNumberField(TEXT("y"), Scale.Y);
+			ScaleJson->SetNumberField(TEXT("z"), Scale.Z);
+
+			TArray<FName> Names;
+			TArray<ULandscapeLayerInfoObject*> Infos;
+			PaintLayers(Info, Names, Infos);
+			TArray<TSharedPtr<FJsonValue>> Layers;
+			for (int32 i = 0; i < Names.Num(); i++)
+			{
+				TSharedRef<FJsonObject> L = MakeShared<FJsonObject>();
+				L->SetStringField(TEXT("name"), Names[i].ToString());
+				L->SetBoolField(TEXT("hasInfo"), Infos[i] != nullptr);
+				Layers.Add(MakeShared<FJsonValueObject>(L));
+			}
+			TArray<TSharedPtr<FJsonValue>> EditLayers;
+			for (int32 i = 0; Landscape->HasLayersContent() && i < Landscape->GetLayerCount(); i++)
+			{
+				EditLayers.Add(MakeShared<FJsonValueString>(Landscape->GetLayer(i)->Name.ToString()));
+			}
+
+			TSharedRef<FJsonObject> L = MakeShared<FJsonObject>();
+			L->SetStringField(TEXT("id"), Id);
+			L->SetStringField(TEXT("label"), Landscape->GetActorLabel());
+			L->SetNumberField(TEXT("width"), MaxX - MinX + 1);
+			L->SetNumberField(TEXT("height"), MaxY - MinY + 1);
+			L->SetObjectField(TEXT("scale"), ScaleJson);
+			L->SetNumberField(TEXT("locationZ"), Landscape->GetActorLocation().Z);
+			L->SetArrayField(TEXT("layers"), Layers);
+			L->SetArrayField(TEXT("editLayers"), EditLayers);
+			L->SetNumberField(TEXT("revision"), Track.Revision);
+			List.Add(MakeShared<FJsonValueObject>(L));
+		}
+		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetStringField(TEXT("plugin"), TEXT("HeightmapPainterLink"));
+		Root->SetNumberField(TEXT("protocol"), Protocol);
+		Root->SetStringField(TEXT("engine"), FEngineVersion::Current().ToString(EVersionComponent::Patch));
+		Root->SetStringField(TEXT("project"), FApp::GetProjectName());
+		Root->SetArrayField(TEXT("landscapes"), List);
+		if (!bAnnounced)
+		{
+			bAnnounced = true;
+			Notify(LOCTEXT("Connected", "Heightmap Painter connected"));
+		}
+		return Json(Root);
+	});
+
+	Bind(TEXT("/hp/heights"), EHttpServerRequestVerbs::VERB_GET, [this](const FHttpServerRequest& Request)
+	{
+		const FString* Id = Query(Request, TEXT("landscape"));
+		ALandscape* Landscape = Id ? FindLandscape(*Id) : nullptr;
+		int32 MinX, MinY, MaxX, MaxY;
+		if (!Landscape || !Extent(Landscape, MinX, MinY, MaxX, MaxY))
+		{
+			return Text(TEXT("No such landscape in the open level"), EHttpServerResponseCodes::NotFound);
+		}
+		const int32 W = MaxX - MinX + 1, H = MaxY - MinY + 1;
+		int64 Y0 = 0, Y1 = 0;
+		if (!QueryInt(Request, TEXT("y0"), Y0) || !QueryInt(Request, TEXT("y1"), Y1) || Y0 < 0 || Y1 > H || Y1 <= Y0)
+		{
+			return Text(TEXT("Bad rows"), EHttpServerResponseCodes::BadRequest);
+		}
+		TArray<uint16> Data;
+		Data.SetNumZeroed(W * int32(Y1 - Y0));
+		ReadHeights(Landscape, MinX, MinY + int32(Y0), MaxX, MinY + int32(Y1) - 1, Data.GetData());
+		TArray<uint8> Body;
+		Body.SetNumUninitialized(Data.Num() * 2);
+		for (int32 i = 0; i < Data.Num(); i++) // little-endian on the wire
+		{
+			Body[i * 2] = uint8(Data[i] & 0xff);
+			Body[i * 2 + 1] = uint8(Data[i] >> 8);
+		}
+		return Bytes(MoveTemp(Body), TEXT("application/octet-stream"));
+	});
+
+	Bind(TEXT("/hp/blob"), EHttpServerRequestVerbs::VERB_POST, [this](const FHttpServerRequest& Request)
+	{
+		const FString* Id = Query(Request, TEXT("id"));
+		int64 Offset = 0, Total = 0;
+		if (!Id || !ValidBlobId(*Id) || !QueryInt(Request, TEXT("offset"), Offset) || !QueryInt(Request, TEXT("total"), Total) || Total < 0 || Total > MaxBlobBytes || Offset < 0)
+		{
+			return Text(TEXT("Bad upload"), EHttpServerResponseCodes::BadRequest);
+		}
+		if (Offset == 0)
+		{
+			if (Blobs.Num() >= MaxBlobs)
+			{
+				Blobs.Reset(); // abandoned uploads
+			}
+			TArray<uint8>& New = Blobs.Add(*Id);
+			New.SetNumUninitialized(int32(Total));
+		}
+		TArray<uint8>* Blob = Blobs.Find(*Id);
+		if (!Blob || Blob->Num() != Total || Offset + Request.Body.Num() > Total)
+		{
+			return Text(TEXT("Bad upload chunk"), EHttpServerResponseCodes::BadRequest);
+		}
+		if (Request.Body.Num() > 0)
+		{
+			FMemory::Memcpy(Blob->GetData() + Offset, Request.Body.GetData(), Request.Body.Num());
+		}
+		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetBoolField(TEXT("ok"), true);
+		return Json(Root);
+	});
+
+	Bind(TEXT("/hp/weights"), EHttpServerRequestVerbs::VERB_POST, [this](const FHttpServerRequest& Request)
+	{
+		const FString* Id = Query(Request, TEXT("landscape"));
+		ALandscape* Landscape = Id ? FindLandscape(*Id) : nullptr;
+		int32 MinX, MinY, MaxX, MaxY;
+		if (!Landscape || !Extent(Landscape, MinX, MinY, MaxX, MaxY))
+		{
+			return Text(TEXT("No such landscape in the open level"), EHttpServerResponseCodes::NotFound);
+		}
+		const TSharedPtr<FJsonObject> Body = ParseBody(Request);
+		if (!Body)
+		{
+			return Text(TEXT("Bad request body"), EHttpServerResponseCodes::BadRequest);
+		}
+		const int32 W = MaxX - MinX + 1, H = MaxY - MinY + 1;
+		if (int32(Body->GetNumberField(TEXT("width"))) != W || int32(Body->GetNumberField(TEXT("height"))) != H)
+		{
+			return Text(FString::Printf(TEXT("The weights do not match the landscape size (%d x %d). Pull the landscape again."), W, H), EHttpServerResponseCodes::BadRequest);
+		}
+		ULandscapeInfo* Info = Landscape->GetLandscapeInfo();
+		TArray<FName> Names;
+		TArray<ULandscapeLayerInfoObject*> Infos;
+		PaintLayers(Info, Names, Infos);
+
+		// resolve everything before touching the landscape
+		struct FWrite { ULandscapeLayerInfoObject* Layer; const TArray<uint8>* Data; FString Blob; };
+		TArray<FWrite> Writes;
+		const TArray<TSharedPtr<FJsonValue>>* Layers = nullptr;
+		Body->TryGetArrayField(TEXT("layers"), Layers);
+		for (const TSharedPtr<FJsonValue>& Value : Layers ? *Layers : TArray<TSharedPtr<FJsonValue>>())
+		{
+			const TSharedPtr<FJsonObject>* Object = nullptr;
+			if (!Value->TryGetObject(Object))
+			{
+				continue;
+			}
+			const FString Name = (*Object)->GetStringField(TEXT("name"));
+			const FString BlobId = (*Object)->GetStringField(TEXT("blob"));
+			const int32 Index = Names.IndexOfByKey(FName(*Name));
+			if (Index == INDEX_NONE || !Infos[Index])
+			{
+				return Text(FString::Printf(TEXT("Paint layer \"%s\" has no layer info. Create one in Landscape mode → Paint first."), *Name), EHttpServerResponseCodes::BadRequest);
+			}
+			const TArray<uint8>* Data = Blobs.Find(BlobId);
+			if (!Data || Data->Num() != W * H)
+			{
+				return Text(TEXT("Missing or wrong-sized upload"), EHttpServerResponseCodes::BadRequest);
+			}
+			Writes.Add({ Infos[Index], Data, BlobId });
+		}
+		const bool bClearOthers = Body->HasField(TEXT("clearOthers")) && Body->GetBoolField(TEXT("clearOthers"));
+
+		FString EditLayerName;
+		{
+			FScopedTransaction Transaction(LOCTEXT("WeightsTx", "Heightmap Painter: paint layers"));
+			TUniquePtr<FScopedSetLandscapeEditingLayer> Scope;
+			if (Landscape->HasLayersContent())
+			{
+				// write into the edit layer selected in Landscape mode, or the first one
+				FGuid Target = Landscape->GetEditingLayer();
+				if (!Target.IsValid() && Landscape->GetLayerCount() > 0)
+				{
+					Target = Landscape->GetLayer(0)->Guid;
+				}
+				if (const FLandscapeLayer* EditLayer = Landscape->GetLayer(Target))
+				{
+					EditLayerName = EditLayer->Name.ToString();
+				}
+				Scope = MakeUnique<FScopedSetLandscapeEditingLayer>(Landscape, Target, [Landscape]
+				{
+					Landscape->RequestLayersContentUpdateForceAll(ELandscapeLayerUpdateMode::Update_Weightmap_All);
+				});
+			}
+			FLandscapeEditDataInterface Edit(Info);
+			TSet<ULandscapeLayerInfoObject*> Written;
+			for (const FWrite& Write : Writes)
+			{
+				Edit.SetAlphaData(Write.Layer, MinX, MinY, MaxX, MaxY, Write.Data->GetData(), 0, ELandscapeLayerPaintingRestriction::None, false, false);
+				Written.Add(Write.Layer);
+			}
+			if (bClearOthers && Writes.Num() > 0)
+			{
+				TArray<uint8> Zero;
+				Zero.SetNumZeroed(W * H);
+				for (ULandscapeLayerInfoObject* Layer : Infos)
+				{
+					if (Layer && !Written.Contains(Layer))
+					{
+						Edit.SetAlphaData(Layer, MinX, MinY, MaxX, MaxY, Zero.GetData(), 0, ELandscapeLayerPaintingRestriction::None, false, false);
+					}
+				}
+			}
+			Edit.Flush();
+		}
+		for (const FWrite& Write : Writes)
+		{
+			Blobs.Remove(Write.Blob);
+		}
+		UE_LOG(LogHeightmapPainterLink, Log, TEXT("Wrote %d paint layers to %s (edit layer %s)"), Writes.Num(), *Landscape->GetActorLabel(), *EditLayerName);
+		Notify(FText::Format(LOCTEXT("WeightsDone", "Heightmap Painter: updated {0} paint layers on {1}"), Writes.Num(), FText::FromString(Landscape->GetActorLabel())));
+		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetBoolField(TEXT("ok"), true);
+		Root->SetNumberField(TEXT("layers"), Writes.Num());
+		Root->SetStringField(TEXT("editLayer"), EditLayerName);
+		return Json(Root);
+	});
+
+	Bind(TEXT("/hp/texture"), EHttpServerRequestVerbs::VERB_POST, [this](const FHttpServerRequest& Request)
+	{
+		const TSharedPtr<FJsonObject> Body = ParseBody(Request);
+		if (!Body)
+		{
+			return Text(TEXT("Bad request body"), EHttpServerResponseCodes::BadRequest);
+		}
+		const FString PackageName = Body->GetStringField(TEXT("path"));
+		const int32 W = int32(Body->GetNumberField(TEXT("width"))), H = int32(Body->GetNumberField(TEXT("height")));
+		const bool bSRGB = Body->GetBoolField(TEXT("srgb"));
+		const FString BlobId = Body->GetStringField(TEXT("blob"));
+		if (!PackageName.StartsWith(TEXT("/Game/HeightmapPainter/")) || !FPackageName::IsValidLongPackageName(PackageName))
+		{
+			return Text(TEXT("Textures can only be written under /Game/HeightmapPainter/"), EHttpServerResponseCodes::BadRequest);
+		}
+		const TArray<uint8>* Data = Blobs.Find(BlobId);
+		if (W <= 0 || H <= 0 || W > 16384 || H > 16384 || !Data || Data->Num() != W * H * 4)
+		{
+			return Text(TEXT("Missing or wrong-sized upload"), EHttpServerResponseCodes::BadRequest);
+		}
+		TArray<uint8> Bgra;
+		Bgra.SetNumUninitialized(W * H * 4);
+		for (int32 i = 0; i < W * H; i++)
+		{
+			Bgra[i * 4] = (*Data)[i * 4 + 2];
+			Bgra[i * 4 + 1] = (*Data)[i * 4 + 1];
+			Bgra[i * 4 + 2] = (*Data)[i * 4];
+			Bgra[i * 4 + 3] = (*Data)[i * 4 + 3];
+		}
+		Blobs.Remove(BlobId);
+
+		const FString AssetName = FPackageName::GetLongPackageAssetName(PackageName);
+		FScopedTransaction Transaction(LOCTEXT("TextureTx", "Heightmap Painter: texture"));
+		UTexture2D* Texture = LoadObject<UTexture2D>(nullptr, *(PackageName + TEXT(".") + AssetName), nullptr, LOAD_NoWarn | LOAD_Quiet);
+		const bool bNew = Texture == nullptr;
+		if (bNew)
+		{
+			UPackage* Package = CreatePackage(*PackageName);
+			Texture = NewObject<UTexture2D>(Package, *AssetName, RF_Public | RF_Standalone | RF_Transactional);
+		}
+		else
+		{
+			Texture->Modify();
+		}
+		Texture->Source.Init(W, H, 1, 1, TSF_BGRA8, Bgra.GetData());
+		Texture->SRGB = bSRGB;
+		Texture->CompressionSettings = bSRGB ? TC_Default : TC_Masks;
+		Texture->AddressX = TA_Clamp;
+		Texture->AddressY = TA_Clamp;
+		// landscape-sized textures (2^n·k + 1) are not powers of two and cannot have mips
+		const bool bPow2 = FMath::IsPowerOfTwo(W) && FMath::IsPowerOfTwo(H);
+		Texture->MipGenSettings = bPow2 ? TMGS_FromTextureGroup : TMGS_NoMipmaps;
+		Texture->PostEditChange();
+		if (bNew)
+		{
+			FAssetRegistryModule::AssetCreated(Texture);
+		}
+		Texture->MarkPackageDirty();
+		UE_LOG(LogHeightmapPainterLink, Log, TEXT("%s texture %s (%d x %d)"), bNew ? TEXT("Created") : TEXT("Updated"), *PackageName, W, H);
+		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetBoolField(TEXT("ok"), true);
+		Root->SetStringField(TEXT("path"), PackageName);
+		return Json(Root);
+	});
+
+	UE_LOG(LogHeightmapPainterLink, Log, TEXT("Heightmap Painter Link on 127.0.0.1:%d"), Port);
+}
+
+#if WITH_EDITOR
+void UHeightmapPainterLinkSettings::PostEditChangeProperty(FPropertyChangedEvent& Event)
+{
+	Super::PostEditChangeProperty(Event);
+	if (FHeightmapPainterLinkModule* Module = FModuleManager::GetModulePtr<FHeightmapPainterLinkModule>("HeightmapPainterLink"))
+	{
+		Module->ApplySettings();
+	}
+}
+#endif
+
+#undef LOCTEXT_NAMESPACE
+
+IMPLEMENT_MODULE(FHeightmapPainterLinkModule, HeightmapPainterLink)

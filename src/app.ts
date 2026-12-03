@@ -15,6 +15,8 @@ import { icon } from './ui/icons';
 import { $, $$, esc, toast, popup } from './ui/dom';
 import { renderLayers, bindLayers, renderInspector, bindInspector, renderCtxbar, bindCtxbar } from './ui/panels';
 import { Library } from './ui/library';
+import { UnrealLink } from './link/unreal';
+import { openUnreal } from './ui/unreal';
 import { openNewTerrain, openImport, openExport, openProcess, openSettings, openResize, openShortcuts, quickExport, processOpen, cancelProcess } from './ui/dialogs';
 
 export type Workspace = 'sculpt' | 'surface';
@@ -86,6 +88,9 @@ export class App {
   lastExport: any = load('lastExport', null);
   pins = load<Record<string, boolean>>('pins', { side: true, history: false });
   busy = false;
+  /** Bumped on every document or surface change; the Unreal live link re-sends when it moves. */
+  editVersion = 0;
+  link = new UnrealLink(this);
 
   private saveTimer = 0;
   private lightTimer = 0;
@@ -471,6 +476,7 @@ export class App {
       }
       this.r.setSurfaceData(d);
       this.r.setPaint(this.surf.P, d.W, d.H);
+      this.editVersion++;
       this.refreshPanels();
     } catch (e) {
       if (!isCancel(e)) toast(`Surface analysis failed: ${(e as Error).message}`, 'err');
@@ -506,6 +512,7 @@ export class App {
   }
 
   refreshSurfacePill() {
+    this.link.onChange();
     const pill = $('#surface-pill');
     const wantSurface = this.ws === 'surface' || !!DISPLAYS.find(d => d.id === this.r.display)?.surface;
     const show = !!this.t && wantSurface && !this.surf.running && (!this.surf.data || this.surf.stale);
@@ -558,6 +565,7 @@ export class App {
 
   // ================================================================== persistence
   scheduleSave() {
+    this.editVersion++;
     if (!this.t) return;
     this.dirty = true;
     this.setSync('pending');
@@ -968,6 +976,8 @@ export class App {
       };
     });
     $('#btn-library').addEventListener('click', () => this.library.showGallery(true));
+    $('#btn-unreal').addEventListener('click', () => openUnreal(this));
+    this.link.onChange = () => $('#btn-unreal').classList.toggle('live', this.link.live);
     $('#btn-settings').addEventListener('click', () => openSettings(this));
     $('#btn-help').addEventListener('click', () => openShortcuts());
     $('#btn-layers').addEventListener('click', () => this.togglePin('side'));
@@ -1212,6 +1222,7 @@ function shell(app: App): string {
         <button class="tb sync" id="btn-library" title="Projects (${MOD}+H)">${icon('gallery', 20)}<span class="stack"><b>Projects</b><small id="sync-state"></small></span></button>
         <button class="tb icon-only" id="btn-layers" title="Pin the layers panel">${icon('layers', 18)}</button>
       </div>
+      <button class="tb" id="btn-unreal" title="Unreal Engine live link: pull a landscape, send paint layers and textures back">${icon('cube', 20)}<span>Unreal</span><i class="live-dot"></i></button>
       <div class="split quick">
         <button class="primary" id="btn-export" title="Export for Unreal, Unity, Houdini… (${MOD}+E)" data-needs-doc>${icon('export', 16)}<span>Export</span></button>
         <button class="primary caret" id="btn-export-menu" title="More export options" data-needs-doc>${icon('chevronDown', 14)}</button>

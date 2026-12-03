@@ -63,10 +63,8 @@ namespace HeightmapPainterLink
 
 	static TUniquePtr<FHttpServerResponse> Bytes(TArray<uint8>&& Body, const FString& Type, EHttpServerResponseCodes Code = EHttpServerResponseCodes::Ok)
 	{
-		const int32 Length = Body.Num();
 		TUniquePtr<FHttpServerResponse> Response = FHttpServerResponse::Create(MoveTemp(Body), Type);
 		Response->Code = Code;
-		Response->Headers.Add(TEXT("content-length"), { FString::FromInt(Length) });
 		return Response;
 	}
 
@@ -329,7 +327,9 @@ uint32 FHeightmapPainterLinkModule::HashHeights(ALandscape* Landscape) const
 
 void FHeightmapPainterLinkModule::Start(int32 InPort)
 {
-	Router = FHttpServerModule::Get().GetHttpRouter(InPort);
+	// Listeners only bind once started; start them first so a busy port is reported here.
+	FHttpServerModule::Get().StartAllListeners();
+	Router = FHttpServerModule::Get().GetHttpRouter(InPort, /*bFailOnBindFailure*/ true);
 	if (!Router.IsValid())
 	{
 		UE_LOG(LogHeightmapPainterLink, Error, TEXT("Could not serve on port %d"), InPort);
@@ -346,7 +346,7 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 			FString Why;
 			if (!IsAllowed(Request, Why))
 			{
-				OnComplete(Text(Why, EHttpServerResponseCodes::Denied));
+				OnComplete(Text(Why, EHttpServerResponseCodes::Forbidden));
 				return true;
 			}
 			OnComplete(Handler(Request));
@@ -666,7 +666,6 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 		return Json(Root);
 	});
 
-	FHttpServerModule::Get().StartAllListeners();
 	UE_LOG(LogHeightmapPainterLink, Log, TEXT("Heightmap Painter Link on 127.0.0.1:%d"), Port);
 }
 

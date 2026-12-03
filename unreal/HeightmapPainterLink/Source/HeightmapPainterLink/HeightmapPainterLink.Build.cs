@@ -12,6 +12,7 @@ public class HeightmapPainterLink : ModuleRules
 			"Engine",
 			"UnrealEd",
 			"Landscape",
+			"Foliage", // LandscapeEdit.h includes InstancedFoliageActor.h
 			"HTTPServer",
 			"Sockets",
 			"Json",

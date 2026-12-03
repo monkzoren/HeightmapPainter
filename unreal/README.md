@@ -69,12 +69,9 @@ These rules stop web pages open in a browser from reaching the editor, so only t
 
 Textures can only be written under `/Game/HeightmapPainter/`.
 
-The engine's HTTP server binds to all interfaces by default. If you want it bound to loopback only, add this to your project's `Config/DefaultEngine.ini`:
+The engine's HTTP server binds to `localhost` by default (`[HTTPServer.Listeners] DefaultBindAddress` in the engine config); leave it that way.
 
-```ini
-[HTTPServer.Listeners]
-DefaultBindAddress=127.0.0.1
-```
+Turning the link off or changing the port removes its routes, but the engine keeps the old port open until the editor restarts. It answers there with "not found".
 
 ## Protocol
 

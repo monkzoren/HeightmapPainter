@@ -389,23 +389,54 @@ function simulate(P) {
   {
     const R = Math.max(2, Math.round(180 / cell));
     const fl = boxBlur(minFilter(minFilter(h0, W, H, R, true), W, H, R, false), W, H, R * 0.6);
+    // the valley floor at massif scale: broad flat summits are rock, even where they are level
+    const RL = Math.max(2, Math.round(600 / cell));
+    const flL = boxBlur(minFilter(minFilter(h0, W, H, RL, true), W, H, RL, false), W, H, RL * 0.6);
     const rock = new Float32Array(N), above = new Float32Array(N);
     for (let i = 0; i < N; i++) {
       const m = (h0[i] - fl[i]) * cell;                 // metres above the local floor
       const st = A[i * 4 + 1] * 90;                     // slope in degrees
       const ss = (x, a, b) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
-      // rock fades in gradually with height above the floor and with slope, so sand banks
-      // and debris climb onto the lower flanks instead of meeting the rock at a hard line
-      rock[i] = Math.min(1, ss(m, 2, 70) * (0.35 + 0.65 * ss(st, 6, 30)) + 0.5 * ss(st, 34, 50));
+      // rock = raised and sloping, or steep. Thresholds calibrated against the rock outline
+      // in Sentinel-2 imagery over the Copernicus DEM of Wadi Rum.
+      rock[i] = Math.max(Math.min(1, ss(m, 20, 80) * ss(st, 8, 20) + 0.6 * ss(st, 20, 35)), ss((h0[i] - flL[i]) * cell, 80, 200));
       above[i] = m;
     }
     const prox = boxBlur(rock, W, H, Math.max(1, Math.round(70 / cell)));
+    // signed distance to the rock outline (metres, + inside): real colour changes with it
+    // over hundreds of metres (red open sand → duller debris halo → pale rock)
+    const sd = signedDistance(boxBlur(rock, W, H, Math.max(1, Math.round(25 / cell))), W, H, cell); // smoothed: no pinholes inside massifs
     for (let i = 0; i < N; i++) {
       const o = i * 4;
-      F[o] = rock[i]; F[o + 1] = Math.min(1, prox[i] * 1.4); F[o + 2] = Math.min(1, Math.max(0, above[i] / 40)); F[o + 3] = 0;
+      F[o] = rock[i]; F[o + 1] = Math.min(1, prox[i] * 1.4); F[o + 2] = Math.min(1, Math.max(0, above[i] / 40)); F[o + 3] = sd[i] / 100;
     }
   }
   return { W, H, A, B, C: Cb, D, E, F, cell, ms: performance.now() - t0 };
+}
+
+/* signed distance (metres) to the 0.5 contour of a soft mask, + inside; two-pass chamfer each side */
+function signedDistance(mask, W, H, cell) {
+  const N = W * H, D = Math.SQRT2, INF = 1e9;
+  const pass = (inside) => {
+    const d = new Float32Array(N);
+    for (let i = 0; i < N; i++) d[i] = (mask[i] > 0.5) === inside ? INF : 0;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const i = y * W + x; if (!d[i]) continue; let v = d[i];
+      if (x > 0) v = Math.min(v, d[i - 1] + 1);
+      if (y > 0) { v = Math.min(v, d[i - W] + 1); if (x > 0) v = Math.min(v, d[i - W - 1] + D); if (x < W - 1) v = Math.min(v, d[i - W + 1] + D); }
+      d[i] = v;
+    }
+    for (let y = H - 1; y >= 0; y--) for (let x = W - 1; x >= 0; x--) {
+      const i = y * W + x; if (!d[i]) continue; let v = d[i];
+      if (x < W - 1) v = Math.min(v, d[i + 1] + 1);
+      if (y < H - 1) { v = Math.min(v, d[i + W] + 1); if (x < W - 1) v = Math.min(v, d[i + W + 1] + D); if (x > 0) v = Math.min(v, d[i + W - 1] + D); }
+      d[i] = v;
+    }
+    return d;
+  };
+  const din = pass(true), dout = pass(false), out = new Float32Array(N);
+  for (let i = 0; i < N; i++) out[i] = Math.max(-5000, Math.min(5000, (din[i] > 0 ? din[i] - 0.5 : 0.5 - dout[i]) * cell));
+  return out;
 }
 
 /* separable running minimum (van Herk / Gil-Werman), radius r, along x or y */

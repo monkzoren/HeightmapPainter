@@ -130,12 +130,13 @@ const DUNE_BASE: Partial<SurfaceSettings> = {
 export const LOOKS: { id: string; label: string; patch: Partial<SurfaceSettings> }[] = [
   { id: 'sahara', label: 'Sahara', patch: { ...DUNE_BASE, model: 'desert', colors: ['#9a6a45', '#c98f57', '#a4825f', '#d2b38a', '#cf9558'], tints: ['#c8773d', '#a98d72'] } },
   { id: 'namib', label: 'Namib', patch: { ...DUNE_BASE, model: 'desert', colors: ['#7d4b31', '#b8653a', '#7c6150', '#cdb89c', '#bf6d3f'], tints: ['#b0512a', '#94796b'] } },
-  // Wadi Rum: colours sampled from Landsat 8 (Aug 2021) and converted back to albedo
+  // Wadi Rum: albedo measured on Sentinel-2 L2A reflectance (July 2026) over the Copernicus
+  // DEM, by distance from the rock outline (see docs/colour-from-data.md)
   {
     id: 'wadirum', label: 'Wadi Rum', patch: {
-      model: 'desert', windDir: 25, windStr: 0.45, macro: 1, macroBroad: 0.6, debrisAmt: 0.6, flowAmt: 0.3, flowThr: 0.8,
-      sheet: 0.35, bleach: 0.2, strata: 0.15, strataScale: 10, speck: 0.15,
-      colors: ['#5c3d2d', '#b8946e', '#8a6450', '#c49d74', '#c6683c'], tints: ['#d2b38e', '#a08670'],
+      model: 'desert', windDir: 25, windStr: 0.35, macro: 1, macroBroad: 0.6, debrisAmt: 1, flowAmt: 0.2, flowThr: 0.8,
+      sheet: 0.5, bleach: 0, strata: 0.7, strataScale: 10, speck: 0.25,
+      colors: ['#614227', '#b39373', '#7c5938', '#8d5e3a', '#894612'], tints: ['#996942', '#7c5d3f'],
     },
   },
   { id: 'arabia', label: "Rub' al Khali", patch: { ...DUNE_BASE, model: 'desert', colors: ['#94704f', '#c99a6d', '#a08a6c', '#d8c7a8', '#cfa071'], tints: ['#c3834d', '#ab987f'] } },

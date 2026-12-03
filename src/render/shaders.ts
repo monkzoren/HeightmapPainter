@@ -102,44 +102,67 @@ float fbm(vec2 p){ float a = .5, s = 0.; for(int i=0;i<5;i++){ s += a*vnoise(p);
 float shapeM(float x){ return smoothstep(0., 1., (x - .5) * uContrast + .5); }
 
 // ---------------------------------------------------------------- Desert model
-// Built against Landsat / astronaut imagery of Wadi Rum, Erg Chebbi and the Namib:
-// varnished dark rock walls and ravines with pale summits, two-tone sand sheets
-// with wind streaks, dark scree at cliff feet, pale wadi floors.
-// Slots: C0 rock varnish, C1 rock pale, C2 scree, C3 sand pale, C4 sand red, T0 wadis, T1 gravel plains.
+// Desert model, measured on Sentinel-2 L2A reflectance over the Copernicus DEM of Wadi Rum:
+// colour is driven by the signed distance to the rock outline (F.a, metres / 100).
+// Open sand is saturated red-orange right up to the rock, varying redder / more orange in
+// broad patches with pale wind sheets; a faint debris halo and pale fallen blocks sit at the
+// foot; rock is pale with dark varnished walls, a slightly darker rim and dark joint cracks.
+// Slots: C0 rock varnish, C1 rock pale, C2 debris, C3 orange sand, C4 red sand, T0 pale sheets and wadis, T1 brown rock.
 uniform sampler2D uF;
 uniform int uModel;
 uniform float uWorld;
+float jointLines(vec2 m, float ang, float sp, float wdt, float seed, float px){
+  vec2 d = vec2(cos(ang), sin(ang));
+  float u = dot(m, d) / sp + (fbm(m / 350. + seed) - .5) * 1.6;
+  float k = floor(u + .5), off = abs(u - k) * sp;
+  // antialiased: a line thinner than a pixel is drawn one pixel wide and proportionally fainter
+  float we = max(wdt, px * 1.5);
+  float line = (1. - smoothstep(we * .4, we, off)) * wdt / we;
+  float gate = smoothstep(.42, .58, fbm(vec2(k * 7.31 + seed, dot(m, vec2(-d.y, d.x)) / 260.)));
+  return line * gate;
+}
 vec3 desert(vec2 uv, out vec4 w, out float idx){
   vec2 m = uv * vec2(uAspect, 1.) * uWorld;             // metres
   vec4 A = texture(uA, uv), B = texture(uB, uv), D = texture(uD, uv), F = texture(uF, uv), P = texture(uP, uv);
   float slope = A.g * 90.;
-  float rock = max(F.r * (1. - P.r), P.a), prox = F.g;
+  float sd = F.a * 100.;                                  // metres to the rock outline, + inside
+  float edgeN = fbm(m / 40. + 5.) - .5;
+  float rock = max(smoothstep(-6., 8., sd + edgeN * 20.) * (1. - P.r), P.a);
   vec2 ax = normalize(uWindV + 1e-6), ay = vec2(-ax.y, ax.x);
   vec2 q = vec2(dot(m, ax), dot(m, ay));
-  // sand: large red / cream sheets, streaked along the wind
-  float patchN = fbm(m / (3600. / max(.15, uMacro)) + 3.);
-  float streak = fbm(vec2(q.x / 900., q.y / 55.) + 7.) - .5;
-  float fineS = fbm(vec2(q.x / 140., q.y / 10.) + 1.) - .5;
-  float red = clamp(smoothstep(.34, .70, patchN + (prox - .25) * .2 * uMacroBroad) + streak * .45 * uWindStr, 0., 1.);
-  vec3 sand = mix(uC3, uC4, red) * (1. + fineS * .025 * uWindStr);
-  // gravel plains on open ground away from rock
-  float grav = smoothstep(.56, .74, fbm(m / 1700. + 17.)) * uSheet * .6 * (1. - prox);
-  sand = mix(sand, uT1, grav);
-  // scree and fallen blocks at cliff feet
-  float scree = max(clamp((prox - .15) * (1. - rock) * 1.2, 0., 1.) * uDebrisAmt, P.g);
-  sand = mix(sand, uC2, scree * .55);
+  // sand: mostly red, broad redder / more orange patches, streaked along the wind
+  float patchN = fbm(m / (3000. / max(.15, uMacro)) + 3.) - .5;
+  float streak = fbm(vec2(q.x / 1600., q.y / 170.) + 7.) - .5;
+  float fineS = fbm(vec2(q.x / 120., q.y / 9.) + 1.) - .5;
+  float far = smoothstep(-100., -500., sd);
+  float red = clamp(.55 + patchN * 1.8 * uMacroBroad + streak * .7 * uWindStr + far * .15, 0., 1.);
+  vec3 sand = mix(uC3, uC4, red) * (1. + fineS * .02 * uWindStr);
+  // pale sand sheets, long and wind-aligned
+  float sheet = smoothstep(.12, .3, fbm(vec2(q.x / 1400., q.y / 260.) + 13.) - .5 + streak * .3) * uSheet;
+  sand = mix(sand, uT0, sheet * .7);
+  // sand ramps against the rock: paler, pinker sand over the last ~200 m (measured: less red
+  // near the rock once shadows are excluded), with a little dark debris right at the foot
+  float haloN = fbm(m / 120. + 21.) - .5;
+  float halo = smoothstep(-220., -15., sd + haloN * 120.) * uDebrisAmt;
+  sand = mix(sand, mix(uT0, uC1, .25), halo * .5);
+  float foot = smoothstep(-20., 0., sd + haloN * 24.) * uDebrisAmt;
+  float scree = max(foot * .6, P.g);
+  sand = mix(sand, uC2, scree * .5);
   // wadis: drainage across the sand
   float wadi = max(smoothstep(uFlowThr - .04, uFlowThr + .04, B.b) * (1. - rock) * uFlowAmt, P.b);
-  sand = mix(sand, uT0, wadi * .75);
-  // rock: ridges and summits pale, walls and ravines dark with varnish
-  float steep = smoothstep(26., 55., slope);
+  sand = mix(sand, uT0, wadi * .6);
+  // rock: pale; varnished rim over the first tens of metres, dark steep walls, joint cracks
+  float steep = smoothstep(30., 60., slope);
   float relief = clamp(.5 + D.r * .6 + D.g * .15, 0., 1.);
-  // walls are only a little darker in albedo: the deep darks in imagery are shadows, which the lighting adds
-  float pale = clamp((1. - .3 * steep) * (.4 + .6 * relief) + uBleach * .25, 0., 1.);
+  float inner = smoothstep(0., 60., sd + edgeN * 30.);
+  float pale = clamp((.82 + .18 * inner) * (1. - .35 * steep) * (.88 + .12 * relief) + uBleach * .25, 0., 1.);
   vec3 rockC = mix(uC0, uC1, pale);
-  float band = vnoise(vec2((A.r + fbm(m / 400.) * .02) * uStrataScale * 6., 1.7)) - .5;
-  rockC *= 1. + band * uStrata * .35;
-  rockC *= 1. - steep * .15 * fbm(vec2(m.x / 25., m.y / 25.) + 9.);
+  rockC = mix(rockC, uT1, smoothstep(.1, .3, fbm(m / 2600. + 41.) - .5) * .7 * uMacroBroad);   // browner formations
+  float sp = max(2., uStrataScale) * 9., px = length(fwidth(m));
+  float cracks = max(jointLines(m, 1.75, sp, 11., 1., px), jointLines(m, .3, sp * 1.6, 12., 9., px) * .8);
+  cracks = max(cracks, jointLines(m, 1.75, sp * .37, 5., 4., px) * .6);
+  rockC = mix(rockC, uC0 * .35, clamp(cracks * uStrata * 1.3, 0., 1.));
+  rockC *= 1. + (fbm(m / 18. + 9.) - .5) * .25;
   float r = clamp(rock, 0., 1.);
   vec3 lin = mix(sand, rockC, r);
   lin *= 1. + (hash(floor(m / 4.)) - .5) * .05 * (1. + uSpeck * 3.);
@@ -290,8 +313,8 @@ void main(){
     vec3 lin = alb * (diff * vec3(1.0, .97, .92) * 1.85 + fill);
     lin = lin / (1. + lin * .18);                      // gentle shoulder, like a sensor
     c = toSRGB(lin * 1.02);
-    c = mix(vec3(dot(c, vec3(.2126, .7152, .0722))), c, .86); // sensors and haze mute saturation
-    c = mix(c, vec3(.62, .66, .72), .04);                       // a breath of atmosphere
+    c = mix(vec3(dot(c, vec3(.2126, .7152, .0722))), c, .95); // haze mutes saturation a little
+    c = mix(c, vec3(.62, .66, .72), .02);                       // a breath of atmosphere
   } else if (uMode >= 4 && uHasSurface > .5) {
     int sel = uMode == 4 ? 1 : uMode == 5 ? 2 : uMode == 6 ? 10 : 11;
     if (uMode == 8) {

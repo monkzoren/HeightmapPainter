@@ -5,7 +5,7 @@
 // generators stay non-destructive: hide a layer or lower its opacity to dial
 // an effect back.
 
-import { Evaluator, Raster } from './graph';
+import { Evaluator, Raster, type HeavyJob } from './graph';
 import { OPS, stackGraph } from './ops';
 import type { Biome, Shape } from './shapes';
 import type { NodeGraph } from './nodegraph';
@@ -103,8 +103,12 @@ export class Terrain {
       this.seen = new Map();
     }
     // operators see the true scale (slopes, sizes in metres), so a change of it starts a new evaluator
-    if (!this.ev || !d || d.w !== w || d.h !== h || d.cell !== cell || d.range !== range)
+    if (!this.ev || !d || d.w !== w || d.h !== h || d.cell !== cell || d.range !== range) {
       this.ev = new Evaluator({ w, h, cell, range }, OPS, this.rasters, { tile: STACK_TILE, budget: STACK_BUDGET });
+      this.evToken++;
+    }
+    const token = this.evToken;
+    this.ev.defer = this.onHeavy ? job => this.onHeavy!({ ...job, token }) : null;
     const live = new Set<string>();
     for (const l of this.layers) {
       if (l.shape || l.graph) continue; // no stored heights: made from its settings
@@ -131,10 +135,33 @@ export class Terrain {
    */
   composite(r?: Rect) {
     const ev = this.sync(r), g = stackGraph(this.layers, this.cell, this.heightRange), { w, comp } = this;
-    if (!r) { comp.set(ev.field(g)); return; }
-    const win = { x0: r.x0, y0: r.y0, w: r.x1 - r.x0 + 1, h: r.y1 - r.y0 + 1 }, part = ev.field(g, g.out, win);
-    for (let y = 0; y < win.h; y++) comp.set(part.subarray(y * win.w, (y + 1) * win.w), (y + r.y0) * w + r.x0);
+    if (!r) comp.set(ev.field(g));
+    else {
+      const win = { x0: r.x0, y0: r.y0, w: r.x1 - r.x0 + 1, h: r.y1 - r.y0 + 1 }, part = ev.field(g, g.out, win);
+      for (let y = 0; y < win.h; y++) comp.set(part.subarray(y * win.w, (y + 1) * win.w), (y + r.y0) * w + r.x0);
+    }
+    this.pending = new Set(ev.wanted);
   }
+
+  // ------------------------------------------------------------------ heavy operators, worked out elsewhere
+  /**
+   * Set to have heavy operators (erosion nodes) worked out elsewhere, normally in a worker. The
+   * composite then shows each such node's last result until provide() gives the new one. Without
+   * it they run in place.
+   */
+  onHeavy: ((job: HeavyJob & { token: number }) => void) | null = null;
+  /** Results the last composite is still waiting for: while not empty, the composite is provisional. */
+  pending = new Set<string>();
+  private evToken = 0;
+
+  /** Gives back the result of a heavy job. False if it no longer fits (the terrain was resized or rescaled since). Recomposite after it. */
+  provide(job: { key: string; node: string; token: number }, data: Float32Array): boolean {
+    if (!this.ev || job.token !== this.evToken) return false;
+    this.ev.provide(job.key, job.node, data);
+    return true;
+  }
+  /** A heavy job was dropped without a result. */
+  forget(job: { key: string; token: number }) { if (this.ev && job.token === this.evToken) this.ev.forget(job.key); }
 
   /** Composite of every visible layer *below* the given one (what a filter on that layer would see). */
   compositeBelow(layer: Layer): Float32Array {

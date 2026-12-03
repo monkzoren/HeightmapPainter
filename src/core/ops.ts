@@ -104,8 +104,8 @@ export const OPS: Record<string, OpDef> = Object.fromEntries(([
   one<{}>('normalize', 'Normalise', {}, () => 'all', h => F.normalize(h)),
   one<{}>('invert', 'Invert', {}, () => 'all', h => F.invert(h)),
   // material and water travel across the whole field
-  one<F.ThermalP>('thermal', 'Thermal erosion', { talus: 33, iterations: 40, strength: 0.5 }, () => 'all', F.thermal),
-  one<F.HydraulicP>('hydraulic', 'Hydraulic erosion', F.DEFAULT_HYDRAULIC, () => 'all', F.hydraulic),
+  { ...one<F.ThermalP>('thermal', 'Thermal erosion', { talus: 33, iterations: 40, strength: 0.5 }, () => 'all', F.thermal), heavy: true },
+  { ...one<F.HydraulicP>('hydraulic', 'Hydraulic erosion', F.DEFAULT_HYDRAULIC, () => 'all', F.hydraulic), heavy: true },
   {
     id: 'generate', label: 'Generator', inputs: [], defaults: defaultGen(), reach: () => 'all',
     run: (_in, c, p, prog) => generate(c.w, c.h, p, f => prog?.('Generating terrain', f)),

@@ -84,7 +84,7 @@ export async function loadProject(p: Platform, id: string, prog?: (f: number) =>
     prog?.(++i / f.layers.length);
   }
   t.activeId = t.layers.some(l => l.id === f.activeId) ? f.activeId : t.layers[t.layers.length - 1]?.id ?? '';
-  t.composite();
+  // not composited here: the app does it once it can hand erosion nodes to a worker (App.setTerrain)
   let paint = null;
   if (f.paint) {
     const buf = await p.readProjectFile(id, 'paint.u8.gz');

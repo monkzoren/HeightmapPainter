@@ -385,6 +385,7 @@ export class UnrealLink {
    * ticked textures. `quiet` (live mode): no messages, and only what changed since it was last sent.
    */
   async push(quiet = false): Promise<boolean> {
+    await this.app.settled(); // never send a terrain that is still waiting for an erosion node
     const block = this.sendBlocker();
     if (block) { if (!quiet) toast(block, 'err'); return false; }
     const ls = this.landscape!, app = this.app, t = app.t!;
@@ -471,7 +472,7 @@ export class UnrealLink {
 
   private ticking = false;
   private async tick() {
-    if (this.ticking || this.busy || this.app.busy || this.app.surf.running) return;
+    if (this.ticking || this.busy || this.app.busy || this.app.surf.running || this.app.computing) return;
     this.ticking = true;
     try {
       if (!(await this.connect(true))) { this.setLive(false); toast('Live link stopped: Unreal is not answering', 'err'); return; }

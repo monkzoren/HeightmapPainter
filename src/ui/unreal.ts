@@ -5,7 +5,10 @@ import { modal } from './dialogs';
 import { icon } from './icons';
 import { esc } from './dom';
 import { TEXTURES, type TextureKind } from '../link/unreal';
-import { weightNames } from '../link/protocol';
+import { mapOverlaps, sources } from '../link/protocol';
+
+/** Shown before a source's name, so "Weight · Debris" and "Colour layer · Debris" read apart when the list is closed. */
+const KIND = { Weights: 'Weight', Masks: 'Mask', 'Colour layers': 'Colour layer' } as const;
 
 export function openUnreal(app: App) {
   const L = app.link;
@@ -14,8 +17,10 @@ export function openUnreal(app: App) {
 
   const render = () => {
     const s = L.status, ls = L.landscape, busy = !!L.busy;
-    const names = weightNames(app.S.model);
+    const srcs = sources(app.S.model), groups = [...new Set(srcs.map(x => x.group))];
     const block = s ? L.sendBlocker() : '';
+    const srcOpts = (sel: string) => (srcs.some(x => x.id === sel) ? '' : '<option value="" selected>Choose…</option>') + groups.map(g =>
+      `<optgroup label="${g}">${srcs.filter(x => x.group === g).map(x => `<option value="${x.id}" title="${esc(x.tip)}" ${x.id === sel ? 'selected' : ''}>${KIND[x.group]} · ${esc(x.label)}</option>`).join('')}</optgroup>`).join('');
     const layerOpts = (sel: string) => `<option value="">Don't send</option>` + (ls?.layers ?? []).map(l =>
       `<option value="${esc(l.name)}" ${l.name === sel ? 'selected' : ''} ${l.hasInfo ? '' : 'disabled'}>${esc(l.name)}${l.hasInfo ? '' : ' (no layer info)'}</option>`).join('');
     const missingInfo = ls?.layers.filter(l => !l.hasInfo).length ?? 0;
@@ -36,7 +41,12 @@ export function openUnreal(app: App) {
       </section>
       <section class="ue-sec">
         <h4>2 · Paint layers</h4>
-        ${names.map((n, k) => `<label class="kv"><span>${n}</span><select data-map="${k}">${layerOpts(L.cfg.mapping[k] ?? '')}</select></label>`).join('')}
+        <div class="ue-map">
+          <span class="muted small">From the app</span><span></span><span class="muted small">To the Unreal paint layer</span><span></span>
+          ${L.cfg.map.map((r, k) => `<select data-src="${k}" title="What the app sends">${srcOpts(r.src)}</select><span class="muted">→</span><select data-map="${k}" title="The paint layer it fills">${layerOpts(r.layer)}</select><button class="icon-btn" data-act="unmap" data-k="${k}" title="Remove this row">${icon('close', 14)}</button>`).join('')}
+        </div>
+        <button class="pill-btn" data-act="addmap">+ Add a layer</button>
+        ${mapOverlaps(L.cfg.map, app.S.model) ? `<p class="note">These sources overlap, so the layers add up to more than 1. That suits layers without weight blending; for weight-blended layers send only Weights, or only Colour layers.</p>` : ''}
         ${missingInfo ? `<p class="note">Layers marked "no layer info" need a layer info asset first: in Landscape mode → Paint, press + next to the layer.</p>` : ''}
         <label class="check"><input type="checkbox" id="ue-clear" ${L.cfg.clearOthers ? 'checked' : ''}> Set the other paint layers to 0 (so the weights add up)</label>
         <h4>Textures <span class="muted small">→ /Game/HeightmapPainter/</span></h4>
@@ -61,13 +71,21 @@ export function openUnreal(app: App) {
       case 'connect': void L.connect(); break;
       case 'pull': void L.pull(); break;
       case 'push': void L.push(); break;
+      case 'addmap': {
+        // next source that is not in the list yet
+        const free = sources(app.S.model).find(x => !L.cfg.map.some(r => r.src === x.id));
+        L.cfg.map.push({ src: free?.id ?? 'w0', layer: '' });
+        L.save(); render(); break;
+      }
+      case 'unmap': L.cfg.map.splice(Number(a.dataset.k), 1); L.save(); render(); break;
     }
   });
   body.addEventListener('change', e => {
     const el = e.target as HTMLInputElement;
     if (el.id === 'ue-port') { const p = Math.round(Number(el.value)); if (p >= 1024 && p <= 65535) { L.cfg.port = p; L.status = null; } }
     else if (el.id === 'ue-ls') { L.cfg.landscape = el.value; void L.connect(); }
-    else if (el.dataset.map !== undefined) L.cfg.mapping[Number(el.dataset.map)] = el.value;
+    else if (el.dataset.src !== undefined) L.cfg.map[Number(el.dataset.src)].src = el.value;
+    else if (el.dataset.map !== undefined) L.cfg.map[Number(el.dataset.map)].layer = el.value;
     else if (el.id === 'ue-clear') L.cfg.clearOthers = el.checked;
     else if (el.dataset.tex) {
       const id = el.dataset.tex as TextureKind;

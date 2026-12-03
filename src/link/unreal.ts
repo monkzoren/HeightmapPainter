@@ -8,8 +8,9 @@ import { Terrain } from '../core/terrain';
 import { isTauri } from '../platform';
 import { toast } from '../ui/dom';
 import {
-  CHUNK, DEFAULT_PORT, heightsFromUnreal, normaliseWeights, query, rowsPerRequest, texturePath, guessMapping,
-  type UeLandscape, type UeStatus,
+  CHUNK, DEFAULT_PORT, heightsFromUnreal, normaliseWeights, query, rowsPerRequest, texturePath,
+  defaultMap, fitMap, indexMask, mapProblem, sources,
+  type MapRow, type UeLandscape, type UeStatus,
 } from './protocol';
 
 export type TextureKind = 'albedo' | 'satellite' | 'weightsRGB';
@@ -19,7 +20,13 @@ export const TEXTURES: { id: TextureKind; label: string; sel: number; srgb: bool
   { id: 'satellite', label: 'Satellite', sel: 20, srgb: true, tip: 'Lit with the app\'s sun and shadows (sRGB), for a map or minimap' },
 ];
 
-interface Saved { port: number; landscape: string; mapping: string[]; clearOthers: boolean; textures: TextureKind[]; links: Record<string, string> }
+interface Saved {
+  port: number; landscape: string; clearOthers: boolean; textures: TextureKind[]; links: Record<string, string>;
+  /** What goes to which paint layer, and the landscape the layer names were last guessed for. */
+  map: MapRow[]; guessedFor: string;
+  /** Before 0.4: the paint layers for the three weights. */
+  mapping?: string[];
+}
 
 type Transport = (method: 'GET' | 'POST', path: string, body?: Uint8Array, timeout?: number) => Promise<ArrayBuffer>;
 
@@ -45,7 +52,7 @@ async function makeTransport(getPort: () => number): Promise<Transport> {
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 export class UnrealLink {
-  cfg: Saved = load<Saved>('unreal', { port: DEFAULT_PORT, landscape: '', mapping: [], clearOthers: true, textures: ['weightsRGB'], links: {} });
+  cfg: Saved = load<Saved>('unreal', { port: DEFAULT_PORT, landscape: '', map: defaultMap(), guessedFor: '', clearOthers: true, textures: ['weightsRGB'], links: {} });
   status: UeStatus | null = null;
   error = '';
   busy = '';
@@ -58,7 +65,16 @@ export class UnrealLink {
   private send: Transport | null = null;
   onChange: () => void = () => {};
 
-  constructor(private app: App) {}
+  constructor(private app: App) {
+    const c = this.cfg;
+    if (!Array.isArray(c.map)) {
+      // settings saved before the mapping had sources: one paint layer per weight
+      c.map = defaultMap().map((r, k) => ({ ...r, layer: c.mapping?.[k] ?? '' }));
+      c.guessedFor = c.mapping?.some(Boolean) ? c.landscape : '';
+    }
+    delete c.mapping;
+    c.guessedFor ??= '';
+  }
 
   save() { store('unreal', this.cfg); }
   get landscape(): UeLandscape | null { return this.status?.landscapes.find(l => l.id === this.cfg.landscape) ?? null; }
@@ -89,7 +105,11 @@ export class UnrealLink {
       this.error = '';
       if (!this.landscape) this.cfg.landscape = this.linkedId && s.landscapes.some(l => l.id === this.linkedId) ? this.linkedId : s.landscapes[0]?.id ?? '';
       const ls = this.landscape;
-      if (ls) this.cfg.mapping = guessMapping(ls.layers, this.cfg.mapping);
+      if (ls) {
+        // guess layer names once per landscape, so a row set to "Don't send" stays that way
+        this.cfg.map = fitMap(this.cfg.map, ls.layers, this.cfg.guessedFor !== ls.id);
+        this.cfg.guessedFor = ls.id;
+      }
       this.save();
       return true;
     } catch (e: any) {
@@ -154,8 +174,8 @@ export class UnrealLink {
     if (t.w !== ls.width || t.h !== ls.height) return `The terrain is ${t.w} × ${t.h}; the landscape is ${ls.width} × ${ls.height}. Pull it from Unreal first.`;
     if (!sd.data) return 'Run the surface analysis first';
     if (sd.stale) return 'The surface analysis is out of date: re-run it first';
-    if (!this.cfg.mapping.some(Boolean) && !this.cfg.textures.length) return 'Map at least one paint layer or tick a texture';
-    return '';
+    if (!this.cfg.map.some(r => r.layer) && !this.cfg.textures.length) return 'Map at least one paint layer or tick a texture';
+    return mapProblem(this.cfg.map, ls.layers, this.app.S.model);
   }
 
   private async upload(bytes: Uint8Array): Promise<string> {
@@ -167,15 +187,18 @@ export class UnrealLink {
     return id;
   }
 
-  private async render(sel: number, channel: number | null): Promise<Uint8Array> {
+  /** One surface render: all of RGBA (`channels` null), or the given channels as separate maps. */
+  private async render(sel: number, channels: null): Promise<Uint8Array>;
+  private async render(sel: number, channels: number[]): Promise<Uint8Array[]>;
+  private async render(sel: number, channels: number[] | null): Promise<Uint8Array | Uint8Array[]> {
     const t = this.app.t!, W = t.w, H = t.h;
-    const out = new Uint8Array(W * H * (channel === null ? 4 : 1));
+    const rgba = channels ? null : new Uint8Array(W * H * 4), maps = (channels ?? []).map(() => new Uint8Array(W * H));
     await this.app.r.renderSurface(sel, async (px, y0, rows) => {
       const p = px as Uint8Array;
-      if (channel === null) out.set(p.subarray(0, rows * W * 4), y0 * W * 4);
-      else for (let i = 0; i < rows * W; i++) out[y0 * W + i] = p[i * 4 + channel];
+      if (rgba) rgba.set(p.subarray(0, rows * W * 4), y0 * W * 4);
+      else channels!.forEach((c, k) => { const m = maps[k]; for (let i = 0; i < rows * W; i++) m[y0 * W + i] = p[i * 4 + c]; });
     });
-    return out;
+    return rgba ?? maps;
   }
 
   /** Sends the mapped paint-layer weights and the ticked textures. */
@@ -188,16 +211,25 @@ export class UnrealLink {
     try {
       const sent: string[] = [];
       let maps: Uint8Array[] | null = null;
-      const weights = async () => (maps ??= normaliseWeights([await this.render(3, 0), await this.render(4, 0), await this.render(5, 0)]));
-      if (this.cfg.mapping.some(Boolean)) {
-        app.progress('Rendering weights', 0.1);
-        const w = await weights();
+      // the three weights are always rounded together, so they add up to exactly 255
+      const weights = async () => (maps ??= normaliseWeights([(await this.render(3, [0]))[0], (await this.render(4, [0]))[0], (await this.render(5, [0]))[0]]));
+      const rows = this.cfg.map.filter(r => r.layer);
+      if (rows.length) {
+        app.progress('Rendering layers', 0.1);
+        const all = sources(app.S.model), want = rows.map(r => all.find(s => s.id === r.src)!);
+        // one render per kind of source, however many rows use it
+        const data = new Map<string, Uint8Array>();
+        if (want.some(s => s.group === 'Weights')) (await weights()).forEach((m, k) => data.set(`w${k}`, m));
+        const masks = [...new Set(want.filter(s => s.group === 'Masks').map(s => s.ch))];
+        if (masks.length) (await this.render(6, masks)).forEach((m, k) => data.set(`m${masks[k]}`, m));
+        if (want.some(s => s.index !== undefined)) {
+          const [idx] = await this.render(9, [0]);
+          for (const s of want) if (s.index !== undefined && !data.has(s.id)) data.set(s.id, indexMask(idx, s.index));
+        }
         const layers: { name: string; blob: string }[] = [];
-        for (let k = 0; k < 3; k++) {
-          const name = this.cfg.mapping[k];
-          if (!name) continue;
-          app.progress(`Sending ${name}`, 0.25 + k * 0.15);
-          layers.push({ name, blob: await this.upload(w[k]) });
+        for (let k = 0; k < rows.length; k++) {
+          app.progress(`Sending ${want[k].label} to ${rows[k].layer}`, 0.25 + (k / rows.length) * 0.45);
+          layers.push({ name: rows[k].layer, blob: await this.upload(data.get(want[k].id)!) });
         }
         app.progress('Unreal is updating the paint layers', 0.7);
         await this.json('POST', `/hp/weights?${query({ landscape: ls.id })}`, { width: t.w, height: t.h, clearOthers: this.cfg.clearOthers, layers }, 300);

@@ -5,6 +5,7 @@ import { Stroke, DEFAULT_BRUSH, applyRamp } from '../src/core/brush';
 import { generate, defaultGen, PRESETS } from '../src/core/generate';
 import * as F from '../src/core/filters';
 import { importSettings, presetSize } from '../src/export';
+import { DEFAULT_SURFACE, previewSim, PREVIEW_RES } from '../src/core/surface';
 
 const mk = (w = 64, h = 64) => {
   const t = new Terrain(w, h);
@@ -214,5 +215,21 @@ describe('engine scale', () => {
     expect(s).toContain('Z = 100.0000');
     expect(presetSize('unity', t)).toBe(1025);
     expect(presetSize('unreal', t)).toBe(1009);
+  });
+});
+
+describe('surface preview', () => {
+  it('shrinks the simulation with the resolution', () => {
+    const p = previewSim({ ...DEFAULT_SURFACE, res: 1024, droplets: 320000, lifetime: 60, smooth: 4 }, 2017, 2017);
+    expect(p.res).toBe(PREVIEW_RES);
+    expect(p.droplets).toBe(20000);   // 1/16 of the area
+    expect(p.lifetime).toBe(15);      // the same distance on the ground
+    expect(p.smooth).toBe(1);
+    expect(p.seed).toBe(DEFAULT_SURFACE.seed);
+  });
+  it('never works at a higher resolution than the full analysis', () => {
+    const p = previewSim({ ...DEFAULT_SURFACE, res: 1024 }, 129, 65);
+    expect(p.res).toBe(129);
+    expect(p.droplets).toBe(DEFAULT_SURFACE.droplets);
   });
 });

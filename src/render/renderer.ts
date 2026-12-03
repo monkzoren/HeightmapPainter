@@ -47,7 +47,7 @@ export class Renderer {
 
   private p2d!: Prog; private p3d!: Prog; private pBake!: Prog; private pWater!: Prog; private pSky!: Prog;
   private texH!: WebGLTexture;
-  private tex: Record<'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'P' | 'Ref' | 'Alb' | 'Light', WebGLTexture> = {} as any;
+  private tex: Record<'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'P' | 'Q' | 'O' | 'Ref' | 'Alb' | 'Light', WebGLTexture> = {} as any;
   hasLight = false;
   private vao2d!: WebGLVertexArrayObject;
   private vao3d!: WebGLVertexArrayObject;
@@ -126,7 +126,7 @@ export class Renderer {
     gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
 
     this.texH = this.mkTex(gl.NEAREST);
-    for (const k of ['A', 'B', 'C', 'D', 'E', 'F', 'P', 'Ref', 'Alb', 'Light'] as const) this.tex[k] = this.mkTex(gl.LINEAR);
+    for (const k of ['A', 'B', 'C', 'D', 'E', 'F', 'P', 'Q', 'O', 'Ref', 'Alb', 'Light'] as const) this.tex[k] = this.mkTex(gl.LINEAR);
   }
 
   private mkTex(filter: number) {
@@ -204,10 +204,11 @@ export class Renderer {
     this.surfaceChanged();
   }
 
-  setWind(C: Float32Array) {
+  /** The wind layers. They may be coarser than the rest of the analysis (a preview): pass their size. */
+  setWind(C: Float32Array, W = this.work.W, H = this.work.H) {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.tex.C);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, this.work.W, this.work.H, 0, gl.RGBA, gl.FLOAT, C);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, W, H, 0, gl.RGBA, gl.FLOAT, C);
     this.surfaceChanged();
   }
 
@@ -223,6 +224,19 @@ export class Renderer {
       gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
       gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
       gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+    }
+    this.surfaceChanged();
+  }
+
+  /**
+   * Layers read from Unreal, as the surface uses them: paint (RGBA8, the channels of the surface
+   * paint) and colour ramps (RGBA8, sRGB, premultiplied). null clears them.
+   */
+  setImported(m: { paint: Uint8Array; colour: Uint8Array; W: number; H: number } | null) {
+    const gl = this.gl, zero = new Uint8Array(4);
+    for (const [k, data] of [['Q', m?.paint], ['O', m?.colour]] as const) {
+      gl.bindTexture(gl.TEXTURE_2D, this.tex[k]);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, m?.W ?? 1, m?.H ?? 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, data ?? zero);
     }
     this.surfaceChanged();
   }
@@ -406,6 +420,12 @@ export class Renderer {
       gl.activeTexture(gl.TEXTURE1 + i);
       gl.bindTexture(gl.TEXTURE_2D, this.tex[k]);
       if (u[name]) gl.uniform1i(u[name], 1 + i);
+    });
+    // units 9 to 11 are taken by the export target, the light map and the albedo cache
+    ([['Q', 'uQ', 12], ['O', 'uO', 13]] as const).forEach(([k, name, unit]) => {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, this.tex[k]);
+      if (u[name]) gl.uniform1i(u[name], unit);
     });
     gl.uniform1f(u.uHasSurface, this.hasSurface ? 1 : 0);
     gl.uniform1f(u.uHasRef, this.hasRef ? 1 : 0);

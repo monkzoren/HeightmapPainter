@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { heightsFromUnreal, normaliseWeights, fitMap, defaultMap, sources, indexMask, mapProblem, mapOverlaps, texturePath, rowsPerRequest, ueToMetres, query, CHUNK } from '../src/link/protocol';
+import { heightsToUnreal, heightsFromUnreal, normaliseWeights, fitMap, defaultMap, sources, indexMask, mapProblem, mapOverlaps, composeRead, DEFAULT_RULE, texturePath, rowsPerRequest, ueToMetres, query, CHUNK } from '../src/link/protocol';
 
 describe('unreal link', () => {
   it('maps 16-bit landscape heights to metres like Unreal does', () => {
@@ -16,6 +16,17 @@ describe('unreal link', () => {
     expect(r.heightRange).toBeCloseTo(20); // 2560 / 128 m
     expect(r.worldSize).toBeCloseTo(4); // 2 gaps × 2 m
     expect(Array.from(r.data).map(v => +v.toFixed(4))).toEqual([0, 0.5, 1, 0, 0, 0]);
+  });
+
+  it('sends heights back exactly as they were pulled', () => {
+    const ls = { width: 4, height: 2, scale: { x: 100, y: 100, z: 37 } };
+    const raw = new Uint16Array([100, 32768, 40000, 65535, 20000, 20001, 20002, 31999]);
+    const r = heightsFromUnreal(raw, ls);
+    expect(Array.from(heightsToUnreal(r.data, r.heightRange, r.baseMetres, ls.scale.z))).toEqual(Array.from(raw));
+    // raising the terrain by a metre here raises it by a metre there (128 / 0.37 units)
+    const up = r.data.map(v => v + 1 / r.heightRange);
+    expect(heightsToUnreal(up, r.heightRange, r.baseMetres, ls.scale.z)[1] - raw[1]).toBe(Math.round(128 / 0.37));
+    expect(heightsToUnreal(up, r.heightRange, r.baseMetres, ls.scale.z)[3]).toBe(65535); // clamped
   });
 
   it('keeps a flat landscape usable', () => {
@@ -79,6 +90,25 @@ describe('unreal link', () => {
     expect(mapOverlaps(defaultMap().map(r => ({ ...r, layer: 'x' })), 'sediment')).toBe(false);
     expect(mapOverlaps([{ src: 'i0', layer: 'a' }, { src: 'i3', layer: 'b' }], 'desert')).toBe(false);
     expect(mapOverlaps([{ src: 'w0', layer: 'a' }, { src: 'w0', layer: 'b' }], 'desert')).toBe(true);
+  });
+
+  it('turns layers read from Unreal into surface paint and colour ramps', () => {
+    const w = new Uint8Array([0, 64, 128, 255]), other = new Uint8Array([255, 0, 0, 0]);
+    const rule = (p: object) => ({ ...DEFAULT_RULE, ...p });
+    // not read: nothing
+    expect(composeRead([{ data: w, rule: DEFAULT_RULE }], 4).paint.some(v => v > 0)).toBe(false);
+    // flow goes to the blue channel, through the curve (25 %..50 % → 0..1)
+    const { paint, colour } = composeRead([{ data: w, rule: rule({ use: 'flow', lo: 0.25, hi: 0.5 }) }, { data: other, rule: rule({ use: 'rock' }) }], 4);
+    expect([2, 6, 10, 14].map(i => paint[i])).toEqual([0, 1, 255, 255]);
+    expect([3, 7, 11, 15].map(i => paint[i])).toEqual([255, 0, 0, 0]);
+    expect(colour.some(v => v > 0)).toBe(false);
+    // a ramp: transparent at 0, the second colour and opaque at full; premultiplied
+    const r = composeRead([{ data: w, rule: rule({ use: 'ramp', from: '#000000', to: '#ff8000', opacity: 0.5 }) }], 4).colour;
+    expect(Array.from(r.subarray(0, 4))).toEqual([0, 0, 0, 0]);
+    expect(Array.from(r.subarray(12, 16))).toEqual([128, 64, 0, 128]);
+    // the strongest layer wins in a paint channel
+    const two = composeRead([{ data: w, rule: rule({ use: 'silt' }) }, { data: other, rule: rule({ use: 'silt' }) }], 4).paint;
+    expect([0, 4, 8, 12].map(i => two[i])).toEqual([255, 64, 128, 255]);
   });
 
   it('builds safe asset paths and requests', () => {

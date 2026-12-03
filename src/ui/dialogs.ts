@@ -8,7 +8,7 @@ import { OUTPUTS, PRESETS as EXPORT_PRESETS, presetSize, runExport, importSettin
 import type { FilterId } from '../workers/terrain.worker';
 import type { PickedFile } from '../platform';
 import { icon } from './icons';
-import { $, $$, esc, toast } from './dom';
+import { $, $$, esc, makeMovable, toast } from './dom';
 
 // ---------------------------------------------------------------- modal plumbing
 export function modal(html: string, cls = ''): { el: HTMLElement; close: () => void; onClose: (f: () => void) => void } {
@@ -456,6 +456,7 @@ export function openProcess(app: App, id: FilterId) {
       <button class="pill-btn primary" data-act="apply" disabled>Apply</button>
     </footer>`;
   card.classList.add('show');
+  makeMovable(card, 'header');
   app.layersChanged(false);
 
   const finish = (apply: boolean) => {
@@ -634,6 +635,11 @@ export function openExport(app: App) {
 }
 
 async function doExport(app: App, cfg: ExportConfig) {
+  // surface files come from the full analysis, never from a quick preview
+  if (app.surf.preview && cfg.outputs.some(id => OUTPUTS.find(o => o.id === id)?.surface)) {
+    await app.analyzeSurface();
+    if (app.surf.preview) return; // cancelled
+  }
   app.setBusy(true, 'Exporting');
   try {
     const files = await runExport(app, cfg);

@@ -29,7 +29,7 @@ const landscape = {
   id: '/Game/Maps/Desert.Desert:PersistentLevel.Landscape_0', label: 'Landscape_Desert',
   width: W, height: H, scale: { x: 400, y: 400, z: 100 }, locationZ: 0,
   layers: [{ name: 'Grass', hasInfo: true }, { name: 'DesertSand', hasInfo: true }, { name: 'Gravel', hasInfo: true }, { name: 'Cliff', hasInfo: true }, { name: 'Snow', hasInfo: false }],
-  editLayers: ['Layer'], revision: 1,
+  editLayers: ['Layer'], revision: 1, canPushHeights: true,
 };
 const blobs = new Map();
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
@@ -48,13 +48,39 @@ http.createServer((req, res) => {
     try {
       if (req.method === 'OPTIONS') return send(res, 204, '');
       if (u.pathname === '/hp/status') {
-        return send(res, 200, JSON.stringify({ plugin: 'HeightmapPainterLink', protocol: 1, engine: '5.2.1 (mock)', project: 'MockProject', landscapes: [landscape] }));
+        return send(res, 200, JSON.stringify({ plugin: 'HeightmapPainterLink', protocol: 3, engine: '5.2.1 (mock)', project: 'MockProject', landscapes: [landscape] }));
       }
       if (u.pathname === '/hp/heights') {
         if (q.landscape !== landscape.id) return fail(res, 404, 'No such landscape');
         const y0 = +q.y0, y1 = +q.y1;
         if (!(y0 >= 0 && y1 <= H && y1 > y0)) return fail(res, 400, 'Bad rows');
         const part = Buffer.from(heights.buffer, y0 * W * 2, (y1 - y0) * W * 2);
+        return send(res, 200, part, 'application/octet-stream');
+      }
+      if (u.pathname === '/hp/heights/set' && req.method === 'POST') {
+        const j = JSON.parse(body.toString());
+        if (j.width !== W || j.height !== H) return fail(res, 400, `Size ${j.width} × ${j.height} does not match the landscape (${W} × ${H})`);
+        const b = blobs.get(j.blob);
+        if (!b || b.length !== W * H * 2) return fail(res, 400, 'Missing or wrong-sized blob');
+        // like the plugin: kept apart from `heights`, so GET /hp/heights and the revision do not see it
+        const final = new Uint16Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.length));
+        let diff = 0, max = 0;
+        for (let i = 0; i < W * H; i++) { const d = Math.abs(final[i] - heights[i]); if (d) diff++; if (d > max) max = d; }
+        fs.writeFileSync(path.join(outDir, 'heights_final.r16'), b);
+        blobs.delete(j.blob);
+        log('heights', `${diff} texels differ from the base, by up to ${max}`);
+        return send(res, 200, JSON.stringify({ ok: true, editLayer: 'Heightmap Painter', created: false }));
+      }
+      if (u.pathname === '/hp/layer') {
+        if (q.landscape !== landscape.id) return fail(res, 404, 'No such landscape');
+        const k = landscape.layers.findIndex(l => l.name === q.layer), y0 = +q.y0, y1 = +q.y1;
+        if (k < 0) return fail(res, 404, 'No such paint layer');
+        if (!(y0 >= 0 && y1 <= H && y1 > y0)) return fail(res, 400, 'Bad rows');
+        // a soft blob per layer, in a different place for each
+        const part = Buffer.alloc((y1 - y0) * W), cx = W * (0.2 + 0.15 * k), cy = H * (0.75 - 0.12 * k), r = W * 0.18;
+        if (landscape.layers[k].hasInfo) for (let y = y0; y < y1; y++) for (let x = 0; x < W; x++) {
+          part[(y - y0) * W + x] = Math.round(255 * Math.max(0, 1 - Math.hypot(x - cx, y - cy) / r));
+        }
         return send(res, 200, part, 'application/octet-stream');
       }
       if (u.pathname === '/hp/blob' && req.method === 'POST') {

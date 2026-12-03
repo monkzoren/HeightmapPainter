@@ -3,7 +3,7 @@ import { History, layerSnapshot, type Entry } from './core/history';
 import { Stroke, applyRamp, DEFAULT_BRUSH, falloff, type BrushSettings, type SculptTool } from './core/brush';
 import { TileRecorder } from './core/history';
 import { JobRunner, isCancel } from './core/jobs';
-import { DEFAULT_SURFACE, type SurfaceData, type SurfaceSettings } from './core/surface';
+import { DEFAULT_SURFACE, previewSim, type SurfaceData, type SurfaceSettings } from './core/surface';
 import { smoothstep } from './core/noise';
 import { zoneStats, initialSlots, correctSlots, zoneError, MAIN_ZONES, type ZoneStats } from './core/calibrate';
 import { Renderer, DISPLAYS, type Display } from './render/renderer';
@@ -13,7 +13,7 @@ import type { Platform, ProjectMeta } from './platform';
 import { saveProject, loadProject, metaOf, thumbnail, canvasBlob, type SavedView } from './project';
 import { icon } from './ui/icons';
 import { $, $$, esc, toast, popup } from './ui/dom';
-import { renderLayers, bindLayers, renderInspector, bindInspector, renderCtxbar, bindCtxbar } from './ui/panels';
+import { renderLayers, bindLayers, renderInspector, bindInspector, renderCtxbar, bindCtxbar, surfaceStatus } from './ui/panels';
 import { Library } from './ui/library';
 import { UnrealLink } from './link/unreal';
 import { openUnreal } from './ui/unreal';
@@ -78,11 +78,15 @@ export class App {
   surf = {
     data: null as SurfaceData | null, stale: false, running: false, ms: 0,
     P: null as Uint8ClampedArray | null, W: 0, H: 0, paintDirty: false,
-    windWanted: false, windRunning: false, refPixels: null as Uint8ClampedArray | null,
+    windWanted: false, windRunning: false,
+    /** True while the surface shown comes from the quick preview analysis, not the full one. */
+    preview: false, refPixels: null as Uint8ClampedArray | null,
     refBitmap: null as ImageBitmap | null, calibrating: false, calibReport: null as { target: ZoneStats; rendered: ZoneStats } | null,
   };
   terrainJobs = new JobRunner<TerrainJob>(() => new Worker(new URL('./workers/terrain.worker.ts', import.meta.url), { type: 'module' }));
   surfaceJobs = new JobRunner<any>(() => new Worker(new URL('./workers/surface.worker.ts', import.meta.url), { type: 'module' }));
+  /** A second surface worker for quick previews, so they never wait behind a full analysis. */
+  previewJobs = new JobRunner<any>(() => new Worker(new URL('./workers/surface.worker.ts', import.meta.url), { type: 'module' }));
   projects: ProjectMeta[] = [];
   library!: Library;
   lastExport: any = load('lastExport', null);
@@ -151,7 +155,9 @@ export class App {
     this.t = t;
     this.hist.clear();
     if (opts.surface) { this.S = opts.surface; this.r.surface = this.S; }
-    this.surf.data = null; this.surf.stale = false;
+    this.surf.data = null; this.surf.stale = false; this.surf.preview = false;
+    this.heightVersion++;
+    this.link.dropRead();
     this.surf.P = opts.paint?.P ?? null; this.surf.W = opts.paint?.W ?? 0; this.surf.H = opts.paint?.H ?? 0; this.surf.paintDirty = false;
     this.r.setSurfaceData(null);
     if (this.surf.P) this.r.setPaint(this.surf.P, this.surf.W, this.surf.H);
@@ -230,6 +236,7 @@ export class App {
   }
 
   private heightChanged() {
+    this.heightVersion++;
     if (this.surf.data && !this.surf.stale) { this.surf.stale = true; this.refreshSurfacePill(); }
   }
 
@@ -468,6 +475,7 @@ export class App {
       if (this.t !== jobT) return;
       this.surf.data = d;
       this.surf.stale = false;
+      this.surf.preview = false;
       this.surf.ms = d.ms;
       if (!this.surf.P || this.surf.W !== d.W || this.surf.H !== d.H) {
         if (this.surf.P) toast('Surface resolution changed – painted surface was reset');
@@ -497,18 +505,95 @@ export class App {
     this.surf.windRunning = true;
     try {
       const r = await this.surfaceJobs.run<{ C: Float32Array }>({ cmd: 'wind', params: this.windParams() });
-      this.r.setWind(r.C);
+      // keep it with the analysis, so it survives switching back from a preview
+      if (this.surf.data) { this.surf.data.C = r.C; if (!this.surf.preview) this.r.setWind(r.C); else this.r.setWind(r.C, this.surf.data.W, this.surf.data.H); }
     } catch { /* cancelled or no cache: ignore */ }
     this.surf.windRunning = false;
     this.pumpWind();
   }
 
-  surfaceSettingChanged(kind: 'sim' | 'wind' | 'live') {
+  // ------------------------------------------------------------------ quick preview
+  // While a Simulation or Wind slider is dragged, a second worker analyses the terrain at
+  // PREVIEW_RES. A simulation preview replaces the whole surface until the next full analysis;
+  // a wind preview only replaces the wind layers, until the full wind arrives.
+  /** Bumped whenever the composited heights change; the Unreal live link re-sends the heightmap when it moves. */
+  heightVersion = 0;
+  private prev = { wanted: '' as '' | 'sim' | 'wind', running: false, heights: -1, sim: '' };
+
+  private requestPreview(kind: 'sim' | 'wind') {
+    if (!this.t || !this.surf.data) return;
+    if (kind === 'sim' || !this.prev.wanted) this.prev.wanted = kind;
+    void this.pumpPreview();
+  }
+  private async pumpPreview() {
+    const p = this.prev, t = this.t;
+    if (p.running || !p.wanted || !t || !this.surf.data) return;
+    const kind = p.wanted, heights = this.heightVersion;
+    p.wanted = '';
+    p.running = true;
+    try {
+      const sim = previewSim(this.S, t.w, t.h), key = JSON.stringify(sim);
+      // the preview worker keeps the heights and the last simulation: only redo what changed
+      if (kind === 'sim' || p.heights !== heights || p.sim !== key) {
+        const fresh = p.heights !== heights, data = fresh ? t.comp.slice() : null;
+        const d = await this.previewJobs.run<SurfaceData>(
+          { cmd: 'analyze', w: t.w, h: t.h, data, params: { ...sim, cell: t.cell, range: t.heightRange, wind: this.windParams() } }, data ? [data.buffer] : []);
+        p.heights = heights; p.sim = key;
+        if (this.t !== t || this.heightVersion !== heights) return;
+        if (kind === 'sim' || this.surf.preview) {
+          this.surf.preview = true;
+          this.r.setSurfaceData(d);
+          this.refreshSurfacePill();
+          this.refreshSurfaceStatus();
+        } else this.r.setWind(this.keepChannels(d.C, d.W, d.H), d.W, d.H);
+      } else {
+        const r = await this.previewJobs.run<{ C: Float32Array }>({ cmd: 'wind', params: this.windParams() });
+        if (this.t !== t || this.heightVersion !== heights) return;
+        const L = Math.max(t.w, t.h), s = Math.max(1, L / sim.res), W = Math.max(4, Math.round(t.w / s)), H = Math.max(4, Math.round(t.h / s));
+        this.r.setWind(this.surf.preview ? r.C : this.keepChannels(r.C, W, H), W, H);
+      }
+    } catch (e) {
+      p.heights = -1; // the worker may have lost its state
+      if (!isCancel(e)) console.error(e);
+    } finally {
+      p.running = false;
+      void this.pumpPreview();
+    }
+  }
+
+  /**
+   * A wind preview over the full analysis: its fourth channel is the river beds, which belong to
+   * the water simulation. Takes them from the full analysis (the strongest in each coarse texel),
+   * so the channels do not move while the wind is dragged.
+   */
+  private keepChannels(C: Float32Array, W: number, H: number): Float32Array {
+    const d = this.surf.data;
+    if (!d) return C;
+    for (let y = 0; y < H; y++) {
+      const y0 = Math.floor((y * d.H) / H), y1 = Math.max(y0 + 1, Math.floor(((y + 1) * d.H) / H));
+      for (let x = 0; x < W; x++) {
+        const x0 = Math.floor((x * d.W) / W), x1 = Math.max(x0 + 1, Math.floor(((x + 1) * d.W) / W));
+        let m = 0;
+        for (let yy = y0; yy < y1 && yy < d.H; yy++) for (let xx = x0; xx < x1 && xx < d.W; xx++) { const v = d.C[(yy * d.W + xx) * 4 + 3]; if (v > m) m = v; }
+        C[(y * W + x) * 4 + 3] = m;
+      }
+    }
+    return C;
+  }
+
+  /** A surface slider moved. `dragging`: more changes are coming (show a preview, do the full work on release). */
+  surfaceSettingChanged(kind: 'sim' | 'wind' | 'live', dragging = false) {
     store('surface', this.S);
-    if (kind === 'wind') this.requestWind();
-    if (kind === 'sim') { this.surf.stale = true; this.refreshSurfacePill(); }
+    if (kind === 'wind') { if (dragging) this.requestPreview('wind'); else this.requestWind(); }
+    if (kind === 'sim') { this.surf.stale = true; this.refreshSurfacePill(); if (dragging) this.requestPreview('sim'); }
     this.r.surfaceChanged();
     this.scheduleSave();
+  }
+
+  /** The one-line status under the Surface heading, without rebuilding the sliders being dragged. */
+  refreshSurfaceStatus() {
+    const el = document.getElementById('surface-status');
+    if (el) el.innerHTML = surfaceStatus(this);
   }
 
   refreshSurfacePill() {
@@ -517,8 +602,8 @@ export class App {
     const wantSurface = this.ws === 'surface' || !!DISPLAYS.find(d => d.id === this.r.display)?.surface;
     const show = !!this.t && wantSurface && !this.surf.running && (!this.surf.data || this.surf.stale);
     pill.classList.toggle('show', show);
-    $('#surface-pill-label').textContent = this.surf.data ? 'Terrain changed since the surface analysis' : 'Surface not analysed yet';
-    $('#surface-pill-btn').textContent = this.surf.data ? 'Update' : 'Analyse';
+    $('#surface-pill-label').textContent = this.surf.preview ? 'Quick preview of the new settings' : this.surf.data ? 'Terrain or settings changed since the surface analysis' : 'Surface not analysed yet';
+    $('#surface-pill-btn').textContent = this.surf.preview ? 'Run full analysis' : this.surf.data ? 'Update' : 'Analyse';
   }
 
   private paintStamp(cx: number, cy: number) {
@@ -640,6 +725,7 @@ export class App {
     document.body.classList.toggle('is-empty', empty);
     const ti = $<HTMLInputElement>('#doc-title');
     if (document.activeElement !== ti) ti.value = this.t?.title ?? '';
+    ti.size = Math.max(6, ti.value.length + 1); // only as wide as the name, so the bar beside it moves the window
     $$<HTMLButtonElement>('[data-needs-doc]').forEach(b => (b.disabled = empty));
   }
 
@@ -984,6 +1070,7 @@ export class App {
     $('#surface-pill-btn').addEventListener('click', () => void this.analyzeSurface());
 
     const ti = $<HTMLInputElement>('#doc-title');
+    ti.addEventListener('input', () => { ti.size = Math.max(6, ti.value.length + 1); });
     ti.addEventListener('change', () => {
       if (!this.t) return;
       this.t.title = ti.value.trim() || 'Untitled terrain';
@@ -1016,7 +1103,13 @@ export class App {
     $('#win-min').addEventListener('click', () => p.win.minimize());
     $('#win-max').addEventListener('click', () => p.win.toggleMaximize());
     $('#win-close').addEventListener('click', async () => { await this.flush(); p.win.close(); });
-    $('.topbar').addEventListener('dblclick', e => { if ((e.target as HTMLElement).hasAttribute('data-tauri-drag-region')) p.win.toggleMaximize(); });
+    // the whole top bar moves the window, except its controls (the window has no system title bar)
+    $('.topbar').addEventListener('mousedown', e => {
+      if (e.button !== 0 || (e.target as HTMLElement).closest('button, input, select, a')) return;
+      e.preventDefault();
+      (document.activeElement as HTMLElement | null)?.blur();
+      if (e.detail === 2) p.win.toggleMaximize(); else p.win.startDragging();
+    });
     window.addEventListener('blur', () => void this.flush());
     document.addEventListener('visibilitychange', () => { if (document.hidden) void this.flush(); });
     window.addEventListener('beforeunload', () => void this.flush());
@@ -1130,7 +1223,12 @@ export class App {
     $$('.pin').forEach(b => b.addEventListener('click', () => this.togglePin(b.dataset.pin!)));
     for (const [panel, edge] of [[side, 'right'], [hist, 'bottom']] as const) {
       let tm = 0;
-      const show = () => { clearTimeout(tm); panel.classList.add('reveal'); };
+      const show = () => {
+        clearTimeout(tm);
+        // the projects strip slides over the canvas only, not over a pinned side panel
+        if (edge === 'bottom') panel.style.right = `${Math.max(8, window.innerWidth - stage.getBoundingClientRect().right)}px`;
+        panel.classList.add('reveal');
+      };
       const hide = () => {
         clearTimeout(tm);
         tm = window.setTimeout(() => {
@@ -1198,8 +1296,8 @@ function shell(app: App): string {
     `<button class="tb ${cls}" id="${id}" title="${tip}" ${attrs}>${icon(ic, 20)}<span>${label}</span></button>`;
   return `
   <div class="app">
-    <header class="topbar" data-tauri-drag-region>
-      <div class="brand" data-tauri-drag-region><span class="logo">${icon('mountain', 18)}</span><b>Heightmap Painter</b></div>
+    <header class="topbar">
+      <div class="brand"><span class="logo">${icon('mountain', 18)}</span><b>Heightmap Painter</b></div>
       <div class="group">
         <div class="split">
           ${tb('btn-new', 'plus', 'New', `New terrain (${MOD}+N)`, 'accent')}
@@ -1211,7 +1309,7 @@ function shell(app: App): string {
         <button class="tb icon-only" id="btn-undo" title="Undo (${MOD}+Z)">${icon('undo', 18)}</button>
         <button class="tb icon-only" id="btn-redo" title="Redo (${MOD}+Shift+Z)">${icon('redo', 18)}</button>
       </div>
-      <div class="title-wrap" data-tauri-drag-region>
+      <div class="title-wrap">
         <input id="doc-title" spellcheck="false" aria-label="Terrain name">
       </div>
       <div class="seg ws-seg" role="tablist" aria-label="Workspace">

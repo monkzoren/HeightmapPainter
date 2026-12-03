@@ -62,3 +62,30 @@ export function popup(menu: HTMLElement, anchor: HTMLElement, onClose?: () => vo
   });
   return () => { menu.classList.remove('open'); window.removeEventListener('pointerdown', close, true); window.removeEventListener('keydown', close, true); };
 }
+
+/**
+ * Lets a floating panel be moved by dragging the part matched by `handle` (not its buttons or
+ * fields). The panel stays inside the window, and keeps its place while the page is open.
+ */
+export function makeMovable(panel: HTMLElement, handle: string) {
+  if (panel.dataset.movable) return;
+  panel.dataset.movable = '1';
+  const place = (x: number, y: number) => {
+    const r = panel.getBoundingClientRect();
+    panel.style.left = `${Math.max(4, Math.min(window.innerWidth - r.width - 4, x))}px`;
+    panel.style.top = `${Math.max(4, Math.min(window.innerHeight - 40, y))}px`;
+    panel.style.right = 'auto';
+  };
+  panel.addEventListener('pointerdown', e => {
+    const tg = e.target as HTMLElement, h = tg.closest(handle);
+    if (e.button !== 0 || !h || !panel.contains(h) || tg.closest('button, input, select, a')) return;
+    e.preventDefault();
+    const r = panel.getBoundingClientRect(), dx = e.clientX - r.left, dy = e.clientY - r.top;
+    const move = (ev: PointerEvent) => place(ev.clientX - dx, ev.clientY - dy);
+    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  });
+  // keep it reachable when the window gets smaller
+  window.addEventListener('resize', () => { if (panel.style.left) { const r = panel.getBoundingClientRect(); place(r.left, r.top); } });
+}

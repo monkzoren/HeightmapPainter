@@ -1,12 +1,26 @@
-Heightmap Painter 0.3.1
+Heightmap Painter 0.4.0
 
 ## Downloads
 - **Windows:** `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer. Uses the WebView2 runtime that ships with Windows 10/11.
 - **macOS:** `.dmg`
 - **Linux:** `.deb` or `.AppImage`
-- **Unreal Engine 5.2 plugin:** `HeightmapPainterLink-plugin.zip` (source; unzip into your project's `Plugins` folder, see [unreal/README.md](https://github.com/monkzoren/HeightmapPainter/blob/main/unreal/README.md))
+- **Unreal Engine 5.2 plugin:** `HeightmapPainterLink-plugin.zip` (source; unzip into your project's `Plugins` folder, replacing the old one, see [unreal/README.md](https://github.com/monkzoren/HeightmapPainter/blob/main/unreal/README.md))
 
 Builds are not code-signed yet: on Windows choose **More info → Run anyway** at the SmartScreen prompt; on macOS right-click → Open.
+
+## New in 0.4.0
+**Update the Unreal plugin too.** The app and the plugin now speak protocol 4; with the 0.3 plugin, pulling and sending paint layers still work, and the app tells you what needs the new one. The new plugin code has not been compiled in an engine yet: please report build errors as an issue.
+
+- **Shapes:** non-destructive hills, plateaus, pits, ridges and levelled areas (Layers → the circle button). Drag their handles on the terrain in 2D or 3D. A shape can raise or lower the ground, level it to a height, or apply noise, terraces, smoothing or levels inside itself only. **Rasterise** turns one into a sculpt layer.
+- **Biomes:** tick **Biome** on a shape. Its area colours the surface and can be sent to Unreal as a paint layer. Neighbouring biomes cross-fade over a blend band instead of meeting in a line.
+- **Biomes from Unreal volumes:** tag any actor `Biome:Name` (and `BiomeShape:Ellipse` for a round one), press **Read biome volumes**, and each becomes a biome layer that follows the actor. Needs the 0.4 plugin.
+- **Node graphs:** a layer made from the terrain below by nodes you wire up: generator, noise, terraces, smooth, levels, edge falloff, thermal and hydraulic erosion, masks (slope, height, shape), mix by mask, blend. Erosion nodes are worked out in the background.
+- **Send the heightmap to Unreal:** tick **Heightmap** in the Send section. The app keeps its heights in an edit layer of its own, **Heightmap Painter**, and never changes your other edit layers. Needs **Enable Edit Layers** on the landscape and the 0.4 plugin.
+- **Choose what goes to which paint layer:** each row sends a weight, a mask, a colour layer or a biome to the Unreal layer you pick; add and remove rows.
+- **Read paint layers from Unreal:** use the landscape's existing paint layers to colour the surface, as silt, debris, water, rock or a colour ramp. Needs the 0.4 plugin.
+- **Quick previews:** Simulation and Wind sliders show a coarse preview while you drag instead of waiting for the full run.
+- **Fixes:** the window can be dragged from anywhere on the top bar; the Export button is one piece again; the Projects strip has its panel back and no longer covers the side panel; the erosion / filter panel can be moved.
+- **Known cost:** a full recomposite of plain layers takes about 1.5 to 2 times as long as in 0.3. Brush strokes are not affected.
 
 ## Fixed in 0.3.1
 - **Windows: "Can't start the 3D renderer — link error".** Direct3D's shader compiler (which WebView2 uses on Windows) took over two minutes to compile the 2D view shader, and the app gave up. It now compiles in about 2 seconds; the picture is unchanged. CI now compiles every shader on Windows on each change, and the renderer error names the failing shader and the GPU.

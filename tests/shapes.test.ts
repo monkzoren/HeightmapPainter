@@ -1,0 +1,118 @@
+import { describe, it, expect } from 'vitest';
+import { Terrain } from '../src/core/terrain';
+import { Evaluator } from '../src/core/graph';
+import { OPS, stackGraph } from '../src/core/ops';
+import { fadeAt, newShape, shapeBounds, shapeField, geoOf, type Shape } from '../src/core/shapes';
+
+const W = 200, H = 160;
+const terrain = () => { const t = new Terrain(W, H); t.worldSize = 199 * 5; t.heightRange = 100; return t; }; // 5 m per texel
+const shape = (p: Partial<Shape>): Shape => ({ ...newShape('hill', 995, 795), rough: 0, ...p });
+const at = (t: Terrain, mx: number, my: number) => t.comp[Math.round(my / t.cell) * t.w + Math.round(mx / t.cell)];
+
+describe('shapes', () => {
+  it('fades from the footprint to the end of the falloff', () => {
+    const e = geoOf(shape({ kind: 'ellipse', x: 500, y: 400, rx: 100, ry: 50, rot: 0, falloff: 40 }));
+    expect(fadeAt(e, 500, 400)).toBeLessThan(0);
+    expect(fadeAt(e, 600, 400)).toBeCloseTo(0);       // on the footprint, along x
+    expect(fadeAt(e, 500, 450)).toBeCloseTo(0);       // and along y
+    expect(fadeAt(e, 640, 400)).toBeCloseTo(1);       // end of the falloff
+    expect(fadeAt(e, 500, 490)).toBeCloseTo(1);
+    expect(fadeAt(e, 620, 400)).toBeGreaterThan(0.3);
+    expect(fadeAt(e, 620, 400)).toBeLessThan(0.7);
+    // turned a quarter: the long axis now runs along y
+    expect(fadeAt({ ...e, rot: 90 }, 500, 500)).toBeCloseTo(0);
+    const r = geoOf(shape({ kind: 'rect', x: 500, y: 400, rx: 100, ry: 50, rot: 0, falloff: 40 }));
+    expect(fadeAt(r, 599, 449)).toBeLessThan(0);
+    expect(fadeAt(r, 620, 400)).toBeCloseTo(0.5);
+    expect(fadeAt(r, 600 + 40, 450 + 40)).toBeGreaterThan(1); // corners are rounded
+    const l = geoOf(shape({ kind: 'line', x: 300, y: 400, x2: 700, y2: 400, rx: 20, falloff: 60 }));
+    expect(fadeAt(l, 500, 410)).toBeLessThan(0);
+    expect(fadeAt(l, 500, 450)).toBeCloseTo(0.5);
+    expect(fadeAt(l, 760, 400)).toBeCloseTo(2 / 3);    // round caps at the ends
+  });
+
+  it('raises the terrain by its height, on top of what is below', () => {
+    const t = terrain();
+    t.addLayer({ name: 'base', blend: 'normal' }).data.fill(0.2);
+    t.addLayer({ name: 'hill', kind: 'shape', shape: shape({ x: 500, y: 400, rx: 60, ry: 60, falloff: 100, amount: 30 }) });
+    t.composite();
+    expect(at(t, 500, 400)).toBeCloseTo(0.2 + 30 / 100);
+    expect(at(t, 500 + 60 + 50, 400)).toBeCloseTo(0.2 + 0.15, 2); // half way down a smooth profile
+    expect(at(t, 900, 100)).toBeCloseTo(0.2);
+    expect(t.layers[1].data.length).toBe(0); // a shape stores no heights
+    // lowering, and the layer's opacity
+    t.layers[1].shape!.amount = -30; t.layers[1].opacity = 0.5;
+    t.composite();
+    expect(at(t, 500, 400)).toBeCloseTo(0.2 - 0.15);
+  });
+
+  it('levels the terrain to a height', () => {
+    const t = terrain(), base = t.addLayer({ name: 'base', blend: 'normal' });
+    for (let i = 0; i < base.data.length; i++) base.data[i] = (i % W) / W; // a slope
+    t.addLayer({ name: 'pad', kind: 'shape', shape: shape({ kind: 'rect', x: 500, y: 400, rx: 80, ry: 60, falloff: 50, mode: 'set', amount: 40 }) });
+    t.composite();
+    expect(at(t, 500, 400)).toBeCloseTo(0.4);
+    expect(at(t, 440, 360)).toBeCloseTo(0.4);
+    expect(at(t, 50, 400)).toBeCloseTo(10 / W); // untouched outside
+  });
+
+  it('redraws only the shape after it moves, and matches a full recompute', () => {
+    const t = terrain();
+    t.addLayer({ name: 'base', blend: 'normal' }).data.fill(0.1);
+    const l = t.addLayer({ name: 'ridge', kind: 'shape', shape: shape({ kind: 'line', x: 200, y: 200, x2: 600, y2: 500, rx: 15, falloff: 70, amount: 25, rough: 0.3 }) });
+    t.composite();
+    const before = shapeBounds(l.shape!, t.cell, W, H)!;
+    l.shape = { ...l.shape!, x: 260, y: 150, x2: 700, y2: 420 };
+    const after = shapeBounds(l.shape, t.cell, W, H)!;
+    t.composite({ x0: Math.min(before.x0, after.x0), y0: Math.min(before.y0, after.y0), x1: Math.max(before.x1, after.x1), y1: Math.max(before.y1, after.y1) });
+    const partial = t.comp.slice();
+    const fresh = terrain();
+    fresh.addLayer({ name: 'base', blend: 'normal' }).data.fill(0.1);
+    fresh.addLayer({ name: 'ridge', kind: 'shape', shape: l.shape });
+    fresh.composite();
+    let m = 0; for (let i = 0; i < partial.length; i++) m = Math.max(m, Math.abs(partial[i] - fresh.comp[i]));
+    expect(m).toBe(0);
+  });
+
+  it('draws the same in tiles as in one piece, and keeps the drawing when only the height changes', () => {
+    const s = shape({ kind: 'ellipse', x: 480, y: 390, rx: 120, ry: 70, rot: 30, falloff: 90, rough: 0.5, roughScale: 60 });
+    const whole = shapeField(geoOf(s), { w: W, h: H, cell: 5, range: 100 });
+    const ev = new Evaluator({ w: W, h: H, cell: 1, range: 1 }, OPS, new Map(), { tile: 32 });
+    const layer = { id: 'a', blend: 'add' as const, opacity: 1, visible: true, shape: s };
+    const g = stackGraph([layer], 5, 100);
+    const tiled = ev.field(g, 's:a');
+    let m = 0; for (let i = 0; i < whole.length; i++) m = Math.max(m, Math.abs(whole[i] - tiled[i]));
+    expect(m).toBe(0);
+    expect(Math.max(...whole)).toBe(1);
+    ev.resetStats();
+    ev.field(stackGraph([{ ...layer, shape: { ...s, amount: 55 } }], 5, 100));
+    expect(ev.stats.runs['s:a']).toBeUndefined(); // the strength field came from the cache
+    ev.field(stackGraph([{ ...layer, shape: { ...s, falloff: 30 } }], 5, 100));
+    expect(ev.stats.runs['s:a']).toBeGreaterThan(0);
+  });
+
+  it('turns into stored heights that give the same terrain', () => {
+    const t = terrain(), base = t.addLayer({ name: 'base', blend: 'normal' });
+    for (let i = 0; i < base.data.length; i++) base.data[i] = 0.3 + 0.2 * Math.sin(i / 37);
+    const l = t.addLayer({ name: 'pad', kind: 'shape', opacity: 0.8, shape: shape({ kind: 'rect', x: 500, y: 400, rx: 90, ry: 50, rot: 20, falloff: 60, mode: 'set', amount: 35 }) });
+    t.addLayer({ name: 'top' }).data.fill(0.01);
+    t.composite();
+    const want = t.comp.slice();
+    const data = t.contribution(l);
+    Object.assign(l, { data, shape: undefined, kind: 'sculpt', blend: 'add', opacity: 1 });
+    l.version++;
+    t.composite();
+    let m = 0; for (let i = 0; i < want.length; i++) m = Math.max(m, Math.abs(want[i] - t.comp[i]));
+    expect(m).toBeLessThan(1e-6);
+  });
+
+  it('knows which texels it can change', () => {
+    const s = geoOf(shape({ kind: 'ellipse', x: 500, y: 400, rx: 50, ry: 50, falloff: 50, rough: 0 }));
+    const b = shapeBounds(s, 5, W, H)!;
+    expect(b.x0).toBeLessThanOrEqual(Math.floor((500 - 100) / 5));
+    expect(b.x1).toBeGreaterThanOrEqual(Math.ceil((500 + 100) / 5));
+    expect(shapeBounds({ ...s, x: -5000 }, 5, W, H)).toBeNull();
+    const f = shapeField(s, { w: W, h: H, cell: 5, range: 100 });
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (f[y * W + x] > 0) expect(x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1).toBe(true);
+  });
+});

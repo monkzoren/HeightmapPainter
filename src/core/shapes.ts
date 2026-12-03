@@ -1,0 +1,146 @@
+// Shapes: hills, plateaus, pits and ridges described by a few numbers instead of painted
+// heights. A shape layer stays editable for ever: move it, resize it, change its height.
+//
+// A shape is a footprint (ellipse, rectangle or line) with a falloff around it. Inside the
+// footprint its strength is 1, beyond the falloff 0, and in between it follows a profile.
+// That strength either raises or lowers the terrain, or pulls it to a fixed height.
+
+import type { Ctx } from './filters';
+import { fractal } from './noise';
+import type { Rect } from './terrain';
+
+export type Footprint = 'ellipse' | 'rect' | 'line';
+export type Profile = 'smooth' | 'linear' | 'round' | 'sharp';
+
+/** Where a shape is and how it fades. Distances in metres from the terrain's top-left corner. */
+export interface ShapeGeo {
+  kind: Footprint;
+  /** Centre (ellipse, rectangle) or start (line). */
+  x: number; y: number;
+  /** End of a line. */
+  x2: number; y2: number;
+  /** Half size along its own axes. A line uses rx as its half width. */
+  rx: number; ry: number;
+  /** Rotation in degrees (ellipse, rectangle). */
+  rot: number;
+  /** Width of the fade around the footprint. */
+  falloff: number;
+  profile: Profile;
+  /** Irregular outline: 0 = clean, 1 = strongly broken up. */
+  rough: number;
+  /** Size of the irregularities in metres. */
+  roughScale: number;
+  seed: number;
+}
+
+export interface Shape extends ShapeGeo {
+  /** 'add': raise or lower by `amount` metres. 'set': pull the terrain to a height of `amount` metres. */
+  mode: 'add' | 'set';
+  amount: number;
+}
+
+export const PROFILES: { id: Profile; label: string; tip: string }[] = [
+  { id: 'smooth', label: 'Smooth', tip: 'Eases in and out: hills, soft pits' },
+  { id: 'round', label: 'Round', tip: 'Dome: steep at the foot, flat on top' },
+  { id: 'linear', label: 'Straight', tip: 'Even slope: cones, ramps, embankments' },
+  { id: 'sharp', label: 'Sharp', tip: 'Gentle foot, steep near the top: peaks' },
+];
+
+export const SHAPE_PRESETS: { id: string; label: string; icon: string; tip: string; make: (size: number) => Partial<Shape> }[] = [
+  { id: 'hill', label: 'Hill', icon: 'ellipse', tip: 'A rounded hill', make: s => ({ kind: 'ellipse', rx: s * 0.02, ry: s * 0.02, falloff: s * 0.12, profile: 'smooth', mode: 'add', amount: s * 0.04, rough: 0.15 }) },
+  { id: 'plateau', label: 'Plateau', icon: 'rect', tip: 'A flat-topped block with sloping sides', make: s => ({ kind: 'rect', rx: s * 0.1, ry: s * 0.07, falloff: s * 0.04, profile: 'round', mode: 'add', amount: s * 0.03, rough: 0.25 }) },
+  { id: 'pit', label: 'Pit', icon: 'ellipse', tip: 'A hollow or crater floor', make: s => ({ kind: 'ellipse', rx: s * 0.05, ry: s * 0.05, falloff: s * 0.06, profile: 'round', mode: 'add', amount: -s * 0.025, rough: 0.1 }) },
+  { id: 'ridge', label: 'Ridge', icon: 'line', tip: 'A ridge between two points; a negative height makes a valley', make: s => ({ kind: 'line', rx: s * 0.01, falloff: s * 0.08, profile: 'sharp', mode: 'add', amount: s * 0.04, rough: 0.2 }) },
+  { id: 'level', label: 'Levelled area', icon: 'rect', tip: 'Flattens the ground to one height: building sites, lake beds, roads', make: s => ({ kind: 'rect', rx: s * 0.08, ry: s * 0.06, falloff: s * 0.04, profile: 'smooth', mode: 'set', amount: 0, rough: 0 }) },
+];
+
+/** A new shape in the middle of a terrain `w` × `h` metres. */
+export function newShape(preset: string, w: number, h: number): Shape {
+  const s = Math.max(w, h);
+  const base: Shape = {
+    kind: 'ellipse', x: w / 2, y: h / 2, x2: w / 2 + s * 0.15, y2: h / 2, rx: s * 0.05, ry: s * 0.05, rot: 0, falloff: s * 0.08,
+    profile: 'smooth', rough: 0, roughScale: s * 0.03, seed: 1, mode: 'add', amount: s * 0.03,
+  };
+  const out = { ...base, ...(SHAPE_PRESETS.find(p => p.id === preset) ?? SHAPE_PRESETS[0]).make(s) };
+  if (out.kind === 'line') { out.x = w / 2 - s * 0.15; out.x2 = w / 2 + s * 0.15; }
+  return out;
+}
+
+/** The geometry alone (what the strength field depends on). */
+export function geoOf(s: Shape): ShapeGeo {
+  const { mode: _m, amount: _a, ...geo } = s;
+  return geo;
+}
+
+/** Furthest the shape reaches from its anchor points, in metres. */
+function extent(s: ShapeGeo): number {
+  const fade = s.falloff * (1 + Math.max(0, s.rough));
+  return (s.kind === 'line' ? Math.abs(s.rx) : Math.hypot(s.rx, s.ry)) + fade;
+}
+
+/** Texels the shape can change, on a field `w` × `h` texels of `cell` metres (inclusive), or null if it lies outside. */
+export function shapeBounds(s: ShapeGeo, cell: number, w: number, h: number): Rect | null {
+  const e = extent(s);
+  const xs = s.kind === 'line' ? [s.x, s.x2] : [s.x], ys = s.kind === 'line' ? [s.y, s.y2] : [s.y];
+  const x0 = Math.max(0, Math.floor((Math.min(...xs) - e) / cell)), x1 = Math.min(w - 1, Math.ceil((Math.max(...xs) + e) / cell));
+  const y0 = Math.max(0, Math.floor((Math.min(...ys) - e) / cell)), y1 = Math.min(h - 1, Math.ceil((Math.max(...ys) + e) / cell));
+  return x1 < x0 || y1 < y0 ? null : { x0, y0, x1, y1 };
+}
+
+const PROFILE_FN: Record<Profile, (s: number) => number> = {
+  smooth: s => s * s * (3 - 2 * s),
+  linear: s => s,
+  round: s => Math.sqrt(1 - (1 - s) * (1 - s)),
+  sharp: s => s * s,
+};
+
+/**
+ * How far a point is through the fade: 0 or less inside the footprint, 1 or more beyond the
+ * falloff. `px`, `py` in metres.
+ */
+export function fadeAt(s: ShapeGeo, px: number, py: number): number {
+  const F = Math.max(1e-6, s.falloff);
+  if (s.kind === 'line') {
+    const vx = s.x2 - s.x, vy = s.y2 - s.y, L2 = vx * vx + vy * vy;
+    const u = L2 > 0 ? Math.min(1, Math.max(0, ((px - s.x) * vx + (py - s.y) * vy) / L2)) : 0;
+    return (Math.hypot(px - s.x - vx * u, py - s.y - vy * u) - Math.abs(s.rx)) / F;
+  }
+  const a = (s.rot * Math.PI) / 180, c = Math.cos(a), sn = Math.sin(a);
+  const dx = px - s.x, dy = py - s.y, u = dx * c + dy * sn, v = -dx * sn + dy * c;
+  const rx = Math.max(1e-6, Math.abs(s.rx)), ry = Math.max(1e-6, Math.abs(s.ry));
+  if (s.kind === 'rect') {
+    // distance to a box, with corners that round off as the fade widens
+    const qx = Math.abs(u) - rx, qy = Math.abs(v) - ry;
+    return (Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0)) / F;
+  }
+  const inner = Math.hypot(u / rx, v / ry);
+  if (inner <= 1) return inner - 1;
+  // outside: the point lies on the ellipse grown by t × falloff. Find t (it only shrinks as t grows).
+  let lo = 0, hi = 3;
+  if (Math.hypot(u / (rx + hi * F), v / (ry + hi * F)) >= 1) return hi;
+  for (let k = 0; k < 16; k++) {
+    const t = (lo + hi) / 2;
+    if (Math.hypot(u / (rx + t * F), v / (ry + t * F)) > 1) lo = t; else hi = t;
+  }
+  return (lo + hi) / 2;
+}
+
+/** Strength of the shape (0..1) over a window of the field. */
+export function shapeField(s: ShapeGeo, c: Ctx): Float32Array {
+  const out = new Float32Array(c.w * c.h), ox = c.ox ?? 0, oy = c.oy ?? 0, cell = c.cell;
+  const b = shapeBounds(s, cell, c.fw ?? c.w, c.fh ?? c.h);
+  if (!b) return out;
+  const x0 = Math.max(0, b.x0 - ox), x1 = Math.min(c.w - 1, b.x1 - ox), y0 = Math.max(0, b.y0 - oy), y1 = Math.min(c.h - 1, b.y1 - oy);
+  if (x1 < x0 || y1 < y0) return out;
+  const prof = PROFILE_FN[s.profile] ?? PROFILE_FN.smooth, rough = Math.max(0, s.rough), rs = Math.max(cell, s.roughScale);
+  const o = { octaves: 4, lacunarity: 2.03, gain: 0.5, seed: s.seed, kind: 'fbm' as const };
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const px = (x + ox) * cell, py = (y + oy) * cell;
+    let t = fadeAt(s, px, py);
+    if (t >= 1 + rough) continue;
+    if (rough > 0) t += (fractal(px / rs, py / rs, o) - 0.5) * 2 * rough;
+    if (t >= 1) continue;
+    out[y * c.w + x] = t <= 0 ? 1 : prof(1 - t);
+  }
+  return out;
+}

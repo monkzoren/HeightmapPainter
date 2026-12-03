@@ -7,8 +7,9 @@ import { RASTER } from './graph';
 import * as F from './filters';
 import { generate, defaultGen, type GenParams } from './generate';
 import type { Blend } from './terrain';
+import { geoOf, newShape, shapeField, type Shape, type ShapeGeo } from './shapes';
 
-export interface BlendP { mode: Blend; opacity: number }
+export interface BlendP { mode: Blend; opacity: number; /** Multiplies the layer before blending (a shape's height). Default 1. */ gain?: number }
 
 /** A layer over what is below it. Inputs: below, layer. */
 const blend: OpDef<BlendP> = {
@@ -16,7 +17,8 @@ const blend: OpDef<BlendP> = {
   reach: () => 0,
   cache: false,
   run([below, d], _c, p) {
-    const out = new Float32Array(below.length), a = p.opacity;
+    const out = new Float32Array(below.length), a = p.opacity, g = p.gain ?? 1;
+    if (g !== 1) { const s = new Float32Array(d.length); for (let i = 0; i < s.length; i++) s[i] = d[i] * g; d = s; }
     switch (p.mode) {
       case 'add': for (let i = 0; i < out.length; i++) out[i] = below[i] + d[i] * a; break;
       case 'normal': for (let i = 0; i < out.length; i++) out[i] = below[i] + (d[i] - below[i]) * a; break;
@@ -27,11 +29,30 @@ const blend: OpDef<BlendP> = {
   },
 };
 
+/** Pulls what is below towards a fixed height, as strongly as the mask says. Inputs: below, mask (0..1). */
+const level: OpDef<{ level: number; opacity: number }> = {
+  id: 'level', label: 'Level', inputs: ['below', 'mask'], defaults: { level: 0, opacity: 1 },
+  reach: () => 0,
+  cache: false,
+  run([below, m], _c, p) {
+    const out = new Float32Array(below.length);
+    for (let i = 0; i < out.length; i++) out[i] = below[i] + (p.level - below[i]) * m[i] * p.opacity;
+    return out;
+  },
+};
+
+/** The strength field of a shape (core/shapes.ts). `cell` is the metres per texel it was placed on. */
+const shape: OpDef<ShapeGeo & { cell: number }> = {
+  id: 'shape', label: 'Shape', inputs: [], defaults: { ...geoOf(newShape('hill', 1000, 1000)), cell: 1 },
+  reach: () => 0,
+  run: (_in, c, p) => shapeField(p, { ...c, cell: p.cell }),
+};
+
 const one = <P>(id: string, label: string, defaults: P, reach: OpDef<P>['reach'], fn: (h: Float32Array, c: F.Ctx, p: P, prog?: (l: string, f: number) => void) => Float32Array): OpDef<P> =>
   ({ id, label, inputs: ['height'], defaults, reach, run: ([h], c, p, prog) => fn(h, c, p, prog) });
 
 export const OPS: Record<string, OpDef> = Object.fromEntries(([
-  blend,
+  blend, level, shape,
   // three box-blur passes of the rounded radius, each reading that far to both sides
   one<F.SmoothP>('smooth', 'Smooth', { radius: 4, keepDetail: 0 }, p => Math.max(1, Math.round(p.radius)) * 3, F.smooth),
   one<F.TerraceP>('terrace', 'Terraces', { steps: 10, sharpness: 0.6, offset: 0 }, () => 0, F.terrace),
@@ -61,18 +82,32 @@ export function runWhole(id: string, inputs: Float32Array[], c: F.Ctx, params: a
   return op.run(inputs, c, params, prog);
 }
 
+/** What stackGraph needs to know about a layer. */
+export interface StackLayer { id: string; blend: Blend; opacity: number; visible: boolean; shape?: Shape }
+
 /**
- * The layer stack as a graph: each visible layer is a raster (keyed by the layer's id) blended
- * over everything below it. Evaluating it gives what Terrain.composite gives.
+ * The layer stack as a graph: each visible layer blended over everything below it. A layer is
+ * stored heights (a raster keyed by the layer's id) or a shape. `cell` and `range` are the
+ * terrain's metres per texel and metres for height 1; shapes need them. Evaluating the graph
+ * gives what Terrain.composite gives.
  */
-export function stackGraph(layers: { id: string; blend: Blend; opacity: number; visible: boolean }[]): Graph {
+export function stackGraph(layers: StackLayer[], cell = 1, range = 1): Graph {
   const nodes: Record<string, GNode> = {};
   let below: string | null = null;
   for (const l of layers) {
     if (!l.visible || l.opacity <= 0) continue;
-    nodes[`r:${l.id}`] = { id: `r:${l.id}`, op: RASTER, params: { key: l.id }, in: [] };
-    nodes[`b:${l.id}`] = { id: `b:${l.id}`, op: 'blend', params: { mode: l.blend, opacity: l.opacity }, in: [below, `r:${l.id}`] };
-    below = `b:${l.id}`;
+    const src = `${l.shape ? 's' : 'r'}:${l.id}`, out = `b:${l.id}`;
+    if (!l.shape) {
+      nodes[src] = { id: src, op: RASTER, params: { key: l.id }, in: [] };
+      nodes[out] = { id: out, op: 'blend', params: { mode: l.blend, opacity: l.opacity }, in: [below, src] };
+    } else {
+      // the strength field depends only on the geometry, so changing the height does not redraw it
+      nodes[src] = { id: src, op: 'shape', params: { ...geoOf(l.shape), cell }, in: [] };
+      nodes[out] = l.shape.mode === 'set'
+        ? { id: out, op: 'level', params: { level: l.shape.amount / range, opacity: l.opacity }, in: [below, src] }
+        : { id: out, op: 'blend', params: { mode: l.blend, opacity: l.opacity, gain: l.shape.amount / range }, in: [below, src] };
+    }
+    below = out;
   }
   if (!below) { nodes.empty = { id: 'empty', op: 'levels', params: { inLo: 0, inHi: 1, gamma: 1, outLo: 0, outHi: 0 }, in: [null] }; below = 'empty'; }
   return { nodes, out: below };

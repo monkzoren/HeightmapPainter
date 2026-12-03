@@ -6,7 +6,7 @@ import { openResize } from './dialogs';
 import { $, esc, toast } from './dom';
 
 const KIND_ICON: Record<LayerKind, string> = {
-  base: 'mountain', sculpt: 'raise', generator: 'dice', erosion: 'erode', filter: 'wand', import: 'image',
+  base: 'mountain', sculpt: 'raise', generator: 'dice', erosion: 'erode', filter: 'wand', import: 'image', shape: 'ellipse',
 };
 
 const pct = (v: number) => `${Math.round(v * 100)}%`;

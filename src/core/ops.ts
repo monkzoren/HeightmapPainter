@@ -41,6 +41,18 @@ const level: OpDef<{ level: number; opacity: number }> = {
   },
 };
 
+/** A changed version of the ground, shown as strongly as the mask says. Inputs: below, changed, mask (0..1). */
+const mix: OpDef<{ opacity: number }> = {
+  id: 'mix', label: 'Mix', inputs: ['below', 'changed', 'mask'], defaults: { opacity: 1 },
+  reach: () => 0,
+  cache: false,
+  run([below, ch, m], _c, p) {
+    const out = new Float32Array(below.length);
+    for (let i = 0; i < out.length; i++) out[i] = below[i] + (ch[i] - below[i]) * m[i] * p.opacity;
+    return out;
+  },
+};
+
 /** The strength field of a shape (core/shapes.ts). `cell` is the metres per texel it was placed on. */
 const shape: OpDef<ShapeGeo & { cell: number }> = {
   id: 'shape', label: 'Shape', inputs: [], defaults: { ...geoOf(newShape('hill', 1000, 1000)), cell: 1 },
@@ -52,7 +64,7 @@ const one = <P>(id: string, label: string, defaults: P, reach: OpDef<P>['reach']
   ({ id, label, inputs: ['height'], defaults, reach, run: ([h], c, p, prog) => fn(h, c, p, prog) });
 
 export const OPS: Record<string, OpDef> = Object.fromEntries(([
-  blend, level, shape,
+  blend, level, mix, shape,
   // three box-blur passes of the rounded radius, each reading that far to both sides
   one<F.SmoothP>('smooth', 'Smooth', { radius: 4, keepDetail: 0 }, p => Math.max(1, Math.round(p.radius)) * 3, F.smooth),
   one<F.TerraceP>('terrace', 'Terraces', { steps: 10, sharpness: 0.6, offset: 0 }, () => 0, F.terrace),
@@ -103,9 +115,13 @@ export function stackGraph(layers: StackLayer[], cell = 1, range = 1): Graph {
     } else {
       // the strength field depends only on the geometry, so changing the height does not redraw it
       nodes[src] = { id: src, op: 'shape', params: { ...geoOf(l.shape), cell }, in: [] };
-      nodes[out] = l.shape.mode === 'set'
-        ? { id: out, op: 'level', params: { level: l.shape.amount / range, opacity: l.opacity }, in: [below, src] }
-        : { id: out, op: 'blend', params: { mode: l.blend, opacity: l.opacity, gain: l.shape.amount / range }, in: [below, src] };
+      const fx = l.shape.mode === 'fx' && l.shape.fx && OPS[l.shape.fx.op] ? l.shape.fx : null;
+      if (fx) {
+        // a process applied to the ground below, kept only inside the shape
+        nodes[`f:${l.id}`] = { id: `f:${l.id}`, op: fx.op, params: fx.params, in: [below] };
+        nodes[out] = { id: out, op: 'mix', params: { opacity: l.opacity }, in: [below, `f:${l.id}`, src] };
+      } else if (l.shape.mode === 'set') nodes[out] = { id: out, op: 'level', params: { level: l.shape.amount / range, opacity: l.opacity }, in: [below, src] };
+      else nodes[out] = { id: out, op: 'blend', params: { mode: l.blend, opacity: l.opacity, gain: l.shape.mode === 'fx' ? 0 : l.shape.amount / range }, in: [below, src] };
     }
     below = out;
   }

@@ -1,9 +1,9 @@
 import type { App } from '../app';
 import { BLENDS, type Layer, type LayerKind, type Terrain } from '../core/terrain';
-import { PROFILES, SHAPE_PRESETS, type Shape } from '../core/shapes';
+import { PROFILES, SHAPE_FX, SHAPE_PRESETS, type Shape } from '../core/shapes';
 import { DEFAULT_SURFACE, LAYER_NAMES, DESERT_NAMES, TINT_NAMES, LOOKS, SURFACE_SECTIONS, matchColours, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceSettings } from '../core/surface';
 import { icon } from './icons';
-import { openResize } from './dialogs';
+import { openResize, PROCESSES } from './dialogs';
 import { $, esc, popup, toast } from './dom';
 
 const KIND_ICON: Record<LayerKind, string> = {
@@ -57,9 +57,12 @@ const SHAPE_SLIDERS: { k: keyof Shape; label: string; tip: string; only?: (s: Sh
 function shapeProps(s: Shape, t: Terrain): string {
   return `<div class="shape-props">
     <div class="seg" title="What the shape does to the ground">
-      <button data-smode="add" class="${s.mode === 'add' ? 'on' : ''}" title="Adds its height to the ground (negative lowers it)">Raise / lower</button>
-      <button data-smode="set" class="${s.mode === 'set' ? 'on' : ''}" title="Pulls the ground to one height: building sites, lake beds, roads">Level to height</button>
+      <button data-smode="add" class="${s.mode === 'add' ? 'on' : ''}" title="Adds its height to the ground (negative lowers it)">Raise</button>
+      <button data-smode="set" class="${s.mode === 'set' ? 'on' : ''}" title="Pulls the ground to one height: building sites, lake beds, roads">Level</button>
+      <button data-smode="fx" class="${s.mode === 'fx' ? 'on' : ''}" title="Applies a process (noise, terraces, smoothing) to the ground inside the shape only">Effect</button>
     </div>
+    ${s.mode === 'fx' && s.fx ? `<label class="slider" title="What happens to the ground inside the shape"><span>Effect</span><select data-fxop>${SHAPE_FX.map(id => `<option value="${id}" ${s.fx!.op === id ? 'selected' : ''}>${PROCESSES[id].title}</option>`).join('')}</select></label>
+      ${PROCESSES[s.fx.op].params.map(d => { const v = Number(s.fx!.params[d.k]); return `<label class="slider"><span>${d.label}</span><input type="range" min="${d.min}" max="${d.max}" step="${d.step}" value="${v}" data-fxk="${d.k}"><output>${(d.fmt ?? String)(v)}</output></label>`; }).join('')}` : ''}
     ${SHAPE_SLIDERS.filter(d => !d.only || d.only(s)).map(d => {
       const [min, max, step] = d.range(s, t), v = s[d.k] as number;
       return `<label class="slider" title="${d.tip}"><span>${d.label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-sk="${d.k}"><output>${(d.fmt ?? metres)(v)}</output></label>`;
@@ -159,8 +162,9 @@ export function bindLayers(list: HTMLElement, app: App) {
     if (mode && mode !== a.shape.mode) {
       const t = app.t!, before = a.shape;
       // switching keeps the shape meaningful: a level starts at the ground under it, a raise at a tenth of the range
-      const amount = mode === 'set' ? Math.round(t.sample(before.x / t.cell, before.y / t.cell) * t.heightRange) : Math.round(t.heightRange * 0.1);
-      app.editShape(a, { ...before, mode, amount });
+      const amount = mode === 'set' ? Math.round(t.sample(before.x / t.cell, before.y / t.cell) * t.heightRange) : mode === 'add' ? Math.round(t.heightRange * 0.1) : before.amount;
+      const fx = mode === 'fx' ? before.fx ?? { op: 'noise', params: { ...PROCESSES.noise.defaults } } : before.fx;
+      app.editShape(a, { ...before, mode, amount, fx });
       app.commitShape(a, before, 'Shape mode');
       props.dataset.id = '';
       app.refreshPanels();
@@ -181,8 +185,26 @@ export function bindLayers(list: HTMLElement, app: App) {
     const d = SHAPE_SLIDERS.find(x => x.k === k && (!x.only || x.only(a.shape!)));
     el.parentElement!.querySelector('output')!.textContent = (d?.fmt ?? metres)(Number(el.value));
   });
+  // settings of the effect inside a shape
+  props.addEventListener('input', e => {
+    const el = e.target as HTMLInputElement, a = app.t?.active, k = el.dataset.fxk;
+    if (!a?.shape?.fx || !k) return;
+    startShape ??= a.shape;
+    app.editShape(a, { ...a.shape, fx: { op: a.shape.fx.op, params: { ...a.shape.fx.params, [k]: Number(el.value) } } });
+    const d = PROCESSES[a.shape.fx.op].params.find(x => x.k === k);
+    el.parentElement!.querySelector('output')!.textContent = (d?.fmt ?? String)(Number(el.value));
+  });
   props.addEventListener('change', e => {
     const el = e.target as HTMLInputElement, a = app.t?.active;
+    if (a?.shape && el.dataset.fxop !== undefined) {
+      const before = a.shape, op = (el as unknown as HTMLSelectElement).value;
+      app.editShape(a, { ...before, fx: { op, params: { ...PROCESSES[op].defaults } } });
+      app.commitShape(a, before, 'Shape effect');
+      props.dataset.id = '';
+      app.refreshPanels();
+      return;
+    }
+    if (a?.shape && el.dataset.fxk && startShape) { const before = startShape; startShape = null; app.commitShape(a, before, 'Shape effect'); return; }
     if (!a?.shape || !el.dataset.sk || !startShape) return;
     const before = startShape;
     startShape = null;

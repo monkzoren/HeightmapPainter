@@ -328,7 +328,7 @@ export async function openImport(app: App, asLayer = false, file?: PickedFile) {
 interface PDef { title: string; kind: Layer['kind']; live: boolean; note?: string; params: { k: string; label: string; min: number; max: number; step: number; fmt?: (v: number) => string }[]; defaults: Record<string, number | string> }
 
 const f2 = (v: number) => v.toFixed(2);
-const PROCESSES: Record<string, PDef> = {
+export const PROCESSES: Record<string, PDef> = {
   hydraulic: {
     title: 'Hydraulic erosion', kind: 'erosion', live: false,
     note: 'Simulates rain droplets that pick up and drop sediment. Result goes on its own layer – lower its opacity to soften it.',

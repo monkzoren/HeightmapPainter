@@ -115,4 +115,27 @@ describe('shapes', () => {
     const f = shapeField(s, { w: W, h: H, cell: 5, range: 100 });
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (f[y * W + x] > 0) expect(x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1).toBe(true);
   });
+
+  it('applies a process inside the shape only', () => {
+    const t = terrain(), base = t.addLayer({ name: 'base', blend: 'normal' });
+    for (let i = 0; i < base.data.length; i++) base.data[i] = (i % W) / W; // a slope
+    const fx = { op: 'terrace', params: { steps: 5, sharpness: 1, offset: 0 } };
+    const l = t.addLayer({ name: 'steps', kind: 'shape', shape: shape({ kind: 'rect', x: 500, y: 400, rx: 150, ry: 100, falloff: 40, mode: 'fx', fx }) });
+    t.composite();
+    const row = Math.round(400 / t.cell) * W;
+    // inside: hard steps, so neighbouring texels are mostly equal; outside: the slope as it was
+    let flat = 0; for (let x = 75; x < 125; x++) if (t.comp[row + x] === t.comp[row + x + 1]) flat++;
+    expect(flat).toBeGreaterThan(40);
+    expect(t.comp[row + 10]).toBeCloseTo(10 / W);
+    expect(t.comp[row + 190]).toBeCloseTo(190 / W);
+    // the ground below changes: the effect follows it
+    base.data.fill(0.25); base.version++;
+    t.composite();
+    expect(at(t, 500, 400)).toBeCloseTo(0.2); // 0.25 falls on the 0.2 step
+    expect(at(t, 50, 50)).toBeCloseTo(0.25);
+    // half opacity is half the effect
+    l.opacity = 0.5;
+    t.composite();
+    expect(at(t, 500, 400)).toBeCloseTo(0.225);
+  });
 });

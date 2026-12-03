@@ -34,10 +34,18 @@ export interface ShapeGeo {
 }
 
 export interface Shape extends ShapeGeo {
-  /** 'add': raise or lower by `amount` metres. 'set': pull the terrain to a height of `amount` metres. */
-  mode: 'add' | 'set';
+  /**
+   * 'add': raise or lower by `amount` metres. 'set': pull the terrain to a height of `amount`
+   * metres. 'fx': apply `fx` (a process such as noise or terraces) to the ground inside the shape.
+   */
+  mode: 'add' | 'set' | 'fx';
   amount: number;
+  /** For mode 'fx': an operator id from core/ops.ts and its settings. */
+  fx?: { op: string; params: Record<string, any> };
 }
+
+/** Processes a shape can apply inside itself: the ones that only read near each texel. */
+export const SHAPE_FX = ['noise', 'terrace', 'smooth', 'levels'] as const;
 
 export const PROFILES: { id: Profile; label: string; tip: string }[] = [
   { id: 'smooth', label: 'Smooth', tip: 'Eases in and out: hills, soft pits' },
@@ -68,7 +76,7 @@ export function newShape(preset: string, w: number, h: number): Shape {
 
 /** The geometry alone (what the strength field depends on). */
 export function geoOf(s: Shape): ShapeGeo {
-  const { mode: _m, amount: _a, ...geo } = s;
+  const { mode: _m, amount: _a, fx: _f, ...geo } = s;
   return geo;
 }
 

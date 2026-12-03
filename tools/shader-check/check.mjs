@@ -51,5 +51,8 @@ const res = await page.evaluate(() => {
 });
 console.log(JSON.stringify({ channel, angle, headed, ...res }, null, 2));
 await browser.close();
-const bad = Object.values(res.programs || {}).filter((p) => !p.link);
+// Chromium's GPU process gives up on very slow compiles; the 2D shader once took 150 s on Direct3D.
+const MAX_MS = Number(arg('--max-ms', 20000));
+const bad = Object.values(res.programs || {}).filter((p) => !p.link || p.ms > MAX_MS);
+if (bad.length) console.error(`failed: a program did not link or took longer than ${MAX_MS} ms`);
 process.exit(res.error || bad.length ? 1 : 0);

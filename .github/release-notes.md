@@ -1,4 +1,4 @@
-Heightmap Painter 0.3.0
+Heightmap Painter 0.3.1
 
 ## Downloads
 - **Windows:** `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer. Uses the WebView2 runtime that ships with Windows 10/11.
@@ -7,6 +7,9 @@ Heightmap Painter 0.3.0
 - **Unreal Engine 5.2 plugin:** `HeightmapPainterLink-plugin.zip` (source; unzip into your project's `Plugins` folder, see [unreal/README.md](https://github.com/monkzoren/HeightmapPainter/blob/main/unreal/README.md))
 
 Builds are not code-signed yet: on Windows choose **More info → Run anyway** at the SmartScreen prompt; on macOS right-click → Open.
+
+## Fixed in 0.3.1
+- **Windows: "Can't start the 3D renderer — link error".** Direct3D's shader compiler (which WebView2 uses on Windows) took over two minutes to compile the 2D view shader, and the app gave up. It now compiles in about 2 seconds; the picture is unchanged. CI now compiles every shader on Windows on each change, and the renderer error names the failing shader and the GPU.
 
 ## New in 0.3.0
 - **Unreal live link:** a small editor plugin for Unreal Engine 5.2. Press **Unreal** in the top bar to pull a landscape's heights straight from the open level, paint the surface here, and send it back as paint-layer weights (mapped to your layers, summing to 1) and/or textures (weights RGB, albedo, satellite) under `/Game/HeightmapPainter/`. **Live** re-reads the landscape whenever you sculpt it in Unreal and re-sends whenever you change the paint here.

@@ -366,6 +366,19 @@ export class Renderer {
     return null;
   }
 
+  /** Heightmap sample coordinates → pointer position, the inverse of pick(). Null if it is behind the camera. */
+  project(x: number, y: number): [number, number] | null {
+    const t = this.t;
+    if (!t) return null;
+    const r = this.canvas.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+    if (!this.is3D) return [r.left + ((x + 0.5) * this.view.zoom + this.view.panX) / dpr, r.top + ((y + 0.5) * this.view.zoom + this.view.panY) / dpr];
+    if (!this.vp) return null;
+    const hm = t.heightRange * this.exaggeration;
+    const p = transform(this.vp, [(x / (t.w - 1) - 0.5) * this.worldW(), t.sample(x, y) * hm, (y / (t.h - 1) - 0.5) * this.worldH(), 1]);
+    if (p[3] <= 1e-6) return null;
+    return [r.left + (p[0] / p[3] * 0.5 + 0.5) * r.width, r.top + (0.5 - p[1] / p[3] * 0.5) * r.height];
+  }
+
   /** Height bounds used to clip picking rays; refreshed by the app after edits. */
   minH = 0;
   maxH = 1;

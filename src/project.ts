@@ -7,7 +7,7 @@
 //
 // Only layers whose version changed since the last save are rewritten.
 
-import { Terrain, type Layer } from './core/terrain';
+import { Terrain, isProcedural, type Layer } from './core/terrain';
 import { DEFAULT_SURFACE, type SurfaceSettings } from './core/surface';
 import { gunzip, gzip } from './io/formats';
 import type { Platform, ProjectMeta } from './platform';
@@ -48,7 +48,7 @@ export async function saveProject(p: Platform, t: Terrain, surface: SurfaceSetti
   for (const l of t.layers) {
     if (l.version === l.savedVersion) continue;
     const v = l.version;
-    await p.writeProjectFile(t.id, layerFile(l), await gzip(l.data));
+    if (!isProcedural(l)) await p.writeProjectFile(t.id, layerFile(l), await gzip(l.data)); // a shape or node graph is its settings, kept in project.json
     l.savedVersion = v;
   }
   if (paint && paint.dirty) {
@@ -73,9 +73,10 @@ export async function loadProject(p: Platform, id: string, prog?: (f: number) =>
   t.id = f.id; t.title = f.title; t.created = f.created; t.worldSize = f.worldSize; t.heightRange = f.heightRange;
   let i = 0;
   for (const meta of f.layers) {
-    const buf = await p.readProjectFile(id, `layer-${meta.id}.f32.gz`);
+    const buf = isProcedural(meta) ? null : await p.readProjectFile(id, `layer-${meta.id}.f32.gz`);
     let data: Float32Array;
-    if (buf) {
+    if (isProcedural(meta)) data = new Float32Array(0);
+    else if (buf) {
       data = new Float32Array(await gunzip(buf));
       if (data.length !== t.n) data = new Float32Array(t.n);
     } else data = new Float32Array(t.n);

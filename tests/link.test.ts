@@ -70,6 +70,12 @@ describe('unreal link', () => {
       expect(s.filter(x => x.group === 'Colour layers').map(x => x.index)).toEqual([0, 1, 2, 3, 4]);
     }
     expect(sources('sediment').find(x => x.id === 'm2')!.label).toBe('Flow');
+    // biomes of the terrain are offered too, and checked like any other source
+    const biomes = [{ id: 'L1', name: 'Dunes' }];
+    expect(sources('desert', biomes).filter(x => x.group === 'Biomes').map(x => [x.id, x.label])).toEqual([['b:L1', 'Dunes']]);
+    expect(mapProblem([{ src: 'b:L1', layer: 'Grass' }], layers, 'desert', biomes)).toBe('');
+    expect(mapProblem([{ src: 'b:L1', layer: 'Grass' }], layers, 'desert')).toMatch(/Choose/); // the biome was deleted
+    expect(mapOverlaps([{ src: 'b:L1', layer: 'Grass' }, { src: 'w0', layer: 'Gravel' }], 'desert', biomes)).toBe(true);
   });
 
   it('turns the index map into one mask per colour layer', () => {
@@ -106,6 +112,12 @@ describe('unreal link', () => {
     const r = composeRead([{ data: w, rule: rule({ use: 'ramp', from: '#000000', to: '#ff8000', opacity: 0.5 }) }], 4).colour;
     expect(Array.from(r.subarray(0, 4))).toEqual([0, 0, 0, 0]);
     expect(Array.from(r.subarray(12, 16))).toEqual([128, 64, 0, 128]);
+    // biomes share each texel, so their colours are summed by weight whatever their order
+    const half = new Uint8Array([128]);
+    const red = rule({ use: 'ramp', from: '#ff0000', to: '#ff0000', shared: true }), blue = rule({ use: 'ramp', from: '#0000ff', to: '#0000ff', shared: true });
+    const ab = composeRead([{ data: half, rule: red }, { data: half, rule: blue }], 1).colour, ba = composeRead([{ data: half, rule: blue }, { data: half, rule: red }], 1).colour;
+    expect(Array.from(ab)).toEqual(Array.from(ba));
+    expect(Array.from(ab)).toEqual([128, 0, 128, 255]);
     // the strongest layer wins in a paint channel
     const two = composeRead([{ data: w, rule: rule({ use: 'silt' }) }, { data: other, rule: rule({ use: 'silt' }) }], 4).paint;
     expect([0, 4, 8, 12].map(i => two[i])).toEqual([255, 64, 128, 255]);

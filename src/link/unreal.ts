@@ -5,12 +5,13 @@
 import type { App } from '../app';
 import { load, store } from '../app';
 import { Terrain } from '../core/terrain';
+import { MIN_BIOME_BLEND, newBiome, newShape } from '../core/shapes';
 import { isTauri } from '../platform';
 import { toast } from '../ui/dom';
 import {
   CHUNK, DEFAULT_PORT, heightsFromUnreal, normaliseWeights, query, rowsPerRequest, texturePath,
   heightsToUnreal, APP_EDIT_LAYER, defaultMap, fitMap, indexMask, mapProblem, sources, composeRead, DEFAULT_RULE,
-  type MapRow, type ReadRule, type UeLandscape, type UeStatus,
+  type MapRow, type ReadRule, type UeLandscape, type UeStatus, type UeVolume,
 } from './protocol';
 
 export type TextureKind = 'albedo' | 'satellite' | 'weightsRGB';
@@ -209,16 +210,74 @@ export class UnrealLink {
 
   /** Forgets what was read (the document changed). */
   dropRead() {
-    if (!this.readData) return;
     this.readData = null;
     this.app.r.setImported(null);
   }
 
+  // ------------------------------------------------------------------ biome volumes from Unreal
+  /** Biome volumes last read from the landscape. */
+  volumes: UeVolume[] = [];
+  private volumesSig = '';
+
+  /**
+   * Reads the actors tagged "Biome" in Unreal and makes the terrain's biomes follow them: a new
+   * volume becomes a new biome layer, a known one moves and resizes its layer. Biomes whose
+   * volume is gone stay where they were. `quiet`: no messages, and nothing happens if nothing moved.
+   */
+  async readVolumes(quiet = false): Promise<boolean> {
+    const ls = this.landscape, app = this.app, t = app.t;
+    if (!ls || !this.status) return false;
+    if (this.status.protocol < 4) { if (!quiet) toast('Biome volumes need a newer Heightmap Painter Link plugin: update it in your Unreal project', 'err'); return false; }
+    if (!t || this.linkedId !== ls.id) { if (!quiet) toast('Pull the heightmap from this landscape first', 'err'); return false; }
+    try {
+      const r = await this.json<{ volumes: UeVolume[] }>('GET', `/hp/volumes?${query({ landscape: ls.id })}`, undefined, 10);
+      const sig = JSON.stringify(r.volumes);
+      this.volumes = r.volumes;
+      if (quiet && sig === this.volumesSig) return true;
+      this.volumesSig = sig;
+      let added = 0, moved = 0;
+      for (const v of r.volumes) {
+        // Unreal counts in landscape quads; the terrain may have been resized since the pull
+        const kx = ((t.w - 1) / (ls.width - 1)) * t.cell, ky = ((t.h - 1) / (ls.height - 1)) * t.cell;
+        const geo = { kind: v.shape, x: v.x * kx, y: v.y * ky, rx: Math.max(t.cell, v.hx * kx), ry: Math.max(t.cell, v.hy * ky), rot: Math.round(v.yaw * 10) / 10 } as const;
+        const l = app.biomes.find(x => x.biome!.volume === v.id);
+        if (l) {
+          const s = l.shape!;
+          if (s.kind === geo.kind && s.x === geo.x && s.y === geo.y && s.rx === geo.rx && s.ry === geo.ry && s.rot === geo.rot) continue;
+          l.shape = { ...s, ...geo };
+          l.version++;
+          moved++;
+        } else {
+          const base = newShape('level', (t.w - 1) * t.cell, (t.h - 1) * t.cell);
+          const shape = { ...base, ...geo, mode: 'add' as const, amount: 0, falloff: Math.max(MIN_BIOME_BLEND * t.cell, Math.min(geo.rx, geo.ry) * 0.25), rough: 0.2 };
+          t.addLayer({ name: v.biome || v.label, kind: 'shape', blend: 'add', shape, biome: newBiome(app.biomes.length, v.id) });
+          added++;
+        }
+      }
+      if (added || moved) app.layersChanged();
+      if (!quiet) toast(r.volumes.length ? `${r.volumes.length} biome volume${r.volumes.length > 1 ? 's' : ''}: ${added} new, ${moved} moved` : 'No actor tagged "Biome" in the level');
+      this.onChange();
+      return true;
+    } catch (e: any) {
+      if (!quiet) toast(`Could not read the biome volumes: ${e?.message ?? e}`, 'err');
+      return false;
+    }
+  }
+
   /** Puts what was read on the surface, with the current rules. */
   applyRead() {
-    const d = this.readData, app = this.app;
+    const d = this.readData, app = this.app, t = app.t;
     const used = d ? this.readLayers.filter(n => d.layers.has(n)).map(n => ({ data: d.layers.get(n)!, rule: this.rule(n) })) : [];
-    app.r.setImported(d && used.length ? { ...composeRead(used, d.W * d.H), W: d.W, H: d.H } : null);
+    // biomes colour the surface the same way, from their own area
+    if (t && (!d || (d.W === t.w && d.H === t.h)) && app.biomes.some(l => l.biome!.use && l.visible)) {
+      const masks = app.biomeMasks(); // shared between the biomes, so neighbours cross-fade
+      for (const l of app.biomes) {
+        const b = l.biome!, m = masks.get(l.id);
+        if (b.use && m) used.push({ data: m, rule: { use: b.use, lo: 0, hi: 1, from: b.from, to: b.to, opacity: b.opacity * l.opacity, shared: true } });
+      }
+    }
+    const W = d?.W ?? t?.w ?? 0, H = d?.H ?? t?.h ?? 0;
+    app.r.setImported(used.length ? { ...composeRead(used, W * H), W, H } : null);
     app.editVersion++;
     app.r.draw();
     this.onChange();
@@ -287,7 +346,7 @@ export class UnrealLink {
     if (sd.stale) return 'The surface analysis is out of date: re-run it first';
     const both = this.cfg.map.find(r => r.layer && this.rule(r.layer).use);
     if (both) return `${both.layer} is both read from Unreal and sent back: choose one, or each send would feed the next`;
-    return mapProblem(this.cfg.map, ls.layers, this.app.S.model);
+    return mapProblem(this.cfg.map, ls.layers, this.app.S.model, this.app.biomeNames);
   }
 
   /** Why nothing can be sent right now, or '' if at least the heightmap or the surface can. */
@@ -354,7 +413,7 @@ export class UnrealLink {
       const rows = this.cfg.map.filter(r => r.layer);
       if (rows.length) {
         app.progress('Rendering layers', 0.1);
-        const all = sources(app.S.model), want = rows.map(r => all.find(s => s.id === r.src)!);
+        const all = sources(app.S.model, app.biomeNames), want = rows.map(r => all.find(s => s.id === r.src)!);
         // one render per kind of source, however many rows use it
         const data = new Map<string, Uint8Array>();
         if (want.some(s => s.group === 'Weights')) (await weights()).forEach((m, k) => data.set(`w${k}`, m));
@@ -363,6 +422,10 @@ export class UnrealLink {
         if (want.some(s => s.index !== undefined)) {
           const [idx] = await this.render(9, [0]);
           for (const s of want) if (s.index !== undefined && !data.has(s.id)) data.set(s.id, indexMask(idx, s.index));
+        }
+        if (want.some(s => s.group === 'Biomes')) {
+          const masks = app.biomeMasks();
+          for (const s of want) if (s.group === 'Biomes' && !data.has(s.id)) data.set(s.id, masks.get(s.id.slice(2)) ?? new Uint8Array(t.w * t.h)); // a hidden biome sends nothing
         }
         const layers: { name: string; blob: string }[] = [];
         for (let k = 0; k < rows.length; k++) {
@@ -420,6 +483,8 @@ export class UnrealLink {
         if ((await this.pull()) && this.pullChanged) { await this.app.analyzeSurface(); await this.push(true); }
         return;
       }
+      // biome volumes moved in Unreal: follow them
+      if (ls.revision === this.pulledRev && this.status!.protocol >= 4 && this.app.biomes.some(l => l.biome!.volume)) await this.readVolumes(true);
       // the heights or the surface changed here: send what changed
       if ((this.app.editVersion !== this.sentVersion || this.app.heightVersion !== this.sentHeights) && !this.sendBlocker()) await this.push(true);
     } finally { this.ticking = false; }

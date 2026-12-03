@@ -5,8 +5,21 @@
 // generators stay non-destructive: hide a layer or lower its opacity to dial
 // an effect back.
 
+import { Evaluator, Raster } from './graph';
+import { OPS, stackGraph } from './ops';
+import type { Biome, Shape } from './shapes';
+import type { NodeGraph } from './nodegraph';
+
+/** True for a layer whose heights are made from settings (a shape, a node graph) rather than stored. */
+export const isProcedural = (l: { shape?: unknown; graph?: unknown }) => !!(l.shape || l.graph);
+
+/** Tile size for compositing: small, so a brush stamp re-blends little more than it touched. */
+const STACK_TILE = 64;
+/** Most bytes of intermediate composites to keep. */
+const STACK_BUDGET = 512 * 1024 * 1024;
+
 export type Blend = 'normal' | 'add' | 'max' | 'min';
-export type LayerKind = 'base' | 'sculpt' | 'generator' | 'erosion' | 'filter' | 'import';
+export type LayerKind = 'base' | 'sculpt' | 'generator' | 'erosion' | 'filter' | 'import' | 'shape' | 'graph';
 
 export interface Layer {
   id: string;
@@ -16,7 +29,14 @@ export interface Layer {
   opacity: number;
   visible: boolean;
   locked: boolean;
+  /** Stored heights. Empty for a shape layer, whose heights come from `shape`. */
   data: Float32Array;
+  /** Set on a shape layer: what it draws (core/shapes.ts). */
+  shape?: Shape;
+  /** Set on a shape layer that is a biome. */
+  biome?: Biome;
+  /** Set on a node graph layer: the graph that makes its result from the terrain below (core/nodegraph.ts). */
+  graph?: NodeGraph;
   /** Bumped on every change; the autosave compares it with savedVersion. */
   version: number;
   savedVersion: number;
@@ -58,7 +78,7 @@ export class Terrain {
   addLayer(o: Partial<Layer> & { name: string }, index = this.layers.length): Layer {
     const l: Layer = {
       id: newId(), kind: 'sculpt', blend: 'add', opacity: 1, visible: true, locked: false,
-      data: new Float32Array(this.n), version: 1, savedVersion: 0, ...o,
+      data: o.shape || o.graph ? new Float32Array(0) : new Float32Array(this.n), version: 1, savedVersion: 0, ...o,
     };
     this.layers.splice(index, 0, l);
     return l;
@@ -66,42 +86,71 @@ export class Terrain {
 
   full(): Rect { return { x0: 0, y0: 0, x1: this.w - 1, y1: this.h - 1 }; }
 
-  composite(r: Rect = this.full()) {
-    const { w, comp } = this;
-    const vis = this.layers.filter(l => l.visible && l.opacity > 0);
-    for (let y = r.y0; y <= r.y1; y++) {
-      const o = y * w;
-      for (let i = o + r.x0, e = o + r.x1; i <= e; i++) comp[i] = 0;
-      for (const l of vis) {
-        const d = l.data, a = l.opacity, s = o + r.x0, e = o + r.x1;
-        switch (l.blend) {
-          case 'add': for (let i = s; i <= e; i++) comp[i] += d[i] * a; break;
-          case 'normal': for (let i = s; i <= e; i++) comp[i] += (d[i] - comp[i]) * a; break;
-          case 'max': for (let i = s; i <= e; i++) { const c = comp[i]; if (d[i] > c) comp[i] = c + (d[i] - c) * a; } break;
-          case 'min': for (let i = s; i <= e; i++) { const c = comp[i]; if (d[i] < c) comp[i] = c + (d[i] - c) * a; } break;
-        }
-      }
+  // ------------------------------------------------------------------ compositing
+  // The stack is evaluated as a graph (core/graph.ts): each layer blended over the result below
+  // it, in tiles, with every intermediate result kept. So changing a layer re-blends only that
+  // layer and the ones above it, and a brush stroke only the tiles it touched.
+  private ev: Evaluator | null = null;
+  private rasters = new Map<string, Raster>();
+  private seen = new Map<string, number>();
+
+  /** Brings the evaluator's view of the layers' heights up to date. `r`: only this rectangle changed. */
+  private sync(r?: Rect) {
+    const { w, h } = this;
+    const d = this.ev?.domain, cell = this.cell, range = this.heightRange;
+    if (!this.ev || !d || d.w !== w || d.h !== h) {
+      this.rasters = new Map();
+      this.seen = new Map();
     }
+    // operators see the true scale (slopes, sizes in metres), so a change of it starts a new evaluator
+    if (!this.ev || !d || d.w !== w || d.h !== h || d.cell !== cell || d.range !== range)
+      this.ev = new Evaluator({ w, h, cell, range }, OPS, this.rasters, { tile: STACK_TILE, budget: STACK_BUDGET });
+    const live = new Set<string>();
+    for (const l of this.layers) {
+      if (l.shape || l.graph) continue; // no stored heights: made from its settings
+      live.add(l.id);
+      let ra = this.rasters.get(l.id);
+      if (!ra || ra.data !== l.data) {
+        // new layer, or its heights were swapped for another array (undo, merge, resize)
+        const old = ra;
+        ra = new Raster(l.data, w, h, STACK_TILE);
+        if (old) ra.after(old);
+        this.rasters.set(l.id, ra);
+      } else if (r) ra.touch(r.x0, r.y0, r.x1, r.y1);
+      else if (this.seen.get(l.id) !== l.version) ra.touch();
+      this.seen.set(l.id, l.version);
+    }
+    for (const id of [...this.rasters.keys()]) if (!live.has(id)) { this.rasters.delete(id); this.seen.delete(id); }
+    return this.ev;
+  }
+
+  /**
+   * Recomputes the composite. Without a rectangle: after layers were added, removed, reordered,
+   * changed in blend, opacity or visibility, or had their heights replaced (bump `version` when
+   * heights change). With one: after heights changed inside it.
+   */
+  composite(r?: Rect) {
+    const ev = this.sync(r), g = stackGraph(this.layers, this.cell, this.heightRange), { w, comp } = this;
+    if (!r) { comp.set(ev.field(g)); return; }
+    const win = { x0: r.x0, y0: r.y0, w: r.x1 - r.x0 + 1, h: r.y1 - r.y0 + 1 }, part = ev.field(g, g.out, win);
+    for (let y = 0; y < win.h; y++) comp.set(part.subarray(y * win.w, (y + 1) * win.w), (y + r.y0) * w + r.x0);
   }
 
   /** Composite of every visible layer *below* the given one (what a filter on that layer would see). */
   compositeBelow(layer: Layer): Float32Array {
-    const out = new Float32Array(this.n);
-    for (const l of this.layers) {
-      if (l === layer) break;
-      if (!l.visible || l.opacity <= 0) continue;
-      const d = l.data, a = l.opacity;
-      for (let i = 0; i < out.length; i++) {
-        const c = out[i];
-        switch (l.blend) {
-          case 'add': out[i] = c + d[i] * a; break;
-          case 'normal': out[i] = c + (d[i] - c) * a; break;
-          case 'max': if (d[i] > c) out[i] = c + (d[i] - c) * a; break;
-          case 'min': if (d[i] < c) out[i] = c + (d[i] - c) * a; break;
-        }
-      }
-    }
-    return out;
+    const i = this.layers.indexOf(layer);
+    return this.sync().field(stackGraph(this.layers.slice(0, i < 0 ? this.layers.length : i), this.cell, this.heightRange));
+  }
+
+  /**
+   * What one layer adds to everything below it, as stored heights: blended with Add at full
+   * opacity they give the same terrain. This is how a shape becomes a layer you can sculpt on.
+   */
+  contribution(layer: Layer): Float32Array {
+    const i = this.layers.indexOf(layer), below = this.compositeBelow(layer);
+    const withIt = this.sync().field(stackGraph([...this.layers.slice(0, i), { ...layer, visible: true }], this.cell, this.heightRange));
+    for (let k = 0; k < withIt.length; k++) withIt[k] -= below[k];
+    return withIt;
   }
 
   /** Bilinear sample of the composite in texel coordinates. */

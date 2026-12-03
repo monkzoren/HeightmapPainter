@@ -4,6 +4,7 @@ import { OPS, stackGraph, runWhole } from '../src/core/ops';
 import { Terrain, type Blend } from '../src/core/terrain';
 import * as F from '../src/core/filters';
 import { mulberry } from '../src/core/noise';
+import { connect, liveNodes, removeNode, starterGraph, wouldLoop } from '../src/core/nodegraph';
 
 const W = 150, H = 110; // not a multiple of the tile size, so edge tiles are partial
 const D: Domain = { w: W, h: H, cell: 2, range: 100 };
@@ -149,3 +150,132 @@ describe('evaluation core', () => {
     expect(() => small.field(graph('src', src))).toThrow(/4 × 4/);
   });
 });
+
+describe('terrain compositing on the graph', () => {
+  // the compositor as it was before the graph: every visible layer, bottom to top
+  const reference = (t: Terrain, upTo = t.layers.length) => {
+    const out = new Float32Array(t.n);
+    for (const l of t.layers.slice(0, upTo)) {
+      if (!l.visible || l.opacity <= 0) continue;
+      const d = l.data, a = l.opacity;
+      for (let i = 0; i < out.length; i++) {
+        const c = out[i];
+        switch (l.blend) {
+          case 'add': out[i] = c + d[i] * a; break;
+          case 'normal': out[i] = c + (d[i] - c) * a; break;
+          case 'max': if (d[i] > c) out[i] = c + (d[i] - c) * a; break;
+          case 'min': if (d[i] < c) out[i] = c + (d[i] - c) * a; break;
+        }
+      }
+    }
+    return out;
+  };
+  const make = () => {
+    const t = new Terrain(W, H);
+    (['normal', 'add', 'max', 'min'] as Blend[]).forEach((blend, k) => t.addLayer({ name: `L${k}`, blend, opacity: [1, 0.7, 0.9, 0.4][k], data: noiseField(20 + k) }));
+    t.composite();
+    return t;
+  };
+
+  it('follows every kind of change to the stack', () => {
+    const t = make();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    // a brush stamp: heights change inside a rectangle, and only that rectangle is asked for
+    const l = t.layers[1], r = { x0: 60, y0: 20, x1: 75, y1: 70 };
+    for (let y = r.y0; y <= r.y1; y++) for (let x = r.x0; x <= r.x1; x++) l.data[y * W + x] += 0.3;
+    t.composite(r);
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    // layer settings
+    t.layers[2].opacity = 0.2; t.layers[0].visible = false; t.layers[3].blend = 'add';
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    // heights replaced by another array, as undo and merge do, then put back
+    const top = t.layers[3], kept = top.data;
+    top.data = noiseField(99); top.version++;
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    top.data = kept; top.version++;
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    // heights rewritten in place, with the version bumped
+    t.layers[1].data.fill(0.25); t.layers[1].version++;
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    // layers removed, added and reordered
+    const gone = t.layers.splice(2, 1)[0];
+    t.addLayer({ name: 'new', blend: 'add', data: noiseField(5) });
+    t.layers.unshift(gone);
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+    // no layers at all
+    t.layers = [];
+    t.composite();
+    expect(t.comp.every(v => v === 0)).toBe(true);
+  });
+
+  it('gives what is below a layer', () => {
+    const t = make();
+    expect(maxDiff(t.compositeBelow(t.layers[2]), reference(t, 2))).toBe(0);
+    expect(t.compositeBelow(t.layers[0]).every(v => v === 0)).toBe(true);
+    const below = t.compositeBelow(t.layers[3]);
+    below.fill(7); // the caller's own array: the layers are untouched
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+  });
+
+  it('survives a resize', () => {
+    const t = make();
+    t.w = 40; t.h = 30; t.comp = new Float32Array(1200);
+    for (const l of t.layers) { l.data = new Float32Array(1200).fill(0.1); l.version++; }
+    t.composite();
+    expect(maxDiff(t.comp, reference(t))).toBe(0);
+  });
+});
+
+describe('node graph layers', () => {
+  const D2: Domain = { w: W, h: H, cell: 2, range: 100 };
+  it('makes the layer from the terrain below, through the wired nodes', () => {
+    const t = new Terrain(W, H);
+    t.worldSize = (W - 1) * 2; t.heightRange = 100;
+    const base = t.addLayer({ name: 'base', blend: 'normal', data: noiseField(3) });
+    const g = starterGraph();
+    const l = t.addLayer({ name: 'nodes', kind: 'graph', blend: 'normal', graph: g });
+    expect(l.data.length).toBe(0);
+    t.composite();
+    // by hand: terraces where the slope mask says so
+    const c = { ...ctx, cell: t.cell, range: 100 };
+    const ter = runWhole('terrace', [base.data], c, g.nodes[1].params), mask = runWhole('slopemask', [base.data], c, g.nodes[2].params);
+    const want = runWhole('mix', [base.data, ter, mask], c, { opacity: 1 });
+    expect(maxDiff(t.comp, want)).toBeLessThan(1e-6);
+    expect(Math.max(...mask)).toBeGreaterThan(0.5);
+    // nothing wired to the result: the layer changes nothing
+    l.graph = { ...g, out: null }; l.version++;
+    t.composite();
+    expect(maxDiff(t.comp, base.data)).toBe(0);
+    // half opacity is half way
+    l.graph = g; l.opacity = 0.5; l.version++;
+    t.composite();
+    expect(t.comp[777]).toBeCloseTo((base.data[777] + want[777]) / 2, 6);
+  });
+
+  it('edits without ever making a loop', () => {
+    const g = starterGraph(), [below, terrace, slope, mix] = g.nodes.map(n => n.id);
+    expect(wouldLoop(g, mix, terrace)).toBe(true);
+    expect(connect(g, mix, terrace, 0)).toBeNull();
+    expect(connect(g, terrace, terrace, 0)).toBeNull();
+    const re = connect(g, slope, mix, 1)!;
+    expect(re.nodes.find(n => n.id === mix)!.in).toEqual([below, slope, slope]);
+    expect(connect(g, null, mix, 2)!.nodes.find(n => n.id === mix)!.in[2]).toBeNull();
+    const cut = removeNode(g, terrace);
+    expect(cut.nodes.length).toBe(3);
+    expect(cut.nodes.find(n => n.id === mix)!.in).toEqual([below, null, slope]);
+    expect(removeNode(g, mix).out).toBeNull();
+    expect([...liveNodes(cut)].sort()).toEqual([below, slope, mix].sort());
+    // a graph with an unknown operator still evaluates: that node feeds zeros
+    const odd = { ...g, nodes: g.nodes.map(n => (n.id === terrace ? { ...n, op: 'from-the-future' } : n)) };
+    const ev = new Evaluator(D2, OPS, new Map([['b', new Raster(noiseField(3), W, H, 32)]]), { tile: 32 });
+    const out = ev.field(stackGraph([{ id: 'b', blend: 'normal', opacity: 1, visible: true }, { id: 'n', blend: 'normal', opacity: 1, visible: true, graph: odd }], 2, 100));
+    expect(out.length).toBe(W * H);
+  });
+});
+

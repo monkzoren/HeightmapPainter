@@ -8,7 +8,7 @@ import { TEXTURES, type TextureKind } from '../link/unreal';
 import { APP_EDIT_LAYER, mapOverlaps, readUses, sources, type ReadUse } from '../link/protocol';
 
 /** Shown before a source's name, so "Weight · Debris" and "Colour layer · Debris" read apart when the list is closed. */
-const KIND = { Weights: 'Weight', Masks: 'Mask', 'Colour layers': 'Colour layer' } as const;
+const KIND = { Weights: 'Weight', Masks: 'Mask', 'Colour layers': 'Colour layer', Biomes: 'Biome' } as const;
 
 export function openUnreal(app: App) {
   const L = app.link;
@@ -17,7 +17,7 @@ export function openUnreal(app: App) {
 
   const render = () => {
     const s = L.status, ls = L.landscape, busy = !!L.busy;
-    const srcs = sources(app.S.model), groups = [...new Set(srcs.map(x => x.group))];
+    const srcs = sources(app.S.model, app.biomeNames), groups = [...new Set(srcs.map(x => x.group))];
     const block = s ? L.sendBlocker() : '', hBlock = s && L.cfg.sendHeights ? L.heightsBlocker() : '', sBlock = s && L.wantsSurface ? L.surfaceBlocker() : '';
     const srcOpts = (sel: string) => (srcs.some(x => x.id === sel) ? '' : '<option value="" selected>Choose…</option>') + groups.map(g =>
       `<optgroup label="${g}">${srcs.filter(x => x.group === g).map(x => `<option value="${x.id}" title="${esc(x.tip)}" ${x.id === sel ? 'selected' : ''}>${KIND[x.group]} · ${esc(x.label)}</option>`).join('')}</optgroup>`).join('');
@@ -64,13 +64,20 @@ export function openUnreal(app: App) {
         <span class="muted small">${!canRead ? 'Pull the heightmap first.' : !L.readLayers.length ? 'Choose a use for at least one layer.' : L.readComplete ? 'Read. Changes to the curves and colours show at once.' : 'Not read yet.'}</span>`}
       </section>
       <section class="ue-sec">
+        <h4>Biome volumes <span class="muted small">Unreal → biomes here</span></h4>
+        ${s.protocol < 4 ? `<p class="note">Biome volumes need a newer Heightmap Painter Link plugin. Update it in your Unreal project.</p>` : `
+        <p class="muted small">In Unreal, give any actor (a box, a trigger volume) the tag <b>Biome:Name</b>. Its box on the landscape becomes a biome layer here; move or scale it in Unreal and the biome follows. Add the tag <b>BiomeShape:Ellipse</b> for a round one.</p>
+        <button class="pill-btn" data-act="volumes" ${busy || L.linkedId !== ls?.id ? 'disabled' : ''}>${icon('import', 14)} Read biome volumes</button>
+        <span class="muted small">${L.linkedId !== ls?.id ? 'Pull the heightmap first.' : app.biomes.length ? `${app.biomes.length} biome${app.biomes.length > 1 ? 's' : ''} in this terrain, ${app.biomes.filter(l => l.biome!.volume).length} following a volume. Live keeps them in step.` : 'No biomes yet.'}</span>`}
+      </section>
+      <section class="ue-sec">
         <h4>3 · Send paint layers <span class="muted small">here → Unreal</span></h4>
         <div class="ue-map">
           <span class="muted small">From the app</span><span></span><span class="muted small">To the Unreal paint layer</span><span></span>
           ${L.cfg.map.map((r, k) => `<select data-src="${k}" title="What the app sends">${srcOpts(r.src)}</select><span class="muted">→</span><select data-map="${k}" title="The paint layer it fills">${layerOpts(r.layer)}</select><button class="icon-btn" data-act="unmap" data-k="${k}" title="Remove this row">${icon('close', 14)}</button>`).join('')}
         </div>
         <button class="pill-btn" data-act="addmap">+ Add a layer</button>
-        ${mapOverlaps(L.cfg.map, app.S.model) ? `<p class="note">These sources overlap, so the layers add up to more than 1. That suits layers without weight blending; for weight-blended layers send only Weights, or only Colour layers.</p>` : ''}
+        ${mapOverlaps(L.cfg.map, app.S.model, app.biomeNames) ? `<p class="note">These sources overlap, so the layers add up to more than 1. That suits layers without weight blending; for weight-blended layers send only Weights, or only Colour layers.</p>` : ''}
         ${missingInfo ? `<p class="note">Layers marked "no layer info" need a layer info asset first: in Landscape mode → Paint, press + next to the layer.</p>` : ''}
         <label class="check"><input type="checkbox" id="ue-clear" ${L.cfg.clearOthers ? 'checked' : ''}> Set the other paint layers to 0 (so the weights add up)</label>
         <h4>Textures <span class="muted small">→ /Game/HeightmapPainter/</span></h4>
@@ -99,9 +106,10 @@ export function openUnreal(app: App) {
       case 'pull': void L.pull(); break;
       case 'push': void L.push(); break;
       case 'read': void L.readPaintLayers(); break;
+      case 'volumes': void L.readVolumes(); break;
       case 'addmap': {
         // next source that is not in the list yet
-        const free = sources(app.S.model).find(x => !L.cfg.map.some(r => r.src === x.id));
+        const free = sources(app.S.model, app.biomeNames).find(x => !L.cfg.map.some(r => r.src === x.id));
         L.cfg.map.push({ src: free?.id ?? 'w0', layer: '' });
         L.save(); render(); break;
       }

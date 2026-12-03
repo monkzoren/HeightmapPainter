@@ -1,6 +1,6 @@
 import type { App } from '../app';
 import { BLENDS, type Layer, type LayerKind, type Terrain } from '../core/terrain';
-import { PROFILES, SHAPE_FX, SHAPE_PRESETS, type Shape } from '../core/shapes';
+import { PROFILES, SHAPE_FX, SHAPE_PRESETS, newBiome, type Biome, type Shape } from '../core/shapes';
 import { DEFAULT_SURFACE, LAYER_NAMES, DESERT_NAMES, TINT_NAMES, LOOKS, SURFACE_SECTIONS, matchColours, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceSettings } from '../core/surface';
 import { icon } from './icons';
 import { openResize, PROCESSES } from './dialogs';
@@ -36,7 +36,7 @@ export function renderLayers(list: HTMLElement, app: App) {
       ${BLENDS.map(b => `<button data-blend="${b.id}" class="${a.blend === b.id ? 'on' : ''}" title="${b.tip}">${b.label}</button>`).join('')}
     </div>`}
     <label class="slider"><span>Opacity</span><input type="range" min="0" max="1" step="0.01" value="${a.opacity}" data-k="opacity"><output>${pct(a.opacity)}</output></label>
-    ${s ? shapeProps(s, t) : ''}`;
+    ${s ? shapeProps(s, t, a) : ''}`;
 }
 
 const metres = (v: number) => `${Math.abs(v) >= 100 ? Math.round(v) : v.toFixed(1)} m`;
@@ -54,7 +54,17 @@ const SHAPE_SLIDERS: { k: keyof Shape; label: string; tip: string; only?: (s: Sh
   { k: 'seed', label: 'Seed', tip: 'A different irregular outline', only: s => s.rough > 0, range: () => [1, 99, 1], fmt: v => String(v) },
 ];
 
-function shapeProps(s: Shape, t: Terrain): string {
+const BIOME_USES: [Biome['use'], string][] = [['', 'No colour'], ['ramp', 'Its own colour'], ['silt', 'Silt / sand'], ['debris', 'Debris'], ['flow', 'Water / flow'], ['rock', 'Bare rock']];
+/** The biome part of a shape layer: whether it is one, and how its area colours the surface. */
+function biomeProps(l: Layer): string {
+  const b = l.biome;
+  return `<label class="check" title="A biome's area can colour the surface, be sent to Unreal as a paint layer, and follow a tagged volume in Unreal"><input type="checkbox" data-biome ${b ? 'checked' : ''}> Biome${b?.volume ? ' <span class="muted small">· follows a volume in Unreal</span>' : ''}</label>
+    ${b ? `<label class="slider" title="How this biome's area colours the surface (Surface workspace, Albedo view)"><span>Colour</span><select data-buse>${BIOME_USES.map(([id, label]) => `<option value="${id}" ${b.use === id ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+      ${b.use === 'ramp' ? `<div class="row"><label title="Colour at the edge of the biome"><input type="color" data-bk="from" value="${esc(b.from)}"></label><span class="muted">→</span><label title="Colour in the middle of the biome"><input type="color" data-bk="to" value="${esc(b.to)}"></label>
+        <label class="slider grow" title="How much of the ground colour it covers"><span>Cover</span><input type="range" min="0" max="1" step="0.01" value="${b.opacity}" data-bk="opacity"><output>${pct(b.opacity)}</output></label></div>` : ''}` : ''}`;
+}
+
+function shapeProps(s: Shape, t: Terrain, a: Layer): string {
   return `<div class="shape-props">
     <div class="seg" title="What the shape does to the ground">
       <button data-smode="add" class="${s.mode === 'add' ? 'on' : ''}" title="Adds its height to the ground (negative lowers it)">Raise</button>
@@ -70,6 +80,7 @@ function shapeProps(s: Shape, t: Terrain): string {
     <div class="seg" title="How the shape fades across its falloff">
       ${PROFILES.map(p => `<button data-sprofile="${p.id}" class="${s.profile === p.id ? 'on' : ''}" title="${p.tip}">${p.label}</button>`).join('')}
     </div>
+    ${biomeProps(a)}
     <div class="row"><button class="pill-btn" data-act="rasterise" title="Turns the shape into stored heights you can sculpt on and merge. It can no longer be moved.">Rasterise</button>
       <span class="muted small">Drag the handles on the terrain to move and size it.</span></div>
   </div>`;
@@ -184,6 +195,15 @@ export function bindLayers(list: HTMLElement, app: App) {
     app.editShape(a, { ...a.shape, [k]: Number(el.value) });
     const d = SHAPE_SLIDERS.find(x => x.k === k && (!x.only || x.only(a.shape!)));
     el.parentElement!.querySelector('output')!.textContent = (d?.fmt ?? metres)(Number(el.value));
+  });
+  // biome settings: a tick box, a choice and colours, one undo step each
+  props.addEventListener('change', e => {
+    const el = e.target as HTMLInputElement, a = app.t?.active;
+    if (!a?.shape) return;
+    const redo = () => { props.dataset.id = ''; app.refreshPanels(); };
+    if (el.dataset.biome !== undefined) { app.setBiome(a, el.checked ? newBiome(app.biomes.length) : undefined, el.checked ? 'Make biome' : 'Remove biome'); redo(); }
+    else if (a.biome && el.dataset.buse !== undefined) { app.setBiome(a, { ...a.biome, use: el.value as Biome['use'] }, 'Biome colour'); redo(); }
+    else if (a.biome && el.dataset.bk) app.setBiome(a, { ...a.biome, [el.dataset.bk]: el.dataset.bk === 'opacity' ? Number(el.value) : el.value }, 'Biome colour');
   });
   // settings of the effect inside a shape
   props.addEventListener('input', e => {

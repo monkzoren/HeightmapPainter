@@ -58,7 +58,8 @@ DEFINE_LOG_CATEGORY_STATIC(LogHeightmapPainterLink, Log, All);
 
 namespace HeightmapPainterLink
 {
-	static constexpr int32 Protocol = 3; // 2: GET /hp/layer. 3: POST /hp/heights, heights are read without the app's edit layer
+	static constexpr int32 Protocol = 4; // 4: GET /hp/volumes
+	// 2: GET /hp/layer. 3: POST /hp/heights/set, heights are read without the app's edit layer.
 	/** The edit layer the app keeps its heights in. The app writes it and never reads it back. */
 	static const FName AppLayerName(TEXT("Heightmap Painter"));
 	static constexpr int64 MaxBlobBytes = 1024ll * 1024 * 1024;
@@ -597,6 +598,75 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 		Root->SetBoolField(TEXT("ok"), true);
 		Root->SetStringField(TEXT("editLayer"), AppLayerName.ToString());
 		Root->SetBoolField(TEXT("created"), bCreated);
+		return Json(Root);
+	});
+
+	// Biome volumes: any actor tagged "Biome" or "Biome:<name>". Its bounding box, as it lies on the
+	// landscape, is the biome's footprint. A tag "BiomeShape:Ellipse" makes the footprint an ellipse.
+	Bind(TEXT("/hp/volumes"), EHttpServerRequestVerbs::VERB_GET, [this](const FHttpServerRequest& Request)
+	{
+		const FString* Id = Query(Request, TEXT("landscape"));
+		ALandscape* Landscape = Id ? FindLandscape(*Id) : nullptr;
+		int32 MinX, MinY, MaxX, MaxY;
+		if (!Landscape || !Extent(Landscape, MinX, MinY, MaxX, MaxY))
+		{
+			return Text(TEXT("No such landscape in the open level"), EHttpServerResponseCodes::NotFound);
+		}
+		// the landscape's own space counts in quads, which is what the app's texels are
+		const FTransform ToLandscape = Landscape->GetActorTransform();
+		const FVector LandscapeScale = Landscape->GetActorScale3D().GetAbs();
+		const double LandscapeYaw = Landscape->GetActorRotation().Yaw;
+
+		TArray<TSharedPtr<FJsonValue>> List;
+		for (TActorIterator<AActor> It(Landscape->GetWorld()); It; ++It)
+		{
+			AActor* Actor = *It;
+			FString Biome;
+			bool bIsBiome = false, bEllipse = false;
+			for (const FName& Tag : Actor->Tags)
+			{
+				const FString T = Tag.ToString();
+				if (T.StartsWith(TEXT("BiomeShape:"), ESearchCase::IgnoreCase))
+				{
+					bEllipse = T.Mid(11).TrimStartAndEnd().Equals(TEXT("Ellipse"), ESearchCase::IgnoreCase);
+				}
+				else if (T.Equals(TEXT("Biome"), ESearchCase::IgnoreCase))
+				{
+					bIsBiome = true;
+				}
+				else if (T.StartsWith(TEXT("Biome:"), ESearchCase::IgnoreCase))
+				{
+					bIsBiome = true;
+					Biome = T.Mid(6).TrimStartAndEnd();
+				}
+			}
+			if (!bIsBiome)
+			{
+				continue;
+			}
+			const FBox Local = Actor->CalcComponentsBoundingBoxInLocalSpace(/*bNonColliding*/ true);
+			if (!Local.IsValid)
+			{
+				continue;
+			}
+			const FVector CentreWorld = Actor->GetActorTransform().TransformPosition(Local.GetCenter());
+			const FVector Half = Local.GetExtent() * Actor->GetActorScale3D().GetAbs();
+			const FVector Centre = ToLandscape.InverseTransformPosition(CentreWorld);
+
+			TSharedRef<FJsonObject> V = MakeShared<FJsonObject>();
+			V->SetStringField(TEXT("id"), Actor->GetPathName());
+			V->SetStringField(TEXT("label"), Actor->GetActorLabel());
+			V->SetStringField(TEXT("biome"), Biome.IsEmpty() ? Actor->GetActorLabel() : Biome);
+			V->SetStringField(TEXT("shape"), bEllipse ? TEXT("ellipse") : TEXT("rect"));
+			V->SetNumberField(TEXT("x"), Centre.X - MinX);
+			V->SetNumberField(TEXT("y"), Centre.Y - MinY);
+			V->SetNumberField(TEXT("hx"), Half.X / FMath::Max(LandscapeScale.X, 1e-3));
+			V->SetNumberField(TEXT("hy"), Half.Y / FMath::Max(LandscapeScale.Y, 1e-3));
+			V->SetNumberField(TEXT("yaw"), Actor->GetActorRotation().Yaw - LandscapeYaw);
+			List.Add(MakeShared<FJsonValueObject>(V));
+		}
+		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetArrayField(TEXT("volumes"), List);
 		return Json(Root);
 	});
 

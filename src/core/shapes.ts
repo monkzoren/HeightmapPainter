@@ -44,6 +44,27 @@ export interface Shape extends ShapeGeo {
   fx?: { op: string; params: Record<string, any> };
 }
 
+/**
+ * A biome: a shape layer that also stands for a kind of ground. Its area can colour the surface
+ * and be sent to Unreal as a paint layer, and it can follow a tagged volume in Unreal.
+ */
+export interface Biome {
+  /** The Unreal actor this biome follows (its path), if any. Its position and size then come from Unreal. */
+  volume?: string;
+  /** How its area colours the surface: as one of the surface's own materials, or its own colour ramp. '' = not at all. */
+  use: '' | 'silt' | 'debris' | 'flow' | 'rock' | 'ramp';
+  from: string; to: string; opacity: number;
+}
+
+/** Colours given to new biomes in turn, so they can be told apart. */
+export const BIOME_COLOURS = ['#4f8f4a', '#c9a24b', '#5b86b5', '#a8603c', '#8a6fb0', '#4fa39a'];
+
+/** A biome that tints its area with the n-th palette colour. */
+export function newBiome(n: number, volume?: string): Biome {
+  const c = BIOME_COLOURS[n % BIOME_COLOURS.length];
+  return { volume, use: 'ramp', from: c, to: c, opacity: 0.6 };
+}
+
 /** Processes a shape can apply inside itself: the ones that only read near each texel. */
 export const SHAPE_FX = ['noise', 'terrace', 'smooth', 'levels'] as const;
 

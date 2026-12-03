@@ -31,6 +31,11 @@ const landscape = {
   layers: [{ name: 'Grass', hasInfo: true }, { name: 'DesertSand', hasInfo: true }, { name: 'Gravel', hasInfo: true }, { name: 'Cliff', hasInfo: true }, { name: 'Snow', hasInfo: false }],
   editLayers: ['Layer'], revision: 1, canPushHeights: true,
 };
+// actors tagged "Biome:<name>", as the plugin reports them: footprints on the landscape in texels
+const volumes = [
+  { id: '/Game/Maps/Desert.Desert:PersistentLevel.BiomeVolume_0', label: 'BiomeVolume_Dunes', biome: 'Dunes', shape: 'rect', x: 250, y: 720, hx: 160, hy: 110, yaw: 20 },
+  { id: '/Game/Maps/Desert.Desert:PersistentLevel.BiomeVolume_1', label: 'BiomeVolume_Oasis', biome: 'Oasis', shape: 'ellipse', x: 760, y: 240, hx: 90, hy: 90, yaw: 0 },
+];
 const blobs = new Map();
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
@@ -48,7 +53,7 @@ http.createServer((req, res) => {
     try {
       if (req.method === 'OPTIONS') return send(res, 204, '');
       if (u.pathname === '/hp/status') {
-        return send(res, 200, JSON.stringify({ plugin: 'HeightmapPainterLink', protocol: 3, engine: '5.2.1 (mock)', project: 'MockProject', landscapes: [landscape] }));
+        return send(res, 200, JSON.stringify({ plugin: 'HeightmapPainterLink', protocol: 4, engine: '5.2.1 (mock)', project: 'MockProject', landscapes: [landscape] }));
       }
       if (u.pathname === '/hp/heights') {
         if (q.landscape !== landscape.id) return fail(res, 404, 'No such landscape');
@@ -70,6 +75,16 @@ http.createServer((req, res) => {
         blobs.delete(j.blob);
         log('heights', `${diff} texels differ from the base, by up to ${max}`);
         return send(res, 200, JSON.stringify({ ok: true, editLayer: 'Heightmap Painter', created: false }));
+      }
+      if (u.pathname === '/hp/volumes') {
+        if (q.landscape !== landscape.id) return fail(res, 404, 'No such landscape');
+        return send(res, 200, JSON.stringify({ volumes }));
+      }
+      if (u.pathname === '/mock/move' && req.method === 'POST') {
+        // like dragging the first biome volume in the editor
+        volumes[0].x += 60; volumes[0].y += 25; volumes[0].yaw += 15;
+        log('moved', volumes[0].label);
+        return send(res, 200, JSON.stringify(volumes[0]));
       }
       if (u.pathname === '/hp/layer') {
         if (q.landscape !== landscape.id) return fail(res, 404, 'No such landscape');

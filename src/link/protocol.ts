@@ -7,12 +7,14 @@
 //   GET  /hp/layer?landscape=ID&layer=NAME&y0=&y1=   rows of one paint layer's weights, uint8 (protocol 2)
 //   POST /hp/heights/set?landscape=ID      JSON body: the final heights, from an uploaded uint16 blob; the plugin
 //                                         keeps them in an edit layer of its own (protocol 3)
+//   GET  /hp/volumes?landscape=ID           JSON: actors tagged "Biome" or "Biome:<name>", as footprints on the
+//                                         landscape in texels (protocol 4)
 //   POST /hp/blob?id=&offset=&total=        one chunk of a large upload (kept until used)
 //   POST /hp/weights?landscape=ID           JSON body: paint-layer weights from uploaded blobs
 //   POST /hp/texture                        JSON body: texture asset from an uploaded RGBA blob
 
 export const DEFAULT_PORT = 30090;
-export const PROTOCOL = 3;
+export const PROTOCOL = 4;
 /** The edit layer in Unreal that holds the app's heights. The app writes it and never reads it back. */
 export const APP_EDIT_LAYER = 'Heightmap Painter';
 /** Largest single request or response body. */
@@ -34,6 +36,9 @@ export interface UeLandscape {
   /** True if the landscape has edit layers, so the app can keep its heights in one (protocol 3). */
   canPushHeights?: boolean;
 }
+/** A biome volume in Unreal: an actor tagged "Biome", as its footprint on the landscape. Texels; yaw in degrees. */
+export interface UeVolume { id: string; label: string; biome: string; shape: 'rect' | 'ellipse'; x: number; y: number; hx: number; hy: number; yaw: number }
+
 export interface UeStatus { plugin: string; protocol: number; engine: string; project: string; landscapes: UeLandscape[] }
 
 /** Unreal maps 16-bit heights to ±256 × (Z scale / 100) metres around the actor. */
@@ -104,7 +109,7 @@ type Model = 'desert' | 'sediment';
  * Something the app can send as a paint layer. `sel` is the surface render it is read from and
  * `ch` the channel; an index source is the texels where the index map equals `index`.
  */
-export interface Source { id: string; label: string; group: 'Weights' | 'Masks' | 'Colour layers'; sel: number; ch: number; index?: number; tip: string }
+export interface Source { id: string; label: string; group: 'Weights' | 'Masks' | 'Colour layers' | 'Biomes'; sel: number; ch: number; index?: number; tip: string }
 
 /** One row of the paint-layer mapping: an app source and the Unreal paint layer it fills ('' = not sent). */
 export interface MapRow { src: string; layer: string }
@@ -115,7 +120,7 @@ export interface MapRow { src: string; layer: string }
  *  - Masks: single masks that overlap the weights (for layers without weight blending).
  *  - Colour layers: the five colour slots of the index map, one-hot; together they add up to 1.
  */
-export function sources(model: Model): Source[] {
+export function sources(model: Model, biomes: { id: string; name: string }[] = []): Source[] {
   const w = weightNames(model);
   const masks: [number, string, string][] = model === 'desert'
     ? [[0, 'Dune sand', 'Sand outside the wadis'], [2, 'Wadi floors', 'Sand on the wadi floors']]
@@ -125,6 +130,8 @@ export function sources(model: Model): Source[] {
     ...w.map((label, k): Source => ({ id: `w${k}`, label, group: 'Weights', sel: 3 + k, ch: 0, tip: 'Blended weight; the three weights add up to 1' })),
     ...masks.map(([ch, label, tip]): Source => ({ id: `m${ch}`, label, group: 'Masks', sel: 6, ch, tip })),
     ...slots.map((label, k): Source => ({ id: `i${k}`, label, group: 'Colour layers', sel: 9, ch: 0, index: k, tip: 'Where this colour layer is on top (hard edge); the five add up to 1' })),
+    // a biome's own mask: where it is, faded across its falloff. Not rendered from the surface (sel -1).
+    ...biomes.map((b): Source => ({ id: `b:${b.id}`, label: b.name, group: 'Biomes', sel: -1, ch: 0, tip: 'The area of this biome, fading across its falloff' })),
   ];
 }
 
@@ -144,8 +151,8 @@ export function indexMask(indexMap: Uint8Array, index: number): Uint8Array {
  * What is wrong with a mapping, or '' if it can be sent. `layers` are the landscape's paint layers.
  * Rows that are not sent are ignored.
  */
-export function mapProblem(map: MapRow[], layers: UeLayer[], model: Model): string {
-  const ids = new Set(sources(model).map(s => s.id)), seen = new Set<string>();
+export function mapProblem(map: MapRow[], layers: UeLayer[], model: Model, biomes: { id: string; name: string }[] = []): string {
+  const ids = new Set(sources(model, biomes).map(s => s.id)), seen = new Set<string>();
   for (const r of map) {
     if (!r.layer) continue;
     if (!ids.has(r.src)) return `Choose what to send to ${r.layer}`;
@@ -157,8 +164,8 @@ export function mapProblem(map: MapRow[], layers: UeLayer[], model: Model): stri
 }
 
 /** True if the rows being sent can add up to more than 1 (they mix groups, or repeat a source). */
-export function mapOverlaps(map: MapRow[], model: Model): boolean {
-  const all = sources(model), sent = map.filter(r => r.layer).map(r => all.find(s => s.id === r.src)).filter(Boolean) as Source[];
+export function mapOverlaps(map: MapRow[], model: Model, biomes: { id: string; name: string }[] = []): boolean {
+  const all = sources(model, biomes), sent = map.filter(r => r.layer).map(r => all.find(s => s.id === r.src)).filter(Boolean) as Source[];
   return new Set(sent.map(s => s.group)).size > 1 || sent.some(s => s.group === 'Masks') || new Set(sent.map(s => s.id)).size < sent.length;
 }
 

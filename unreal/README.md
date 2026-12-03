@@ -46,12 +46,17 @@ The link starts with the editor on `127.0.0.1:30090`. You can change the port or
    - **Colour layers:** the five colour slots of the index map, each as a hard-edged mask. The five add up to 1.
    - Tick **Set the other paint layers to 0** so all layers add up to 1.
    - Tick the textures you want.
-8. Optional: tick **Heightmap** to make the terrain as it is in the app the landscape's heights.
+8. Optional: **biomes from volumes.** In Unreal, give any actor (a box, a trigger volume) the tag `Biome:Name`, for example `Biome:Dunes`. Press **Read biome volumes** in the app.
+   - Each tagged actor becomes a biome layer whose area is the actor's box on the landscape. Add the tag `BiomeShape:Ellipse` for a round one.
+   - Move, turn or scale the actor in Unreal and read again (or tick **Live**): the biome follows. Its falloff, effect and colour are set in the app and stay.
+   - A biome whose actor is deleted stays in the app where it was.
+   - A biome's area can be sent as a paint layer: choose **Biome · Name** as the source of a row under **Send paint layers**.
+9. Optional: tick **Heightmap** to make the terrain as it is in the app the landscape's heights.
    - The app keeps its heights in an edit layer of its own, called **Heightmap Painter**, on top of your other edit layers. It never changes those.
    - What you pull from Unreal is the landscape *without* that layer, so sending and pulling do not feed each other. Sculpt on your own edit layers in Unreal as before; the app picks that up and adds its part on top.
    - Hide or delete the **Heightmap Painter** layer in Unreal to get the landscape back as it was.
    - The heightmap can be sent before the surface is analysed; paint layers and textures follow once it is.
-9. Press **Send to Unreal**, or tick **Live**.
+10. Press **Send to Unreal**, or tick **Live**.
 
 Each send is one undo step in Unreal. The landscape and the new textures are marked as modified; save them in Unreal to keep them.
 

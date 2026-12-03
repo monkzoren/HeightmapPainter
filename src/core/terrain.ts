@@ -7,7 +7,7 @@
 
 import { Evaluator, Raster } from './graph';
 import { OPS, stackGraph } from './ops';
-import type { Shape } from './shapes';
+import type { Biome, Shape } from './shapes';
 
 /** Tile size for compositing: small, so a brush stamp re-blends little more than it touched. */
 const STACK_TILE = 64;
@@ -29,6 +29,8 @@ export interface Layer {
   data: Float32Array;
   /** Set on a shape layer: what it draws (core/shapes.ts). */
   shape?: Shape;
+  /** Set on a shape layer that is a biome. */
+  biome?: Biome;
   /** Bumped on every change; the autosave compares it with savedVersion. */
   version: number;
   savedVersion: number;

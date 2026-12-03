@@ -688,6 +688,8 @@ details.sec:first-child { border-top: 0; }
 .shape-props .seg { margin: 2px 0; }
 .shape-props .seg button { flex: 1; }
 .shape-props select { flex: 1; min-width: 0; height: 26px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--panel-2); color: var(--text); padding: 0 6px; }
+.shape-props input[type=color] { width: 30px; height: 24px; padding: 0; border: 1px solid var(--line-2); border-radius: 6px; background: none; }
+.shape-props .grow { flex: 1; min-width: 0; }
 .shape-props .row { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .ue-map { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; align-items: center; gap: 6px; margin-bottom: 8px; }
 .ue-map select { width: 100%; }

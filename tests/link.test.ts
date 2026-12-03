@@ -70,6 +70,12 @@ describe('unreal link', () => {
       expect(s.filter(x => x.group === 'Colour layers').map(x => x.index)).toEqual([0, 1, 2, 3, 4]);
     }
     expect(sources('sediment').find(x => x.id === 'm2')!.label).toBe('Flow');
+    // biomes of the terrain are offered too, and checked like any other source
+    const biomes = [{ id: 'L1', name: 'Dunes' }];
+    expect(sources('desert', biomes).filter(x => x.group === 'Biomes').map(x => [x.id, x.label])).toEqual([['b:L1', 'Dunes']]);
+    expect(mapProblem([{ src: 'b:L1', layer: 'Grass' }], layers, 'desert', biomes)).toBe('');
+    expect(mapProblem([{ src: 'b:L1', layer: 'Grass' }], layers, 'desert')).toMatch(/Choose/); // the biome was deleted
+    expect(mapOverlaps([{ src: 'b:L1', layer: 'Grass' }, { src: 'w0', layer: 'Gravel' }], 'desert', biomes)).toBe(true);
   });
 
   it('turns the index map into one mask per colour layer', () => {

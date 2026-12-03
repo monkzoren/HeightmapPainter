@@ -3,7 +3,7 @@ import { History, layerSnapshot, type Entry } from './core/history';
 import { Stroke, applyRamp, DEFAULT_BRUSH, falloff, type BrushSettings, type SculptTool } from './core/brush';
 import { TileRecorder } from './core/history';
 import { JobRunner, isCancel } from './core/jobs';
-import { SHAPE_PRESETS, newShape, shapeBounds, type Shape } from './core/shapes';
+import { SHAPE_PRESETS, geoOf, newShape, shapeBounds, shapeField, type Biome, type Shape } from './core/shapes';
 import { bindGizmo, updateGizmo } from './ui/gizmo';
 import { DEFAULT_SURFACE, previewSim, type SurfaceData, type SurfaceSettings } from './core/surface';
 import { smoothstep } from './core/noise';
@@ -171,6 +171,8 @@ export class App {
     this.scheduleLight(0);
     this.r.fit();
     store('lastProject', t.id);
+    this.biomeColours = false;
+    this.refreshBiomeColours();
     this.refreshAll();
     if (this.ws === 'surface' || DISPLAYS.find(d => d.id === this.r.display)?.surface) void this.analyzeSurface();
   }
@@ -216,6 +218,7 @@ export class App {
     this.r.updateAll();
     this.heightChanged();
     this.scheduleLight();
+    this.refreshBiomeColours();
     this.refreshPanels();
     if (save) this.scheduleSave();
   }
@@ -314,6 +317,36 @@ export class App {
     const d = t.worldSize * 0.03;
     const shape = l.shape ? { ...l.shape, x: l.shape.x + d, y: l.shape.y + d, x2: l.shape.x2 + d, y2: l.shape.y2 + d } : undefined;
     this.addLayer({ name: `${l.name} copy`, kind: l.kind, blend: l.blend, opacity: l.opacity, data: l.data.slice(), shape }, t.layers.indexOf(l) + 1, 'Duplicate layer');
+  }
+
+  // ------------------------------------------------------------------ biomes
+  /** The biome layers, bottom to top. */
+  get biomes(): Layer[] { return this.t?.layers.filter(l => l.shape && l.biome) ?? []; }
+  get biomeNames(): { id: string; name: string }[] { return this.biomes.map(l => ({ id: l.id, name: l.name })); }
+
+  /** A biome's area as an 8-bit mask at the terrain's resolution: 255 inside, fading across its falloff. */
+  biomeMask(l: Layer): Uint8Array {
+    const t = this.t!, out = new Uint8Array(t.n);
+    if (!l.shape) return out;
+    const f = shapeField(geoOf(l.shape), { w: t.w, h: t.h, cell: t.cell, range: t.heightRange });
+    for (let i = 0; i < out.length; i++) out[i] = Math.round(f[i] * 255);
+    return out;
+  }
+
+  /** Makes a shape layer a biome, or an ordinary shape again. */
+  setBiome(l: Layer, biome: Biome | undefined, label = 'Biome') {
+    const before = l.biome;
+    l.biome = biome;
+    this.pushOp(label, () => { l.biome = before; }, () => { l.biome = biome; });
+    this.layersChanged();
+  }
+
+  /** True once a biome coloured the surface, so the colour is redone when biomes change or go away. */
+  private biomeColours = false;
+  private refreshBiomeColours() {
+    const now = this.biomes.some(l => l.biome!.use && l.visible);
+    if (now || this.biomeColours) this.link.applyRead();
+    this.biomeColours = now;
   }
 
   // ------------------------------------------------------------------ shapes

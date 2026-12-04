@@ -1,4 +1,4 @@
-Heightmap Painter 0.4.3
+Heightmap Painter 0.5.0
 
 ## Downloads
 - **Windows:** `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer. Uses the WebView2 runtime that ships with Windows 10/11.
@@ -7,6 +7,16 @@ Heightmap Painter 0.4.3
 - **Unreal Engine 5.2 plugin:** `HeightmapPainterLink-plugin.zip` (source; unzip into your project's `Plugins` folder, replacing the old one, see [unreal/README.md](https://github.com/monkzoren/HeightmapPainter/blob/main/unreal/README.md))
 
 Builds are not code-signed yet: on Windows choose **More info → Run anyway** at the SmartScreen prompt; on macOS right-click → Open.
+
+## New in 0.5.0
+**Update the Unreal plugin too** (protocol 5). With the 0.4 plugin the app still pulls and sends a single landscape; tiles need the new one. The new plugin code has not been compiled in an engine yet: please report build errors as an issue.
+
+- **World Composition:** when the level open in Unreal is a World Composition world, the **Unreal** dialog lists every tile of it, loaded or not, with a map you can click or drag across. Tick tiles and press **Pull**: the app loads them in Unreal, and stitches their landscapes into one terrain. **Load** and **Unload** do just that. A project remembers its tiles; **Update from Unreal** and **Send** load them again if they are not.
+- **Tiles stay seamless:** the terrain is one raster over all its tiles, so a vertex two tiles share is sent to both with the same value. Towards tiles that are *not* part of the project, height changes ease out over 48 vertices and the shared border keeps exactly the heights it has in Unreal, so the border cannot tear (**Keep the borders to neighbouring tiles closed**, on by default).
+- **Works either way tiles are built:** one landscape per tile, or one landscape whose proxies are spread over the tiles (also when its `ALandscape` is in a tile that is not loaded). The same goes for World Partition: only the loaded parts are read and written, and what is not loaded shows as flat ground.
+- **A simpler Unreal dialog:** a connection line, three tabs (**Tiles / Landscape**, **Read from Unreal**, **Send to Unreal**) and a footer with **Send** and **Live** that is always in view. The port sits behind the gear.
+- Projects linked with 0.4 keep their link.
+- If the plugin does not build because of `LevelCollectionModel.h` (the engine header it loads tiles through), set `bUseWorldBrowser = false` in `HeightmapPainterLink.Build.cs`: everything works the same, except that you load tiles in Unreal yourself.
 
 ## New in 0.4.3
 - **Send the final colour to paint layers:** under **Send paint layers**, a row's source can now be **Final colour · Red / Green / Blue** (the Albedo view) or **Lit colour · Red / Green / Blue** (the Satellite view). Map the three to three paint layers and a material can put them back together as RGB. Values are sent linear, ready for Base Color. Layers named like `Mask_R`, `Mask_G`, `Mask_B` start out mapped this way. No plugin change.

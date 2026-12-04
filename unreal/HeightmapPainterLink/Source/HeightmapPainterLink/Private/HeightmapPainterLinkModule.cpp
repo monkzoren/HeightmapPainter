@@ -29,6 +29,11 @@
 #include "Landscape.h"
 #include "LandscapeProxy.h"
 #include "LandscapeInfo.h"
+#include "LandscapeInfoMap.h"
+#include "LandscapeComponent.h"
+#include "Engine/World.h"
+#include "Engine/Level.h"
+#include "Engine/WorldComposition.h"
 #include "LandscapeEdit.h"
 #include "LandscapeLayerInfoObject.h"
 
@@ -46,6 +51,18 @@
 #include "Serialization/JsonSerializer.h"
 #include "Policies/CondensedJsonPrintPolicy.h"
 
+// World Composition tiles are loaded and unloaded through the World Browser's own model, the one
+// behind the Levels / World Composition window, so that window stays in step. Its header is private
+// to the engine module; the build script only turns this on where the header is there.
+#ifndef HP_WITH_WORLD_BROWSER
+#define HP_WITH_WORLD_BROWSER 0
+#endif
+#if HP_WITH_WORLD_BROWSER
+#include "WorldBrowserModule.h"
+#include "LevelModel.h"
+#include "LevelCollectionModel.h"
+#endif
+
 #define LOCTEXT_NAMESPACE "HeightmapPainterLink"
 
 DEFINE_LOG_CATEGORY_STATIC(LogHeightmapPainterLink, Log, All);
@@ -60,7 +77,8 @@ DEFINE_LOG_CATEGORY_STATIC(LogHeightmapPainterLink, Log, All);
 
 namespace HeightmapPainterLink
 {
-	static constexpr int32 Protocol = 4; // 4: GET /hp/volumes
+	static constexpr int32 Protocol = 5; // 5: World Composition tiles, landscapes without an ALandscape, rectangles
+	// 4: GET /hp/volumes
 	// 2: GET /hp/layer. 3: POST /hp/heights/set, heights are read without the app's edit layer.
 	/** The edit layer the app keeps its heights in. The app writes it and never reads it back. */
 	static const FName AppLayerName(TEXT("Heightmap Painter"));
@@ -148,10 +166,16 @@ namespace HeightmapPainterLink
 		}
 	}
 
-	static bool Extent(ALandscape* Landscape, int32& MinX, int32& MinY, int32& MaxX, int32& MaxY)
+	using FTarget = FHeightmapPainterLinkModule::FTarget;
+
+	static UWorld* EditorWorld()
 	{
-		ULandscapeInfo* Info = Landscape ? Landscape->GetLandscapeInfo() : nullptr;
-		return Info && Info->GetLandscapeExtent(MinX, MinY, MaxX, MaxY);
+		return GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+	}
+
+	static FString GuidId(const FGuid& Guid)
+	{
+		return Guid.ToString(EGuidFormats::Digits);
 	}
 
 	/** Paint layers that can take weights (not the visibility layer). */
@@ -168,16 +192,24 @@ namespace HeightmapPainterLink
 		}
 	}
 
-	/** Reads heights from the final (merged) heightmap, whatever edit layer is selected in Landscape mode. */
-	static void ReadHeights(ALandscape* Landscape, int32 X1, int32 Y1, int32 X2, int32 Y2, uint16* Out)
+	/** True if the landscape has edit layers. Needs its ALandscape: streaming proxies alone have none. */
+	static bool HasEditLayers(const FTarget& T)
 	{
-		ULandscapeInfo* Info = Landscape->GetLandscapeInfo();
+		return T.Actor && T.Actor->HasLayersContent();
+	}
+
+	/**
+	 * Reads heights from the final (merged) heightmap, whatever edit layer is selected in Landscape mode.
+	 * Where no component is loaded (a tile that is not loaded) `Out` is left as it is.
+	 */
+	static void ReadHeights(const FTarget& T, int32 X1, int32 Y1, int32 X2, int32 Y2, uint16* Out)
+	{
 		TUniquePtr<FScopedSetLandscapeEditingLayer> Scope;
-		if (Landscape->HasLayersContent())
+		if (HasEditLayers(T))
 		{
-			Scope = MakeUnique<FScopedSetLandscapeEditingLayer>(Landscape, FGuid());
+			Scope = MakeUnique<FScopedSetLandscapeEditingLayer>(T.Actor, FGuid());
 		}
-		FLandscapeEditDataInterface Edit(Info);
+		FLandscapeEditDataInterface Edit(T.Info);
 		Edit.GetHeightDataFast(X1, Y1, X2, Y2, Out, 0);
 	}
 
@@ -204,14 +236,14 @@ namespace HeightmapPainterLink
 	}
 
 	/** The app's own edit layer, if the landscape has one. */
-	static const FLandscapeLayer* AppLayer(ALandscape* Landscape)
+	static const FLandscapeLayer* AppLayer(const FTarget& T)
 	{
-		if (!Landscape->HasLayersContent())
+		if (!HasEditLayers(T))
 		{
 			return nullptr;
 		}
-		const int32 Index = Landscape->GetLayerIndex(AppLayerName);
-		return Index == INDEX_NONE ? nullptr : Landscape->GetLayer(Index);
+		const int32 Index = T.Actor->GetLayerIndex(AppLayerName);
+		return Index == INDEX_NONE ? nullptr : T.Actor->GetLayer(Index);
 	}
 
 	/**
@@ -219,20 +251,20 @@ namespace HeightmapPainterLink
 	 * layer adds. This is what the app pulls and what the revision follows, so what the app sends
 	 * never comes back to it as an edit made in Unreal.
 	 */
-	static void ReadBaseHeights(ALandscape* Landscape, int32 X1, int32 Y1, int32 X2, int32 Y2, uint16* Out)
+	static void ReadBaseHeights(const FTarget& T, int32 X1, int32 Y1, int32 X2, int32 Y2, uint16* Out)
 	{
-		ReadHeights(Landscape, X1, Y1, X2, Y2, Out);
-		const FLandscapeLayer* Layer = AppLayer(Landscape);
+		ReadHeights(T, X1, Y1, X2, Y2, Out);
+		const FLandscapeLayer* Layer = AppLayer(T);
 		if (!Layer || !Layer->bVisible)
 		{
 			return;
 		}
 		const int32 Num = (X2 - X1 + 1) * (Y2 - Y1 + 1);
 		TArray<uint16> Own;
-		Own.SetNumZeroed(Num);
+		Own.Init(32768, Num); // no offset where nothing is loaded
 		{
-			FScopedSetLandscapeEditingLayer Scope(Landscape, Layer->Guid);
-			FLandscapeEditDataInterface Edit(Landscape->GetLandscapeInfo());
+			FScopedSetLandscapeEditingLayer Scope(T.Actor, Layer->Guid);
+			FLandscapeEditDataInterface Edit(T.Info);
 			Edit.GetHeightDataFast(X1, Y1, X2, Y2, Own.GetData(), 0);
 		}
 		const float Alpha = Layer->HeightmapAlpha;
@@ -245,16 +277,112 @@ namespace HeightmapPainterLink
 	}
 
 	/** Reads one paint layer's final (merged) weights, 0..255. */
-	static void ReadWeights(ALandscape* Landscape, ULandscapeLayerInfoObject* Layer, int32 X1, int32 Y1, int32 X2, int32 Y2, uint8* Out)
+	static void ReadWeights(const FTarget& T, ULandscapeLayerInfoObject* Layer, int32 X1, int32 Y1, int32 X2, int32 Y2, uint8* Out)
 	{
-		ULandscapeInfo* Info = Landscape->GetLandscapeInfo();
 		TUniquePtr<FScopedSetLandscapeEditingLayer> Scope;
-		if (Landscape->HasLayersContent())
+		if (HasEditLayers(T))
 		{
-			Scope = MakeUnique<FScopedSetLandscapeEditingLayer>(Landscape, FGuid());
+			Scope = MakeUnique<FScopedSetLandscapeEditingLayer>(T.Actor, FGuid());
 		}
-		FLandscapeEditDataInterface Edit(Info);
+		FLandscapeEditDataInterface Edit(T.Info);
 		Edit.GetWeightDataFast(Layer, X1, Y1, X2, Y2, Out, 0);
+	}
+
+	/**
+	 * The rectangle a GET is about, in landscape coordinates (inclusive). With x0 and x1, all four
+	 * are landscape coordinates and the ends are exclusive. Without them (apps before protocol 5),
+	 * y0 and y1 are rows of the whole landscape.
+	 */
+	static bool QueryRect(const FHttpServerRequest& Request, const FTarget& T, FIntRect& Out)
+	{
+		int64 X0 = 0, X1 = 0, Y0 = 0, Y1 = 0;
+		if (!QueryInt(Request, TEXT("y0"), Y0) || !QueryInt(Request, TEXT("y1"), Y1))
+		{
+			return false;
+		}
+		if (!QueryInt(Request, TEXT("x0"), X0) || !QueryInt(Request, TEXT("x1"), X1))
+		{
+			X0 = T.MinX;
+			X1 = int64(T.MaxX) + 1;
+			Y0 += T.MinY;
+			Y1 += T.MinY;
+		}
+		if (X0 < T.MinX || Y0 < T.MinY || X1 > int64(T.MaxX) + 1 || Y1 > int64(T.MaxY) + 1 || X1 <= X0 || Y1 <= Y0)
+		{
+			return false;
+		}
+		Out = FIntRect(int32(X0), int32(Y0), int32(X1) - 1, int32(Y1) - 1);
+		return true;
+	}
+
+	/**
+	 * The rectangle a POST writes, in landscape coordinates (inclusive): `width` × `height` at `x`, `y`.
+	 * Without x and y (apps before protocol 5) it must be the whole landscape.
+	 */
+	static bool BodyRect(const FJsonObject& Body, const FTarget& T, FIntRect& Out, FString& OutWhy)
+	{
+		double W = 0, H = 0, X = T.MinX, Y = T.MinY;
+		Body.TryGetNumberField(TEXT("width"), W);
+		Body.TryGetNumberField(TEXT("height"), H);
+		const bool bPlaced = Body.TryGetNumberField(TEXT("x"), X) && Body.TryGetNumberField(TEXT("y"), Y);
+		const int32 FullW = T.MaxX - T.MinX + 1, FullH = T.MaxY - T.MinY + 1;
+		if (!bPlaced && (int32(W) != FullW || int32(H) != FullH))
+		{
+			OutWhy = FString::Printf(TEXT("The data does not match the landscape size (%d x %d). Pull the landscape again."), FullW, FullH);
+			return false;
+		}
+		const int64 X0 = int64(X), Y0 = int64(Y), X1 = X0 + int64(W) - 1, Y1 = Y0 + int64(H) - 1;
+		if (W < 1 || H < 1 || X0 < T.MinX || Y0 < T.MinY || X1 > T.MaxX || Y1 > T.MaxY)
+		{
+			OutWhy = TEXT("The data reaches outside the loaded landscape. A tile may have been unloaded: pull again.");
+			return false;
+		}
+		Out = FIntRect(int32(X0), int32(Y0), int32(X1), int32(Y1));
+		return true;
+	}
+
+	/** The level of a World Composition tile, if it is loaded into the world. */
+	static ULevel* LoadedTileLevel(UWorld* World, const FName PackageName)
+	{
+		UPackage* Package = FindPackage(nullptr, *PackageName.ToString());
+		UWorld* TileWorld = Package ? UWorld::FindWorldInPackage(Package) : nullptr;
+		ULevel* Level = TileWorld ? TileWorld->PersistentLevel : nullptr;
+		return Level && World->ContainsLevel(Level) ? Level : nullptr;
+	}
+
+	/** Loads or unloads tiles the way the World Composition window does. False if this build cannot. */
+	static bool SetTilesLoaded(UWorld* World, const TSet<FName>& Packages, bool bLoad)
+	{
+#if HP_WITH_WORLD_BROWSER
+		FWorldBrowserModule& Browser = FModuleManager::LoadModuleChecked<FWorldBrowserModule>("WorldBrowser");
+		const TSharedPtr<FLevelCollectionModel> Model = Browser.SharedWorldModel(World);
+		if (!Model.IsValid())
+		{
+			return false;
+		}
+		FLevelModelList List;
+		for (const TSharedPtr<FLevelModel>& Level : Model->GetAllLevels())
+		{
+			if (Level.IsValid() && Packages.Contains(Level->GetLongPackageName()))
+			{
+				List.Add(Level);
+			}
+		}
+		if (List.Num() > 0)
+		{
+			if (bLoad)
+			{
+				Model->LoadLevels(List);
+			}
+			else
+			{
+				Model->UnloadLevels(List);
+			}
+		}
+		return true;
+#else
+		return false;
+#endif
 	}
 }
 
@@ -352,56 +480,80 @@ void FHeightmapPainterLinkModule::OnObjectModified(UObject* Object)
 	{
 		return;
 	}
-	if (ALandscape* Landscape = Proxy->GetLandscapeActor())
+	if (FTrack* Track = Tracks.Find(GuidId(Proxy->GetLandscapeGuid())))
 	{
-		if (FTrack* Track = Tracks.Find(Landscape->GetPathName()))
-		{
-			Track->LastTouched = FPlatformTime::Seconds();
-		}
+		Track->LastTouched = FPlatformTime::Seconds();
 	}
 }
 
-TArray<ALandscape*> FHeightmapPainterLinkModule::Landscapes() const
+TArray<FHeightmapPainterLinkModule::FTarget> FHeightmapPainterLinkModule::Landscapes() const
 {
-	TArray<ALandscape*> Out;
-	UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+	// Every landscape with something loaded, by its guid: an ALandscape, or only the streaming
+	// proxies of World Composition tiles whose ALandscape is in a tile that is not loaded.
+	TArray<FTarget> Out;
+	UWorld* World = EditorWorld();
 	if (!World)
 	{
 		return Out;
 	}
-	for (TActorIterator<ALandscape> It(World); It; ++It)
+	for (const auto& Pair : ULandscapeInfoMap::GetLandscapeInfoMap(World).Map)
 	{
-		int32 MinX, MinY, MaxX, MaxY;
-		if (Extent(*It, MinX, MinY, MaxX, MaxY))
+		FTarget T;
+		T.Info = Pair.Value;
+		if (!T.Info || !T.Info->GetLandscapeExtent(T.MinX, T.MinY, T.MaxX, T.MaxY))
 		{
-			Out.Add(*It);
+			continue;
 		}
+		for (const auto& Component : T.Info->XYtoComponentMap)
+		{
+			ULandscapeComponent* Candidate = Component.Value;
+			if (Candidate && Candidate->GetLandscapeProxy())
+			{
+				T.Component = Candidate;
+				break;
+			}
+		}
+		if (!T.Component)
+		{
+			continue;
+		}
+		T.Proxy = T.Component->GetLandscapeProxy();
+		T.Actor = T.Info->LandscapeActor.Get();
+		T.Id = GuidId(Pair.Key);
+		Out.Add(T);
 	}
+	Out.Sort([](const FTarget& A, const FTarget& B) { return A.Label() < B.Label() || (A.Label() == B.Label() && A.Id < B.Id); });
 	return Out;
 }
 
-ALandscape* FHeightmapPainterLinkModule::FindLandscape(const FString& Id) const
+FString FHeightmapPainterLinkModule::FTarget::Label() const
 {
-	for (ALandscape* Landscape : Landscapes())
-	{
-		if (Landscape->GetPathName() == Id)
-		{
-			return Landscape;
-		}
-	}
-	return nullptr;
+	return Actor ? Actor->GetActorLabel() : Proxy->GetActorLabel();
 }
 
-uint32 FHeightmapPainterLinkModule::HashHeights(ALandscape* Landscape) const
+bool FHeightmapPainterLinkModule::FindLandscape(const FString* Id, FTarget& Out) const
 {
-	int32 MinX, MinY, MaxX, MaxY;
-	if (!Extent(Landscape, MinX, MinY, MaxX, MaxY))
+	if (!Id)
 	{
-		return 0;
+		return false;
 	}
+	for (const FTarget& T : Landscapes())
+	{
+		// apps before protocol 5 know a landscape by its actor path
+		if (T.Id == *Id || (T.Actor && T.Actor->GetPathName() == *Id))
+		{
+			Out = T;
+			return true;
+		}
+	}
+	return false;
+}
+
+uint32 FHeightmapPainterLinkModule::HashHeights(const FTarget& T) const
+{
 	TArray<uint16> Data;
-	Data.SetNumZeroed((MaxX - MinX + 1) * (MaxY - MinY + 1));
-	ReadBaseHeights(Landscape, MinX, MinY, MaxX, MaxY, Data.GetData());
+	Data.SetNumZeroed((T.MaxX - T.MinX + 1) * (T.MaxY - T.MinY + 1));
+	ReadBaseHeights(T, T.MinX, T.MinY, T.MaxX, T.MaxY, Data.GetData());
 	return FCrc::MemCrc32(Data.GetData(), Data.Num() * sizeof(uint16));
 }
 
@@ -448,19 +600,14 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 	{
 		const double Now = FPlatformTime::Seconds();
 		TArray<TSharedPtr<FJsonValue>> List;
-		for (ALandscape* Landscape : Landscapes())
+		for (const FTarget& T : Landscapes())
 		{
-			ULandscapeInfo* Info = Landscape->GetLandscapeInfo();
-			int32 MinX, MinY, MaxX, MaxY;
-			Extent(Landscape, MinX, MinY, MaxX, MaxY);
-			const FString Id = Landscape->GetPathName();
-
 			// The revision moves only when the heights really change: re-hash after edits.
-			FTrack& Track = Tracks.FindOrAdd(Id);
+			FTrack& Track = Tracks.FindOrAdd(T.Id);
 			// right after the app wrote its layer the merged heights are still settling: do not look yet
 			if (Now - Track.LastWrite > 2.0 && (!Track.bHashed || Now - Track.LastTouched < 5.0))
 			{
-				const uint32 Hash = HashHeights(Landscape);
+				const uint32 Hash = HashHeights(T);
 				if (Track.bHashed && Hash != Track.Hash)
 				{
 					Track.Revision++;
@@ -469,15 +616,64 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 				Track.bHashed = true;
 			}
 
-			const FVector Scale = Landscape->GetActorScale3D();
+			const FVector Scale = T.Proxy->GetActorScale3D();
 			TSharedRef<FJsonObject> ScaleJson = MakeShared<FJsonObject>();
 			ScaleJson->SetNumberField(TEXT("x"), Scale.X);
 			ScaleJson->SetNumberField(TEXT("y"), Scale.Y);
 			ScaleJson->SetNumberField(TEXT("z"), Scale.Z);
 
+			// Where the landscape lies in the world, counted in its own vertices: landscape coordinate
+			// (0, 0) is at `origin`. Landscapes on the same grid (World Composition tiles) can be
+			// stitched by the app from this.
+			const FVector Location = T.Component->GetComponentLocation();
+			const FIntPoint Base = T.Component->GetSectionBase();
+			TSharedRef<FJsonObject> OriginJson = MakeShared<FJsonObject>();
+			OriginJson->SetNumberField(TEXT("x"), Location.X / FMath::Max(FMath::Abs(Scale.X), 1e-3) - Base.X);
+			OriginJson->SetNumberField(TEXT("y"), Location.Y / FMath::Max(FMath::Abs(Scale.Y), 1e-3) - Base.Y);
+			TSharedRef<FJsonObject> MinJson = MakeShared<FJsonObject>();
+			MinJson->SetNumberField(TEXT("x"), T.MinX);
+			MinJson->SetNumberField(TEXT("y"), T.MinY);
+
+			// One part per loaded proxy: the level (tile) it is in and the vertices it covers.
+			TMap<ALandscapeProxy*, FIntRect> Rects;
+			for (const auto& Pair : T.Info->XYtoComponentMap)
+			{
+				ULandscapeComponent* Component = Pair.Value;
+				ALandscapeProxy* Proxy = Component ? Component->GetLandscapeProxy() : nullptr;
+				if (!Proxy)
+				{
+					continue;
+				}
+				const FIntPoint Lo = Component->GetSectionBase();
+				const FIntPoint Hi = Lo + FIntPoint(Component->ComponentSizeQuads, Component->ComponentSizeQuads);
+				if (FIntRect* Rect = Rects.Find(Proxy))
+				{
+					Rect->Min.X = FMath::Min(Rect->Min.X, Lo.X);
+					Rect->Min.Y = FMath::Min(Rect->Min.Y, Lo.Y);
+					Rect->Max.X = FMath::Max(Rect->Max.X, Hi.X);
+					Rect->Max.Y = FMath::Max(Rect->Max.Y, Hi.Y);
+				}
+				else
+				{
+					Rects.Add(Proxy, FIntRect(Lo, Hi));
+				}
+			}
+			TArray<TSharedPtr<FJsonValue>> Parts;
+			for (const TPair<ALandscapeProxy*, FIntRect>& Pair : Rects)
+			{
+				const ULevel* Level = Pair.Key->GetLevel();
+				TSharedRef<FJsonObject> P = MakeShared<FJsonObject>();
+				P->SetStringField(TEXT("tile"), Level ? Level->GetOutermost()->GetName() : FString());
+				P->SetNumberField(TEXT("x"), Pair.Value.Min.X);
+				P->SetNumberField(TEXT("y"), Pair.Value.Min.Y);
+				P->SetNumberField(TEXT("w"), Pair.Value.Max.X - Pair.Value.Min.X + 1);
+				P->SetNumberField(TEXT("h"), Pair.Value.Max.Y - Pair.Value.Min.Y + 1);
+				Parts.Add(MakeShared<FJsonValueObject>(P));
+			}
+
 			TArray<FName> Names;
 			TArray<ULandscapeLayerInfoObject*> Infos;
-			PaintLayers(Info, Names, Infos);
+			PaintLayers(T.Info, Names, Infos);
 			TArray<TSharedPtr<FJsonValue>> Layers;
 			for (int32 i = 0; i < Names.Num(); i++)
 			{
@@ -487,30 +683,73 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 				Layers.Add(MakeShared<FJsonValueObject>(L));
 			}
 			TArray<TSharedPtr<FJsonValue>> EditLayers;
-			for (int32 i = 0; Landscape->HasLayersContent() && i < Landscape->GetLayerCount(); i++)
+			for (int32 i = 0; HasEditLayers(T) && i < T.Actor->GetLayerCount(); i++)
 			{
-				EditLayers.Add(MakeShared<FJsonValueString>(Landscape->GetLayer(i)->Name.ToString()));
+				EditLayers.Add(MakeShared<FJsonValueString>(T.Actor->GetLayer(i)->Name.ToString()));
 			}
 
 			TSharedRef<FJsonObject> L = MakeShared<FJsonObject>();
-			L->SetStringField(TEXT("id"), Id);
-			L->SetStringField(TEXT("label"), Landscape->GetActorLabel());
-			L->SetNumberField(TEXT("width"), MaxX - MinX + 1);
-			L->SetNumberField(TEXT("height"), MaxY - MinY + 1);
+			L->SetStringField(TEXT("id"), T.Id);
+			L->SetStringField(TEXT("actor"), T.Actor ? T.Actor->GetPathName() : FString());
+			L->SetStringField(TEXT("label"), T.Label());
+			L->SetNumberField(TEXT("width"), T.MaxX - T.MinX + 1);
+			L->SetNumberField(TEXT("height"), T.MaxY - T.MinY + 1);
 			L->SetObjectField(TEXT("scale"), ScaleJson);
-			L->SetNumberField(TEXT("locationZ"), Landscape->GetActorLocation().Z);
+			L->SetObjectField(TEXT("min"), MinJson);
+			L->SetObjectField(TEXT("origin"), OriginJson);
+			L->SetNumberField(TEXT("yaw"), T.Proxy->GetActorRotation().Yaw);
+			L->SetNumberField(TEXT("locationZ"), Location.Z);
+			L->SetArrayField(TEXT("parts"), Parts);
 			L->SetArrayField(TEXT("layers"), Layers);
 			L->SetArrayField(TEXT("editLayers"), EditLayers);
-			L->SetBoolField(TEXT("canPushHeights"), Landscape->HasLayersContent());
+			L->SetBoolField(TEXT("canPushHeights"), HasEditLayers(T));
 			L->SetNumberField(TEXT("revision"), Track.Revision);
 			List.Add(MakeShared<FJsonValueObject>(L));
 		}
+
+		// World Composition: every tile of the world, loaded or not.
+		TSharedRef<FJsonObject> WorldJson = MakeShared<FJsonObject>();
+		TArray<TSharedPtr<FJsonValue>> Tiles;
+		UWorld* World = EditorWorld();
+		UWorldComposition* Composition = World ? World->WorldComposition : nullptr;
+		if (Composition)
+		{
+			for (const FWorldCompositionTile& Tile : Composition->GetTilesList())
+			{
+				const FString Package = Tile.PackageName.ToString();
+				const ULevel* Level = LoadedTileLevel(World, Tile.PackageName);
+				TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+				J->SetStringField(TEXT("package"), Package);
+				J->SetStringField(TEXT("name"), FPackageName::GetShortName(Package));
+				J->SetStringField(TEXT("layer"), Tile.Info.Layer.Name);
+				J->SetBoolField(TEXT("loaded"), Level != nullptr);
+				J->SetBoolField(TEXT("dirty"), Level && Level->GetOutermost()->IsDirty());
+				if (Tile.Info.Bounds.IsValid)
+				{
+					// the tile's bounds are relative to its position in the world; centimetres
+					const FVector Position(Tile.Info.AbsolutePosition);
+					const FVector Lo = Tile.Info.Bounds.Min + Position, Size = Tile.Info.Bounds.GetSize();
+					TSharedRef<FJsonObject> B = MakeShared<FJsonObject>();
+					B->SetNumberField(TEXT("x"), Lo.X);
+					B->SetNumberField(TEXT("y"), Lo.Y);
+					B->SetNumberField(TEXT("w"), Size.X);
+					B->SetNumberField(TEXT("h"), Size.Y);
+					J->SetObjectField(TEXT("bounds"), B);
+				}
+				Tiles.Add(MakeShared<FJsonValueObject>(J));
+			}
+		}
+		WorldJson->SetBoolField(TEXT("composition"), Composition != nullptr);
+		WorldJson->SetBoolField(TEXT("canLoadTiles"), Composition != nullptr && HP_WITH_WORLD_BROWSER != 0);
+		WorldJson->SetArrayField(TEXT("tiles"), Tiles);
+
 		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 		Root->SetStringField(TEXT("plugin"), TEXT("HeightmapPainterLink"));
 		Root->SetNumberField(TEXT("protocol"), Protocol);
 		Root->SetStringField(TEXT("engine"), FEngineVersion::Current().ToString(EVersionComponent::Patch));
 		Root->SetStringField(TEXT("project"), FApp::GetProjectName());
 		Root->SetArrayField(TEXT("landscapes"), List);
+		Root->SetObjectField(TEXT("world"), WorldJson);
 		if (!bAnnounced)
 		{
 			bAnnounced = true;
@@ -519,24 +758,117 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 		return Json(Root);
 	});
 
+	// Loads and unloads World Composition tiles, like the World Composition window does.
+	Bind(TEXT("/hp/tiles"), EHttpServerRequestVerbs::VERB_POST, [this](const FHttpServerRequest& Request)
+	{
+		UWorld* World = EditorWorld();
+		UWorldComposition* Composition = World ? World->WorldComposition : nullptr;
+		if (!Composition)
+		{
+			return Text(TEXT("The open level does not use World Composition"), EHttpServerResponseCodes::BadRequest);
+		}
+		const TSharedPtr<FJsonObject> Body = ParseBody(Request);
+		if (!Body)
+		{
+			return Text(TEXT("Bad request body"), EHttpServerResponseCodes::BadRequest);
+		}
+		TSet<FName> Known;
+		for (const FWorldCompositionTile& Tile : Composition->GetTilesList())
+		{
+			Known.Add(Tile.PackageName);
+		}
+		TArray<TSharedPtr<FJsonValue>> Skipped;
+		auto Skip = [&Skipped](const FString& Package, const TCHAR* Why)
+		{
+			TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+			J->SetStringField(TEXT("package"), Package);
+			J->SetStringField(TEXT("why"), Why);
+			Skipped.Add(MakeShared<FJsonValueObject>(J));
+		};
+		// what is asked for and still to do; `bLoad` false: the tiles to unload
+		auto Wanted = [&](const TCHAR* Field, bool bLoad)
+		{
+			TSet<FName> Out;
+			const TArray<TSharedPtr<FJsonValue>>* Names = nullptr;
+			if (!Body->TryGetArrayField(Field, Names))
+			{
+				return Out;
+			}
+			for (const TSharedPtr<FJsonValue>& Value : *Names)
+			{
+				const FString Package = Value->AsString();
+				const FName Name(*Package);
+				if (!Known.Contains(Name))
+				{
+					Skip(Package, TEXT("Not a tile of this world"));
+					continue;
+				}
+				const ULevel* Level = LoadedTileLevel(World, Name);
+				if (bLoad == (Level != nullptr))
+				{
+					continue; // already so
+				}
+				if (!bLoad && Level->GetOutermost()->IsDirty())
+				{
+					Skip(Package, TEXT("Has unsaved changes: save it in Unreal first"));
+					continue;
+				}
+				Out.Add(Name);
+			}
+			return Out;
+		};
+		const TSet<FName> Load = Wanted(TEXT("load"), true), Unload = Wanted(TEXT("unload"), false);
+		if ((Load.Num() > 0 && !SetTilesLoaded(World, Load, true)) || (Unload.Num() > 0 && !SetTilesLoaded(World, Unload, false)))
+		{
+			return Text(TEXT("This build of the plugin cannot load tiles. Load them in Unreal's World Composition window."), EHttpServerResponseCodes::BadRequest);
+		}
+		int32 Loaded = 0, Unloaded = 0;
+		for (const FName& Name : Load)
+		{
+			if (LoadedTileLevel(World, Name))
+			{
+				Loaded++;
+			}
+			else
+			{
+				Skip(Name.ToString(), TEXT("Unreal did not load it"));
+			}
+		}
+		for (const FName& Name : Unload)
+		{
+			if (!LoadedTileLevel(World, Name))
+			{
+				Unloaded++;
+			}
+			else
+			{
+				Skip(Name.ToString(), TEXT("Unreal did not unload it"));
+			}
+		}
+		UE_LOG(LogHeightmapPainterLink, Log, TEXT("Tiles: loaded %d, unloaded %d, skipped %d"), Loaded, Unloaded, Skipped.Num());
+		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetBoolField(TEXT("ok"), true);
+		Root->SetNumberField(TEXT("loaded"), Loaded);
+		Root->SetNumberField(TEXT("unloaded"), Unloaded);
+		Root->SetArrayField(TEXT("skipped"), Skipped);
+		return Json(Root);
+	});
+
 	Bind(TEXT("/hp/heights"), EHttpServerRequestVerbs::VERB_GET, [this](const FHttpServerRequest& Request)
 	{
-		const FString* Id = Query(Request, TEXT("landscape"));
-		ALandscape* Landscape = Id ? FindLandscape(*Id) : nullptr;
-		int32 MinX, MinY, MaxX, MaxY;
-		if (!Landscape || !Extent(Landscape, MinX, MinY, MaxX, MaxY))
+		FTarget T;
+		if (!FindLandscape(Query(Request, TEXT("landscape")), T))
 		{
 			return Text(TEXT("No such landscape in the open level"), EHttpServerResponseCodes::NotFound);
 		}
-		const int32 W = MaxX - MinX + 1, H = MaxY - MinY + 1;
-		int64 Y0 = 0, Y1 = 0;
-		if (!QueryInt(Request, TEXT("y0"), Y0) || !QueryInt(Request, TEXT("y1"), Y1) || Y0 < 0 || Y1 > H || Y1 <= Y0)
+		FIntRect R;
+		if (!QueryRect(Request, T, R))
 		{
 			return Text(TEXT("Bad rows"), EHttpServerResponseCodes::BadRequest);
 		}
 		TArray<uint16> Data;
-		Data.SetNumZeroed(W * int32(Y1 - Y0));
-		ReadBaseHeights(Landscape, MinX, MinY + int32(Y0), MaxX, MinY + int32(Y1) - 1, Data.GetData());
+		Data.SetNumZeroed((R.Max.X - R.Min.X + 1) * (R.Max.Y - R.Min.Y + 1));
+		ReadBaseHeights(T, R.Min.X, R.Min.Y, R.Max.X, R.Max.Y, Data.GetData());
 		TArray<uint8> Body;
 		Body.SetNumUninitialized(Data.Num() * 2);
 		for (int32 i = 0; i < Data.Num(); i++) // little-endian on the wire
@@ -549,10 +881,8 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 
 	Bind(TEXT("/hp/heights/set"), EHttpServerRequestVerbs::VERB_POST, [this](const FHttpServerRequest& Request)
 	{
-		const FString* Id = Query(Request, TEXT("landscape"));
-		ALandscape* Landscape = Id ? FindLandscape(*Id) : nullptr;
-		int32 MinX, MinY, MaxX, MaxY;
-		if (!Landscape || !Extent(Landscape, MinX, MinY, MaxX, MaxY))
+		FTarget T;
+		if (!FindLandscape(Query(Request, TEXT("landscape")), T))
 		{
 			return Text(TEXT("No such landscape in the open level"), EHttpServerResponseCodes::NotFound);
 		}
@@ -561,15 +891,18 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 		{
 			return Text(TEXT("Bad request body"), EHttpServerResponseCodes::BadRequest);
 		}
-		const int32 W = MaxX - MinX + 1, H = MaxY - MinY + 1;
-		if (int32(Body->GetNumberField(TEXT("width"))) != W || int32(Body->GetNumberField(TEXT("height"))) != H)
+		FIntRect R;
+		FString Why;
+		if (!BodyRect(*Body, T, R, Why))
 		{
-			return Text(FString::Printf(TEXT("The heights do not match the landscape size (%d x %d). Pull the landscape again."), W, H), EHttpServerResponseCodes::BadRequest);
+			return Text(Why, EHttpServerResponseCodes::BadRequest);
 		}
-		if (!Landscape->HasLayersContent())
+		const int32 W = R.Max.X - R.Min.X + 1, H = R.Max.Y - R.Min.Y + 1;
+		if (!HasEditLayers(T))
 		{
 			return Text(TEXT("This landscape has no edit layers. Turn on \"Enable Edit Layers\" in the landscape's Details panel, so Heightmap Painter can keep its heights in a layer of its own."), EHttpServerResponseCodes::BadRequest);
 		}
+		ALandscape* Landscape = T.Actor;
 		const FString BlobId = Body->GetStringField(TEXT("blob"));
 		const TArray<uint8>* Blob = Blobs.Find(BlobId);
 		if (!Blob || Blob->Num() != W * H * 2)
@@ -581,7 +914,7 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 		Landscape->ForceUpdateLayersContent();
 		TArray<uint16> Data;
 		Data.SetNumZeroed(W * H);
-		ReadBaseHeights(Landscape, MinX, MinY, MaxX, MaxY, Data.GetData());
+		ReadBaseHeights(T, R.Min.X, R.Min.Y, R.Max.X, R.Max.Y, Data.GetData());
 		const uint8* Wanted = Blob->GetData();
 		for (int32 i = 0; i < W * H; i++)
 		{
@@ -608,16 +941,16 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 			{
 				Landscape->RequestLayersContentUpdateForceAll(ELandscapeLayerUpdateMode::Update_Heightmap_All);
 			});
-			FLandscapeEditDataInterface Edit(Landscape->GetLandscapeInfo());
-			Edit.SetHeightData(MinX, MinY, MaxX, MaxY, Data.GetData(), 0, false);
+			FLandscapeEditDataInterface Edit(T.Info);
+			Edit.SetHeightData(R.Min.X, R.Min.Y, R.Max.X, R.Max.Y, Data.GetData(), 0, false);
 			Edit.Flush();
 		}
 		Landscape->ForceUpdateLayersContent();
 		Blobs.Remove(BlobId);
-		Tracks.FindOrAdd(Landscape->GetPathName()).LastWrite = FPlatformTime::Seconds();
+		Tracks.FindOrAdd(T.Id).LastWrite = FPlatformTime::Seconds();
 
-		UE_LOG(LogHeightmapPainterLink, Log, TEXT("Wrote heights to edit layer \"%s\" on %s"), *AppLayerName.ToString(), *Landscape->GetActorLabel());
-		Notify(FText::Format(LOCTEXT("HeightsDone", "Heightmap Painter: updated the heights of {0}"), FText::FromString(Landscape->GetActorLabel())));
+		UE_LOG(LogHeightmapPainterLink, Log, TEXT("Wrote heights (%d x %d) to edit layer \"%s\" on %s"), W, H, *AppLayerName.ToString(), *T.Label());
+		Notify(FText::Format(LOCTEXT("HeightsDone", "Heightmap Painter: updated the heights of {0}"), FText::FromString(T.Label())));
 		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 		Root->SetBoolField(TEXT("ok"), true);
 		Root->SetStringField(TEXT("editLayer"), AppLayerName.ToString());
@@ -629,39 +962,38 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 	// landscape, is the biome's footprint. A tag "BiomeShape:Ellipse" makes the footprint an ellipse.
 	Bind(TEXT("/hp/volumes"), EHttpServerRequestVerbs::VERB_GET, [this](const FHttpServerRequest& Request)
 	{
-		const FString* Id = Query(Request, TEXT("landscape"));
-		ALandscape* Landscape = Id ? FindLandscape(*Id) : nullptr;
-		int32 MinX, MinY, MaxX, MaxY;
-		if (!Landscape || !Extent(Landscape, MinX, MinY, MaxX, MaxY))
+		FTarget T;
+		if (!FindLandscape(Query(Request, TEXT("landscape")), T))
 		{
 			return Text(TEXT("No such landscape in the open level"), EHttpServerResponseCodes::NotFound);
 		}
-		// the landscape's own space counts in quads, which is what the app's texels are
-		const FTransform ToLandscape = Landscape->GetActorTransform();
-		const FVector LandscapeScale = Landscape->GetActorScale3D().GetAbs();
-		const double LandscapeYaw = Landscape->GetActorRotation().Yaw;
+		// a component's own space counts in quads from its section base, which is what the app's texels are
+		const FTransform ToComponent = T.Component->GetComponentTransform();
+		const FIntPoint Base = T.Component->GetSectionBase();
+		const FVector LandscapeScale = T.Proxy->GetActorScale3D().GetAbs();
+		const double LandscapeYaw = T.Proxy->GetActorRotation().Yaw;
 
 		TArray<TSharedPtr<FJsonValue>> List;
-		for (TActorIterator<AActor> It(Landscape->GetWorld()); It; ++It)
+		for (TActorIterator<AActor> It(T.Proxy->GetWorld()); It; ++It)
 		{
 			AActor* Actor = *It;
 			FString Biome;
 			bool bIsBiome = false, bEllipse = false;
 			for (const FName& Tag : Actor->Tags)
 			{
-				const FString T = Tag.ToString();
-				if (T.StartsWith(TEXT("BiomeShape:"), ESearchCase::IgnoreCase))
+				const FString Name = Tag.ToString();
+				if (Name.StartsWith(TEXT("BiomeShape:"), ESearchCase::IgnoreCase))
 				{
-					bEllipse = T.Mid(11).TrimStartAndEnd().Equals(TEXT("Ellipse"), ESearchCase::IgnoreCase);
+					bEllipse = Name.Mid(11).TrimStartAndEnd().Equals(TEXT("Ellipse"), ESearchCase::IgnoreCase);
 				}
-				else if (T.Equals(TEXT("Biome"), ESearchCase::IgnoreCase))
+				else if (Name.Equals(TEXT("Biome"), ESearchCase::IgnoreCase))
 				{
 					bIsBiome = true;
 				}
-				else if (T.StartsWith(TEXT("Biome:"), ESearchCase::IgnoreCase))
+				else if (Name.StartsWith(TEXT("Biome:"), ESearchCase::IgnoreCase))
 				{
 					bIsBiome = true;
-					Biome = T.Mid(6).TrimStartAndEnd();
+					Biome = Name.Mid(6).TrimStartAndEnd();
 				}
 			}
 			if (!bIsBiome)
@@ -675,15 +1007,15 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 			}
 			const FVector CentreWorld = Actor->GetActorTransform().TransformPosition(Local.GetCenter());
 			const FVector Half = Local.GetExtent() * Actor->GetActorScale3D().GetAbs();
-			const FVector Centre = ToLandscape.InverseTransformPosition(CentreWorld);
+			const FVector Centre = ToComponent.InverseTransformPosition(CentreWorld);
 
 			TSharedRef<FJsonObject> V = MakeShared<FJsonObject>();
 			V->SetStringField(TEXT("id"), Actor->GetPathName());
 			V->SetStringField(TEXT("label"), Actor->GetActorLabel());
 			V->SetStringField(TEXT("biome"), Biome.IsEmpty() ? Actor->GetActorLabel() : Biome);
 			V->SetStringField(TEXT("shape"), bEllipse ? TEXT("ellipse") : TEXT("rect"));
-			V->SetNumberField(TEXT("x"), Centre.X - MinX);
-			V->SetNumberField(TEXT("y"), Centre.Y - MinY);
+			V->SetNumberField(TEXT("x"), Centre.X + Base.X - T.MinX);
+			V->SetNumberField(TEXT("y"), Centre.Y + Base.Y - T.MinY);
 			V->SetNumberField(TEXT("hx"), Half.X / FMath::Max(LandscapeScale.X, 1e-3));
 			V->SetNumberField(TEXT("hy"), Half.Y / FMath::Max(LandscapeScale.Y, 1e-3));
 			V->SetNumberField(TEXT("yaw"), Actor->GetActorRotation().Yaw - LandscapeYaw);
@@ -696,33 +1028,30 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 
 	Bind(TEXT("/hp/layer"), EHttpServerRequestVerbs::VERB_GET, [this](const FHttpServerRequest& Request)
 	{
-		const FString* Id = Query(Request, TEXT("landscape"));
 		const FString* LayerName = Query(Request, TEXT("layer"));
-		ALandscape* Landscape = Id ? FindLandscape(*Id) : nullptr;
-		int32 MinX, MinY, MaxX, MaxY;
-		if (!Landscape || !Extent(Landscape, MinX, MinY, MaxX, MaxY))
+		FTarget T;
+		if (!FindLandscape(Query(Request, TEXT("landscape")), T))
 		{
 			return Text(TEXT("No such landscape in the open level"), EHttpServerResponseCodes::NotFound);
 		}
 		TArray<FName> Names;
 		TArray<ULandscapeLayerInfoObject*> Infos;
-		PaintLayers(Landscape->GetLandscapeInfo(), Names, Infos);
+		PaintLayers(T.Info, Names, Infos);
 		const int32 Index = LayerName ? Names.IndexOfByKey(FName(**LayerName)) : INDEX_NONE;
 		if (Index == INDEX_NONE)
 		{
 			return Text(TEXT("No such paint layer on the landscape"), EHttpServerResponseCodes::NotFound);
 		}
-		const int32 W = MaxX - MinX + 1, H = MaxY - MinY + 1;
-		int64 Y0 = 0, Y1 = 0;
-		if (!QueryInt(Request, TEXT("y0"), Y0) || !QueryInt(Request, TEXT("y1"), Y1) || Y0 < 0 || Y1 > H || Y1 <= Y0)
+		FIntRect R;
+		if (!QueryRect(Request, T, R))
 		{
 			return Text(TEXT("Bad rows"), EHttpServerResponseCodes::BadRequest);
 		}
 		TArray<uint8> Body;
-		Body.SetNumZeroed(W * int32(Y1 - Y0));
+		Body.SetNumZeroed((R.Max.X - R.Min.X + 1) * (R.Max.Y - R.Min.Y + 1));
 		if (Infos[Index]) // a layer without a layer info has never been painted: all zero
 		{
-			ReadWeights(Landscape, Infos[Index], MinX, MinY + int32(Y0), MaxX, MinY + int32(Y1) - 1, Body.GetData());
+			ReadWeights(T, Infos[Index], R.Min.X, R.Min.Y, R.Max.X, R.Max.Y, Body.GetData());
 		}
 		return Bytes(MoveTemp(Body), TEXT("application/octet-stream"));
 	});
@@ -760,10 +1089,8 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 
 	Bind(TEXT("/hp/weights"), EHttpServerRequestVerbs::VERB_POST, [this](const FHttpServerRequest& Request)
 	{
-		const FString* Id = Query(Request, TEXT("landscape"));
-		ALandscape* Landscape = Id ? FindLandscape(*Id) : nullptr;
-		int32 MinX, MinY, MaxX, MaxY;
-		if (!Landscape || !Extent(Landscape, MinX, MinY, MaxX, MaxY))
+		FTarget T;
+		if (!FindLandscape(Query(Request, TEXT("landscape")), T))
 		{
 			return Text(TEXT("No such landscape in the open level"), EHttpServerResponseCodes::NotFound);
 		}
@@ -772,12 +1099,16 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 		{
 			return Text(TEXT("Bad request body"), EHttpServerResponseCodes::BadRequest);
 		}
-		const int32 W = MaxX - MinX + 1, H = MaxY - MinY + 1;
-		if (int32(Body->GetNumberField(TEXT("width"))) != W || int32(Body->GetNumberField(TEXT("height"))) != H)
+		FIntRect R;
+		FString Why;
+		if (!BodyRect(*Body, T, R, Why))
 		{
-			return Text(FString::Printf(TEXT("The weights do not match the landscape size (%d x %d). Pull the landscape again."), W, H), EHttpServerResponseCodes::BadRequest);
+			return Text(Why, EHttpServerResponseCodes::BadRequest);
 		}
-		ULandscapeInfo* Info = Landscape->GetLandscapeInfo();
+		const int32 W = R.Max.X - R.Min.X + 1, H = R.Max.Y - R.Min.Y + 1;
+		const int32 MinX = R.Min.X, MinY = R.Min.Y, MaxX = R.Max.X, MaxY = R.Max.Y;
+		ULandscapeInfo* Info = T.Info;
+		ALandscape* Landscape = T.Actor;
 		TArray<FName> Names;
 		TArray<ULandscapeLayerInfoObject*> Infos;
 		PaintLayers(Info, Names, Infos);
@@ -814,7 +1145,7 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 		{
 			FScopedTransaction Transaction(LOCTEXT("WeightsTx", "Heightmap Painter: paint layers"));
 			TUniquePtr<FScopedSetLandscapeEditingLayer> Scope;
-			if (Landscape->HasLayersContent())
+			if (HasEditLayers(T))
 			{
 				// write into the edit layer selected in Landscape mode, or the first one
 				FGuid Target = Landscape->GetEditingLayer();
@@ -856,8 +1187,8 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 		{
 			Blobs.Remove(Write.Blob);
 		}
-		UE_LOG(LogHeightmapPainterLink, Log, TEXT("Wrote %d paint layers to %s (edit layer %s)"), Writes.Num(), *Landscape->GetActorLabel(), *EditLayerName);
-		Notify(FText::Format(LOCTEXT("WeightsDone", "Heightmap Painter: updated {0} paint layers on {1}"), Writes.Num(), FText::FromString(Landscape->GetActorLabel())));
+		UE_LOG(LogHeightmapPainterLink, Log, TEXT("Wrote %d paint layers to %s (edit layer %s)"), Writes.Num(), *T.Label(), *EditLayerName);
+		Notify(FText::Format(LOCTEXT("WeightsDone", "Heightmap Painter: updated {0} paint layers on {1}"), Writes.Num(), FText::FromString(T.Label())));
 		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 		Root->SetBoolField(TEXT("ok"), true);
 		Root->SetNumberField(TEXT("layers"), Writes.Num());

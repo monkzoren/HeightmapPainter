@@ -665,16 +665,72 @@ details.sec:first-child { border-top: 0; }
 .tb#btn-unreal .live-dot { position: absolute; top: 6px; right: 8px; width: 7px; height: 7px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 2px var(--bg, #16171c); display: none; }
 .tb#btn-unreal.live .live-dot { display: block; animation: ue-pulse 1.6s ease-in-out infinite; }
 @keyframes ue-pulse { 50% { opacity: 0.35; } }
-.modal.ue { width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow: auto; }
-.ue-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.modal.ue { width: min(640px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow: hidden; display: flex; padding: 16px 0 0; }
+#ue-body { display: flex; flex-direction: column; min-height: 0; flex: 1; min-width: 0; }
+#ue-body > header { padding: 0 14px 0 20px; margin-bottom: 10px; gap: 4px; }
+#ue-body > header h2 { margin-right: 10px; }
+#ue-body > header .icon-btn { width: 30px; height: 30px; flex: none; }
+#ue-body > header .icon-btn.on { background: var(--accent-soft); color: var(--accent); }
+#ue-body > .note { padding: 0 20px 16px; margin: 0; }
+.ue-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 0 20px 10px; }
 .ue-row .kv { grid-template-columns: auto auto; }
-.ue-state { font-size: 12px; color: var(--text-3); flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
-.ue-state.ok { color: #22c55e; }
-.ue-state.err { color: var(--danger); }
-.ue-sec { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 10px; }
-.ue-sec h4 { margin: 4px 0 8px; font-size: 12.5px; }
-.ue-sec .kv { grid-template-columns: 1fr minmax(0, 220px); }
-.ue-sec select { height: 28px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--panel-2); color: var(--text); padding: 0 6px; min-width: 0; }
+.ue-err { font-size: 12px; color: var(--danger); flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
+.ue-state { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-3); flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ue-state i { width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); flex: none; }
+.ue-state.ok { color: var(--text-2); }
+.ue-state.ok i { background: #22c55e; }
+.ue-state.err i { background: var(--danger); }
+.ue-tabs { display: flex; gap: 2px; padding: 0 16px; border-bottom: 1px solid var(--line); }
+.ue-tabs button { height: 34px; padding: 0 12px; font-size: 12.5px; font-weight: 600; color: var(--text-3); border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.ue-tabs button:hover { color: var(--text); }
+.ue-tabs button.on { color: var(--text); border-bottom-color: var(--accent); }
+.ue-pane { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 20px 14px; }
+.ue-pane h4 { margin: 14px 0 8px; font-size: 12.5px; display: flex; align-items: baseline; gap: 8px; }
+.ue-pane select { height: 28px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--panel-2); color: var(--text); padding: 0 6px; min-width: 0; }
+.ue-pane .check { margin: 6px 0; }
+.ue-pane .check.sub { margin-left: 24px; }
+.ue-foot { display: flex; align-items: center; gap: 14px; padding: 12px 20px; border-top: 1px solid var(--line); background: var(--panel); border-radius: 0 0 16px 16px; }
+.ue-target { flex: 1; min-width: 0; font-size: 12px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ue-card { display: flex; align-items: center; gap: 12px; margin-top: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); }
+.ue-card > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ue-card b, .ue-card span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ue-bar { display: flex; align-items: center; gap: 8px; margin: 12px 0 8px; }
+.ue-bar h4 { margin: 0; flex: 1; }
+.ue-bar .search.small { margin: 0; width: 180px; flex: none; }
+.ue-actions { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; margin: 10px 0 2px; }
+.ue-actions .check { margin: 0; }
+.ue-list { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.ue-tiles { max-height: 208px; overflow-y: auto; }
+.ue-item { display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 10px; cursor: pointer; border-top: 1px solid var(--line); }
+.ue-item:first-child { border-top: 0; }
+.ue-item[hidden] { display: none; }
+.ue-item:hover { background: var(--hover); }
+.ue-item.sel { background: var(--accent-soft); }
+.ue-item input { accent-color: var(--accent); width: 15px; height: 15px; flex: none; }
+.ue-item .ue-name { flex: 1; min-width: 0; }
+.ue-st { font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+.ue-st.on::before, .ue-st.dirty::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #22c55e; }
+.ue-st.dirty::before { background: #f59e0b; }
+.ue-st.on, .ue-st.dirty { color: var(--text-2); }
+.ue-tag { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line-2); color: var(--text-3); white-space: nowrap; }
+.ue-tag.mine { border-color: var(--accent); color: var(--accent); }
+.ue-none { padding: 10px; margin: 0; }
+.ue-map-wrap { display: flex; justify-content: center; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--stage); }
+.ue-tilemap { position: relative; width: 100%; max-width: 100%; max-height: 300px; touch-action: none; cursor: crosshair; }
+.ue-tilemap i { position: absolute; box-sizing: border-box; border: 1px solid var(--line-2); background: rgba(127, 127, 140, 0.08); border-radius: 2px; }
+.ue-tilemap i:hover { border-color: var(--text-2); }
+.ue-tilemap i.on { background: rgba(34, 197, 94, 0.3); border-color: rgba(34, 197, 94, 0.7); }
+.ue-tilemap i.sel { border: 2px solid var(--accent); background: var(--accent-soft); }
+.ue-tilemap i.on.sel { background: rgba(34, 197, 94, 0.3); }
+.ue-tilemap i.mine::after { content: ''; position: absolute; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px; border-radius: 50%; background: var(--accent); }
+.ue-legend { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; font-size: 11.5px; color: var(--text-2); margin: 6px 2px 0; }
+.ue-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.ue-legend .muted { margin-left: auto; }
+.ue-legend i { width: 11px; height: 11px; border-radius: 2px; border: 1px solid var(--line-2); box-sizing: border-box; position: relative; }
+.ue-legend i.on { background: rgba(34, 197, 94, 0.3); border-color: rgba(34, 197, 94, 0.7); }
+.ue-legend i.sel { border: 2px solid var(--accent); }
+.ue-legend i.mine::after { content: ''; position: absolute; inset: 25%; border-radius: 50%; background: var(--accent); }
+details.ue-help summary { font-weight: 500; padding: 4px 0; }
 .computing { position: absolute; left: 50%; top: 58px; transform: translateX(-50%); z-index: 6; display: none; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px;
   background: var(--panel); border: 1px solid var(--line-2); box-shadow: var(--shadow); font-size: 12px; color: var(--text-2); pointer-events: auto; }
 .computing.show { display: flex; }
@@ -744,7 +800,6 @@ details.sec:first-child { border-top: 0; }
 .ue-curve { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 0 0 6px 12px; font-size: 12px; color: var(--text-2); }
 .ue-curve input[type=number] { width: 52px; height: 24px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--panel-2); color: var(--text); padding: 0 4px; text-align: right; }
 .ue-curve input[type=color] { width: 30px; height: 24px; padding: 0; border: 1px solid var(--line-2); border-radius: 6px; background: none; vertical-align: middle; }
-.ue-sec .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .ue-tex { display: flex; gap: 16px; flex-wrap: wrap; }
 .ue-live { margin: 0; }
 .modal.ue h2 { display: flex; align-items: center; gap: 8px; }

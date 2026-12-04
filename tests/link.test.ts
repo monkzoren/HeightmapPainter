@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { heightsToUnreal, heightsFromUnreal, normaliseWeights, fitMap, defaultMap, sources, indexMask, mapProblem, mapOverlaps, composeRead, DEFAULT_RULE, texturePath, rowsPerRequest, ueToMetres, query, CHUNK, srgbToLinear8 } from '../src/link/protocol';
+import { heightsToUnreal, heightsFromUnreal, normaliseWeights, fitMap, defaultMap, sources, indexMask, mapProblem, mapOverlaps, composeRead, DEFAULT_RULE, texturePath, rowsPerRequest, ueToMetres, query, CHUNK, srgbToLinear8,
+  gridKey, extentOf, partsOf, pieces, gridRectFor, neighbours, coverage, paste, cut, seamDistance, fitSeams, tileRect, type UeLandscape, type UeTile } from '../src/link/protocol';
 
 describe('unreal link', () => {
   it('maps 16-bit landscape heights to metres like Unreal does', () => {
@@ -137,5 +138,100 @@ describe('unreal link', () => {
     expect(query({ landscape: '/Game/Map.Map:PersistentLevel.Landscape_0', y0: 0 })).toBe('landscape=%2FGame%2FMap.Map%3APersistentLevel.Landscape_0&y0=0');
     expect(rowsPerRequest(8129) * 8129 * 2).toBeLessThanOrEqual(CHUNK);
     expect(rowsPerRequest(100000000)).toBe(1);
+  });
+});
+
+describe('world grid (World Composition)', () => {
+  // tiles of 5 × 5 vertices, 4 quads apart; scale 100 cm
+  const tile = (i: number, j: number, extra: Partial<UeLandscape> = {}): UeLandscape => ({
+    id: `t${i}${j}`, label: `T${i}${j}`, width: 5, height: 5, scale: { x: 100, y: 100, z: 100 }, locationZ: 0, layers: [], editLayers: [], revision: 1,
+    min: { x: 0, y: 0 }, origin: { x: i * 4, y: j * 4 }, yaw: 0, parts: [{ tile: `/T${i}${j}`, x: 0, y: 0, w: 5, h: 5 }], ...extra,
+  });
+
+  it('puts landscapes of one world on the same grid', () => {
+    expect(gridKey(tile(0, 0))).toBe(gridKey(tile(3, 1)));
+    expect(gridKey(tile(0, 0))).not.toBe(gridKey(tile(0, 0, { scale: { x: 200, y: 200, z: 100 } })));
+    expect(gridKey(tile(0, 0))).not.toBe(gridKey(tile(0, 0, { origin: { x: 0.5, y: 0 } }))); // half a vertex off
+    expect(gridKey(tile(0, 0))).not.toBe(gridKey(tile(0, 0, { yaw: 30 }))); // turned: on its own
+    // a plugin before protocol 5 says nothing about the place: each landscape on its own, from 0
+    const old = tile(1, 1, { origin: undefined, min: undefined, parts: undefined });
+    expect(gridKey(old)).toBe('own:t11');
+    expect(extentOf(old)).toEqual({ x: 0, y: 0, w: 5, h: 5 });
+    expect(extentOf(tile(2, 1))).toEqual({ x: 8, y: 4, w: 5, h: 5 });
+  });
+
+  it('finds the rectangle of the ticked tiles and the landscapes inside it', () => {
+    const world = [tile(0, 0), tile(1, 0), tile(2, 0), tile(0, 1)];
+    const rect = gridRectFor(world, ['/T00', '/T10'])!;
+    expect(rect).toMatchObject({ x: 0, y: 0, w: 9, h: 5 });
+    // T20 and T01 only touch it with their border row: neighbours, not pieces
+    expect(pieces(rect, world).map(p => p.ls.id)).toEqual(['t00', 't10']);
+    expect(neighbours(rect, world, []).length).toBe(2);
+    expect(gridRectFor(world, ['/nothing'])).toBeNull();
+    expect(gridRectFor([tile(1, 1)], null)).toMatchObject({ x: 4, y: 4, w: 5, h: 5 });
+  });
+
+  it('handles one landscape spread over several tiles', () => {
+    // one guid, landscape coordinates start at (100, 50) of the grid; two tiles loaded, one between them is not
+    const ls = tile(0, 0, { id: 'L', width: 13, height: 5, min: { x: 0, y: 0 }, origin: { x: 100, y: 50 }, parts: [{ tile: '/A', x: 0, y: 0, w: 5, h: 5 }, { tile: '/C', x: 8, y: 0, w: 5, h: 5 }] });
+    expect(partsOf(ls).map(p => p.x)).toEqual([100, 108]);
+    const rect = gridRectFor([ls], ['/A', '/C'])!;
+    expect(rect).toMatchObject({ x: 100, y: 50, w: 13, h: 5 });
+    const ps = pieces(rect, [ls]);
+    expect(ps.length).toBe(1);
+    expect(ps[0].rect).toEqual({ x: 100, y: 50, w: 13, h: 5 });
+    const has = coverage(rect, ps)!;
+    expect(Array.from(has.subarray(0, 13))).toEqual([1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1]);
+    expect(coverage(gridRectFor([ls], ['/A'])!, pieces(gridRectFor([ls], ['/A'])!, [ls]))).toBeNull(); // all there
+  });
+
+  it('stitches tiles into one raster and cuts them out again', () => {
+    const link = { x: 0, y: 0, w: 9, h: 5 }, raw = new Uint16Array(45);
+    const a = new Uint16Array(25).fill(100), b = new Uint16Array(25).fill(200);
+    paste(raw, link, a, { x: 0, y: 0, w: 5, h: 5 });
+    paste(raw, link, b, { x: 4, y: 0, w: 5, h: 5 }, 7); // lifted by 7 units (a tile at another height)
+    expect(Array.from(raw.subarray(0, 9))).toEqual([100, 100, 100, 100, 207, 207, 207, 207, 207]);
+    // both tiles get the shared column with the same value
+    const left = cut(raw, link, { x: 0, y: 0, w: 5, h: 5 }), right = cut(raw, link, { x: 4, y: 0, w: 5, h: 5 }, -7);
+    expect(left[4]).toBe(207);
+    expect(right[0]).toBe(200);
+    expect(Array.from(right.subarray(0, 5))).toEqual([200, 200, 200, 200, 200]);
+    // a rectangle that sticks out is clipped
+    paste(raw, link, new Uint16Array(25).fill(9), { x: 7, y: 3, w: 5, h: 5 });
+    expect(raw[3 * 9 + 8]).toBe(9);
+    expect(raw[2 * 9 + 8]).toBe(207);
+  });
+
+  it('keeps tiles that are not loaded on their side of the border', () => {
+    const world = [tile(1, 1)], rect = gridRectFor(world, null)!; // vertices 4..8 both ways
+    const t = (name: string, x: number, y: number, w = 400, h = 400): UeTile => ({ package: name, name, layer: '', loaded: false, dirty: false, bounds: { x, y, w, h } });
+    // west neighbour whose bounds reach into ours (a rock sticking over): clipped to the shared column
+    expect(neighbours(rect, world, [t('W', 0, 400, 520, 400)])).toEqual([{ x: 0, y: 4, w: 5, h: 5 }]);
+    // the diagonal one shares the corner vertex only
+    const [d] = neighbours(rect, world, [t('NE', 800, 0)]);
+    expect([d.x, d.y + d.h - 1]).toEqual([8, 4]);
+    // loaded tiles, tiles without bounds and a level in the middle of ours do not count
+    expect(neighbours(rect, world, [{ ...t('E', 800, 400), loaded: true }, { ...t('X', 0, 0), bounds: undefined }, t('props', 500, 500, 200, 200)])).toEqual([]);
+    expect(tileRect({ x: 400, y: 800, w: 400, h: 400 }, { x: 100, y: 100 })).toEqual({ x: 4, y: 8, w: 5, h: 5 });
+  });
+
+  it('eases height changes out towards a neighbour and leaves the shared border alone', () => {
+    const w = 40, h = 3, margin = 10;
+    // the neighbour holds column 0; the far side is free
+    const dist = seamDistance(w, h, [{ x: -5, y: 0, w: 6, h: 3 }], null, margin)!;
+    const base = new Float32Array(w * h).fill(0.25), data = new Float32Array(w * h).fill(0.75);
+    const out = fitSeams(data, base, dist, margin);
+    expect(out[0]).toBe(0.25); // exactly as pulled
+    expect(out[5]).toBeCloseTo(0.5, 1); // half way in
+    expect(out[10]).toBe(0.75);
+    expect(out[39]).toBe(0.75);
+    for (let x = 1; x < w; x++) expect(out[x]).toBeGreaterThanOrEqual(out[x - 1]);
+    // nothing fixed: nothing to do
+    expect(seamDistance(w, h, [{ x: 50, y: 0, w: 5, h: 5 }], null, margin)).toBeNull();
+    // a hole is fixed too
+    const holes = new Uint8Array(w * h).fill(1);
+    holes[20] = 0;
+    const dh = seamDistance(w, h, [], holes, margin)!;
+    expect([dh[20], dh[21], dh[w + 20], dh[w + 21], dh[0]]).toEqual([0, 3, 3, 4, 30]);
   });
 });

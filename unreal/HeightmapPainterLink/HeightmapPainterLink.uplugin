@@ -1,9 +1,9 @@
 {
 	"FileVersion": 3,
-	"Version": 4,
-	"VersionName": "0.4.2",
+	"Version": 5,
+	"VersionName": "0.5.0",
 	"FriendlyName": "Heightmap Painter Link",
-	"Description": "Live link with the Heightmap Painter desktop app: it reads landscape heights and writes paint-layer weights and textures back.",
+	"Description": "Live link with the Heightmap Painter desktop app: it reads landscape heights, also across World Composition tiles, and writes heights, paint-layer weights and textures back.",
 	"Category": "Editor",
 	"CreatedBy": "Heightmap Painter",
 	"CreatedByURL": "https://github.com/monkzoren/HeightmapPainter",

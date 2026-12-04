@@ -6,6 +6,9 @@ import type { ToHost, FromHost } from './host';
 
 export class WorldClient {
   private worker: Worker;
+  private bakers: Worker[] = [];
+  /** Bake workers running beside the engine. */
+  get workers() { return this.bakers.length; }
   onMessage: (m: FromHost) => void = () => {};
   private savedWaiters: (() => void)[] = [];
 
@@ -19,6 +22,18 @@ export class WorldClient {
         this.onMessage(d.host as FromHost);
       }
     };
+    // bake workers: the engine hands them its heavy pieces through a port each. Two cores are left
+    // for the page and the engine itself.
+    const n = Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 4) - 2)), ports: MessagePort[] = [];
+    try {
+      for (let i = 0; i < n; i++) {
+        const b = new Worker(new URL('../workers/bake.worker.ts', import.meta.url), { type: 'module' }), ch = new MessageChannel();
+        b.postMessage({ port: ch.port1 }, [ch.port1]);
+        this.bakers.push(b);
+        ports.push(ch.port2);
+      }
+      this.worker.postMessage({ pool: ports }, ports);
+    } catch { /* no bake workers: the engine bakes by itself */ }
     this.worker.onerror = e => this.onMessage({ t: 'error', message: e.message || 'The world engine stopped' });
   }
 
@@ -38,5 +53,5 @@ export class WorldClient {
     return new Promise(res => { this.savedWaiters.push(res); this.send({ t: 'flush' }); });
   }
 
-  close() { this.worker.terminate(); }
+  close() { this.worker.terminate(); for (const b of this.bakers) b.terminate(); }
 }

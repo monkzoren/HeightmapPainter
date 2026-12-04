@@ -302,3 +302,50 @@ describe('level of detail', () => {
     expect(sel.missing.length).toBe(4);
   });
 });
+
+import { runJob } from '../src/world/job';
+import { Pending, type BakePool } from '../src/world/pool';
+
+describe('baking on several workers', () => {
+  // stands in for the bake workers: every job finishes later, as it would on another thread
+  const fakePool = (size = 4): BakePool & { flying: number; most: number } => {
+    const p = { size, flying: 0, most: 0, run: (job: any) => { p.flying++; p.most = Math.max(p.most, p.flying); return new Promise<Float32Array>(res => setTimeout(() => { p.flying--; res(runJob(structuredClone(job))); }, 1)); } };
+    return p;
+  };
+
+  it('gives the same tiles as baking in place, with several jobs in the air', async () => {
+    const doc = small(true), a = await open(doc), b = await open(doc), pool = fakePool();
+    b.host.setPool(pool);
+    const win: Win = { x0: 300, y0: 500, w: 60, h: 60 };
+    for (const h of [a.host, b.host]) await h.handle({ t: 'import', layer: sculptId(doc), level: 0, win, data: bump(win, 0.05) });
+    expect(() => b.host.bakeTile(0, 3, 4)).toThrow(Pending);
+    for (const [L, tx, ty] of [[3, 0, 0], [1, 2, 2], [0, 3, 4], [0, 4, 4]]) {
+      const want = await a.host.withTiles(() => a.host.bakeTile(L, tx, ty)), got = await b.host.withTiles(() => b.host.bakeTile(L, tx, ty));
+      expect(maxDiff(want.data, got.data)).toBe(0);
+    }
+    expect(pool.most).toBeGreaterThan(3);
+  }, 120000);
+
+  it('bakes the tiles the view asks for, and exports, through the workers', async () => {
+    const doc = small(true), a = await open(doc), b = await open(doc), pool = fakePool();
+    b.host.setPool(pool);
+    const tiles = [3, 0, 0, 2, 1, 1, 1, 2, 2, 1, 3, 2, 0, 5, 5, 0, 6, 5];
+    await b.host.handle({ t: 'want', tiles: [...tiles] });
+    for (let i = 0; i < 4000 && b.out.filter(m => m.t === 'tile').length < 6; i++) await new Promise(r => setTimeout(r, 5));
+    const got = b.out.filter(m => m.t === 'tile') as Extract<FromHost, { t: 'tile' }>[];
+    expect(got.length).toBe(6);
+    for (const t of got) expect(maxDiff(t.data, a.host.bakeTile(t.L, t.tx, t.ty).data)).toBe(0);
+    const big: Win = { x0: 200, y0: 200, w: 300, h: 200 };
+    expect(maxDiff((await b.host.bakeWindow(0, big))!, (await a.host.bakeWindow(0, big))!)).toBe(0);
+    expect(b.out.some(m => m.t === 'error')).toBe(false);
+  }, 180000);
+
+  it('strokes that read the ground wait for the workers', async () => {
+    const doc = small(), a = await open(doc), b = await open(doc);
+    b.host.setPool(fakePool());
+    const s: Stamp = { layer: sculptId(doc), tool: 'flatten', x: 1000, y: 1000, r: 80, strength: 1, hardness: 0.8, level: 1, target: 0.4 };
+    for (const h of [a.host, b.host]) { await h.handle({ t: 'stamp', stamp: s }); await h.handle({ t: 'strokeEnd' }); }
+    const win: Win = { x0: 960, y0: 960, w: 80, h: 80 };
+    expect(maxDiff(await b.host.withTiles(() => b.host.evalWindow(0, win)), a.host.evalWindow(0, win))).toBe(0);
+  });
+});

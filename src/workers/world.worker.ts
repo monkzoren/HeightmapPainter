@@ -2,6 +2,7 @@
 // only exists there), so those calls are passed back to it.
 
 import { WorldHost, type ToHost, type FromHost } from '../world/host';
+import { PortPool } from '../world/pool';
 
 const ctx = self as unknown as { postMessage(m: any, t?: Transferable[]): void; onmessage: ((e: MessageEvent) => void) | null };
 let seq = 0;
@@ -25,6 +26,7 @@ const host = new WorldHost({
 
 ctx.onmessage = (e: MessageEvent) => {
   const d = e.data;
-  if (d.reply) { waiting.get(d.reply)?.(d.value); waiting.delete(d.reply); }
+  if (d.pool) host.setPool(new PortPool(d.pool as MessagePort[]));
+  else if (d.reply) { waiting.get(d.reply)?.(d.value); waiting.delete(d.reply); }
   else void host.handle(d as ToHost);
 };

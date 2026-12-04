@@ -7,8 +7,9 @@ import { smoothstep } from '../core/noise';
 import { gzip, gunzip } from '../io/formats';
 import { T, cellOf, drawWin, winBox, grow, unionBox, crop, type Win, type Box } from './grid';
 import { Pyramid, Missing, type Before } from './pyramid';
-import { genWindow } from './generator';
 import { Erosion } from './erosion';
+import { runJob, type Job, type Step } from './job';
+import { Jobs, Pending, type BakePool } from './pool';
 import { worldLevels, type WorldDoc, type WLayer } from './doc';
 
 export type BrushTool = 'raise' | 'lower' | 'smooth' | 'flatten';
@@ -77,6 +78,8 @@ export class WorldHost {
   private ero = new Map<string, { sig: string; e: Erosion }>();
   private queue: number[] = [];
   private pumping = false;
+  private jobs: Jobs | null = null;
+  private eroding = false;
   epoch = 1;
   private stroke: StrokeRec | null = null;
   private undoStack: StrokeRec[] = [];
@@ -136,49 +139,71 @@ export class WorldHost {
     let s = this.ero.get(l.id);
     if (!s || s.sig !== sig) {
       const d = this.doc;
-      s = { sig, e: new Erosion((L, win) => this.evalWindow(L, win, i), l.ero, { w: d.w, h: d.h, cell: d.cell, range: d.range, top: this.top }) };
+      s = { sig, e: new Erosion({ steps: (L, win) => this.steps(L, win, i), exec: (key, job) => this.exec(key, job) }, l.ero, { w: d.w, h: d.h, cell: d.cell, range: d.range, top: this.top }) };
       this.ero.set(l.id, s);
     }
     return s.e;
   }
 
-  /** The height of the first `upTo` layers over a window of a level, 0..1. */
-  evalWindow(L: number, win: Win, upTo = this.doc.layers.length): Float32Array {
-    const d = this.doc, n = win.w * win.h, acc = new Float32Array(n), cell = cellOf(d.cell, L);
+  /** The first `upTo` layers over a window of a level, ready to blend. */
+  private steps(L: number, win: Win, upTo: number): Step[] {
+    const d = this.doc, steps: Step[] = [];
     for (let i = 0; i < upTo; i++) {
       const l = d.layers[i];
       if (!l.visible || l.opacity <= 0) continue;
-      const o = l.opacity;
       if (l.kind === 'erosion') {
         const e = this.erosion(i);
-        if (!e.ready) { this.io.post({ t: 'status', text: 'Eroding the whole world…' }); e.runCoarse(); this.io.post({ t: 'status', text: null }); }
-        const v = e.delta(L, win);
-        for (let k = 0; k < n; k++) acc[k] += v[k] * o;
-        continue;
-      }
-      const v = l.kind === 'generator' ? genWindow(l.gen, win, cell) : this.pyramid(l.id).read(L, win);
-      if (l.blend === 'add') for (let k = 0; k < n; k++) acc[k] += v[k] * o;
-      else if (l.blend === 'normal') for (let k = 0; k < n; k++) acc[k] += (v[k] - acc[k]) * o;
-      else if (l.blend === 'max') for (let k = 0; k < n; k++) { if (v[k] > acc[k]) acc[k] += (v[k] - acc[k]) * o; }
-      else for (let k = 0; k < n; k++) { if (v[k] < acc[k]) acc[k] += (v[k] - acc[k]) * o; }
+        if (!e.ready) {
+          if (!this.eroding) { this.eroding = true; this.io.post({ t: 'status', text: 'Eroding the whole world…' }); }
+          e.runCoarse();
+          this.eroding = false;
+          this.io.post({ t: 'status', text: null });
+        }
+        steps.push({ data: e.delta(L, win), blend: 'add', o: l.opacity });
+      } else if (l.kind === 'generator') steps.push({ gen: l.gen, blend: l.blend, o: l.opacity });
+      else { const p = this.pyramid(l.id); if (p.size || l.blend !== 'add') steps.push({ data: p.read(L, win), blend: l.blend, o: l.opacity }); }
     }
-    return acc;
+    return steps;
   }
 
-  /** Runs `fn`, loading sculpted tiles from disk whenever it turns out to need them. */
+  /** Runs a job in place, or on the bake workers when there are any and it is worth it. */
+  private exec(key: string, make: () => Job): Float32Array {
+    if (!this.jobs) return runJob(make());
+    return this.jobs.get(key, make);
+  }
+
+  /**
+   * The height of the first `upTo` layers over a window of a level, 0..1. With bake workers this
+   * throws Pending while a piece is being worked out: call it through withTiles.
+   */
+  evalWindow(L: number, win: Win, upTo = this.doc.layers.length): Float32Array {
+    const make = (): Job => ({ steps: this.steps(L, win, upTo), win, cell: cellOf(this.doc.cell, L) });
+    if (!this.jobs) return runJob(make());
+    return this.jobs.get(`w:${this.epoch}:${upTo}:${L}:${win.x0},${win.y0},${win.w},${win.h}`, make);
+  }
+
+  /** Gives the engine bake workers to hand its heavy pieces to. */
+  setPool(pool: BakePool | null) { this.jobs = pool ? new Jobs(pool) : null; }
+
+  /** Runs `fn`, loading sculpted tiles from disk and waiting for bake workers whenever it turns out to need them. */
   async withTiles<R>(fn: () => R): Promise<R> {
     for (let tries = 0; ; tries++) {
       try { return fn(); } catch (e) {
+        if (e instanceof Pending && this.jobs) { await this.jobs.wait(); tries = 0; continue; }
         if (!(e instanceof Missing) || tries > 200) throw e;
-        const id = [...this.pyr].find(([, p]) => p === e.pyramid)?.[0] ?? '';
-        await Promise.all(e.keys.map(async key => {
-          const buf = await this.io.read(tileFile(id, key)).catch(() => null);
-          let data: Float32Array | null = null;
-          if (buf && buf.byteLength) { try { data = new Float32Array(await gunzip(buf)); } catch { data = null; } }
-          e.pyramid.provide(key, data);
-        }));
+        await this.load(e);
       }
     }
+  }
+
+  private async load(e: Missing) {
+    const id = [...this.pyr].find(([, p]) => p === e.pyramid)?.[0] ?? '';
+    await Promise.all(e.keys.map(async key => {
+      const buf = await this.io.read(tileFile(id, key)).catch(() => null);
+      let data: Float32Array | null = null;
+      if (buf && buf.byteLength) { try { data = new Float32Array(await gunzip(buf)); } catch { data = null; } }
+      e.pyramid.provide(key, data);
+    }));
   }
 
   bakeTile(L: number, tx: number, ty: number) {
@@ -193,14 +218,35 @@ export class WorldHost {
     this.pumping = true;
     try {
       while (this.queue.length) {
-        const [L, tx, ty] = this.queue.splice(0, 3), epoch = this.epoch;
-        try {
-          const b = await this.withTiles(() => this.bakeTile(L, tx, ty));
-          this.io.post({ t: 'tile', L, tx, ty, epoch, ...b }, [b.data.buffer]);
-        } catch (e: any) { this.io.post({ t: 'error', message: String(e?.message ?? e) }); }
-        await this.io.tick();
+        // with bake workers, several tiles are tried at once: each try starts the jobs its tile needs
+        const q = this.queue, ahead = this.jobs ? Math.max(2, this.jobs.pool.size * 2) : 1, done: number[] = [];
+        let waiting = false;
+        for (let i = 0; i < q.length && i < ahead * 3; i += 3) {
+          const L = q[i], tx = q[i + 1], ty = q[i + 2], epoch = this.epoch;
+          try {
+            const b = this.jobs ? await this.loaded(() => this.bakeTile(L, tx, ty)) : await this.withTiles(() => this.bakeTile(L, tx, ty));
+            this.io.post({ t: 'tile', L, tx, ty, epoch, ...b }, [b.data.buffer]);
+            done.push(i);
+          } catch (e: any) {
+            if (e instanceof Pending) waiting = true;
+            else { this.io.post({ t: 'error', message: String(e?.message ?? e) }); done.push(i); }
+          }
+          if (this.queue !== q) break;
+        }
+        if (this.queue === q) for (const i of done.reverse()) q.splice(i, 3);
+        if (waiting && !done.length && this.jobs) await this.jobs.wait(); else await this.io.tick();
       }
     } finally { this.pumping = false; }
+  }
+
+  /** Like withTiles, but leaves Pending to the caller. */
+  private async loaded<R>(fn: () => R): Promise<R> {
+    for (let tries = 0; ; tries++) {
+      try { return fn(); } catch (e) {
+        if (!(e instanceof Missing) || tries > 200) throw e;
+        await this.load(e);
+      }
+    }
   }
 
   /** Heights changed: tells the view, and the erosion layers above the change. */
@@ -331,12 +377,26 @@ export class WorldHost {
   /** Bakes a window of a level piece by piece, letting other messages in between pieces. */
   async bakeWindow(L: number, win: Win, cancelled: () => boolean = () => false): Promise<Float32Array | null> {
     const out = new Float32Array(win.w * win.h), S = 4 * T;
-    for (let y = win.y0; y < win.y0 + win.h; y += S) for (let x = win.x0; x < win.x0 + win.w; x += S) {
+    let parts: Win[] = [];
+    for (let y = win.y0; y < win.y0 + win.h; y += S) for (let x = win.x0; x < win.x0 + win.w; x += S) parts.push({ x0: x, y0: y, w: Math.min(S, win.x0 + win.w - x), h: Math.min(S, win.y0 + win.h - y) });
+    const ahead = this.jobs ? Math.max(2, this.jobs.pool.size * 2) : 1;
+    while (parts.length) {
       if (cancelled()) return null;
-      const part: Win = { x0: x, y0: y, w: Math.min(S, win.x0 + win.w - x), h: Math.min(S, win.y0 + win.h - y) };
-      const v = await this.withTiles(() => this.evalWindow(L, part));
-      for (let r = 0; r < part.h; r++) out.set(v.subarray(r * part.w, (r + 1) * part.w), (part.y0 - win.y0 + r) * win.w + part.x0 - win.x0);
-      await this.io.tick();
+      const left: Win[] = [];
+      let got = false;
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        if (i >= ahead) { left.push(part); continue; }
+        let v: Float32Array;
+        try { v = this.jobs ? await this.loaded(() => this.evalWindow(L, part)) : await this.withTiles(() => this.evalWindow(L, part)); } catch (e) {
+          if (e instanceof Pending) { left.push(part); continue; }
+          throw e;
+        }
+        for (let r = 0; r < part.h; r++) out.set(v.subarray(r * part.w, (r + 1) * part.w), (part.y0 - win.y0 + r) * win.w + part.x0 - win.x0);
+        got = true;
+      }
+      parts = left;
+      if (parts.length && !got && this.jobs) await this.jobs.wait(); else await this.io.tick();
     }
     return out;
   }
@@ -362,6 +422,8 @@ export class WorldHost {
     })();
   }
 
+  /** For tests. */
+  get jobStats() { return this.jobs ? { started: this.jobs.started, peak: this.jobs.peak } : null; }
   /** For tests: the sculpted tiles of a layer. */
   pyramidOf(id: string) { return this.pyramid(id); }
   erosionOf(i: number) { return this.erosion(i); }

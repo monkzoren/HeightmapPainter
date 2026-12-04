@@ -85,8 +85,6 @@ More to know:
 - Up to 8193 vertices a side can be pulled at once.
 - Unreal blocks while it loads tiles; many tiles take a while.
 
-If the plugin does not build because of `LevelCollectionModel.h`: that is the engine's own header for the World Composition window, which the plugin uses to load tiles the way that window does. Open `HeightmapPainterLink.Build.cs`, set `bUseWorldBrowser` to `false` and build again. The app then lists the tiles as before, and you load them in Unreal yourself.
-
 ### Using the textures
 
 - **Weights RGB:** R/G/B = the three weights.

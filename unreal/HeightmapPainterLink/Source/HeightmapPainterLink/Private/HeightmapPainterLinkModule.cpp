@@ -34,6 +34,9 @@
 #include "Engine/World.h"
 #include "Engine/Level.h"
 #include "Engine/WorldComposition.h"
+#include "Engine/LevelStreaming.h"
+#include "Engine/LevelStreamingDynamic.h"
+#include "EditorLevelUtils.h"
 #include "LandscapeEdit.h"
 #include "LandscapeLayerInfoObject.h"
 
@@ -50,18 +53,6 @@
 #include "Serialization/JsonWriter.h"
 #include "Serialization/JsonSerializer.h"
 #include "Policies/CondensedJsonPrintPolicy.h"
-
-// World Composition tiles are loaded and unloaded through the World Browser's own model, the one
-// behind the Levels / World Composition window, so that window stays in step. Its header is private
-// to the engine module; the build script only turns this on where the header is there.
-#ifndef HP_WITH_WORLD_BROWSER
-#define HP_WITH_WORLD_BROWSER 0
-#endif
-#if HP_WITH_WORLD_BROWSER
-#include "WorldBrowserModule.h"
-#include "LevelModel.h"
-#include "LevelCollectionModel.h"
-#endif
 
 #define LOCTEXT_NAMESPACE "HeightmapPainterLink"
 
@@ -350,39 +341,63 @@ namespace HeightmapPainterLink
 		return Level && World->ContainsLevel(Level) ? Level : nullptr;
 	}
 
-	/** Loads or unloads tiles the way the World Composition window does. False if this build cannot. */
-	static bool SetTilesLoaded(UWorld* World, const TSet<FName>& Packages, bool bLoad)
+	/**
+	 * Loads or unloads World Composition tiles, with public engine calls only: a transient streaming
+	 * level per tile, as the World Composition window makes them. The world places a tile at its
+	 * position when the level is added to it. Nothing here is saved with the persistent level.
+	 */
+	static void SetTilesLoaded(UWorld* World, const TSet<FName>& Packages, bool bLoad)
 	{
-#if HP_WITH_WORLD_BROWSER
-		FWorldBrowserModule& Browser = FModuleManager::LoadModuleChecked<FWorldBrowserModule>("WorldBrowser");
-		const TSharedPtr<FLevelCollectionModel> Model = Browser.SharedWorldModel(World);
-		if (!Model.IsValid())
+		UPackage* WorldPackage = World->GetOutermost();
+		const bool bWasDirty = WorldPackage->IsDirty();
+		if (bLoad)
 		{
-			return false;
-		}
-		FLevelModelList List;
-		for (const TSharedPtr<FLevelModel>& Level : Model->GetAllLevels())
-		{
-			if (Level.IsValid() && Packages.Contains(Level->GetLongPackageName()))
+			TArray<ULevelStreaming*> Added;
+			for (const FName& PackageName : Packages)
 			{
-				List.Add(Level);
+				if (LoadedTileLevel(World, PackageName) || !FPackageName::DoesPackageExist(PackageName.ToString()))
+				{
+					continue;
+				}
+				ULevelStreamingDynamic* Streaming = NewObject<ULevelStreamingDynamic>(World, NAME_None, RF_Transient);
+				Streaming->SetWorldAssetByPackageName(PackageName);
+				Streaming->LevelTransform = FTransform::Identity;
+				Streaming->SetShouldBeLoaded(true);
+				Streaming->SetShouldBeVisible(true);
+				World->AddStreamingLevel(Streaming);
+				Added.Add(Streaming);
+			}
+			if (Added.Num() > 0)
+			{
+				World->RefreshStreamingLevels(Added); // blocks until they are loaded
+				for (ULevelStreaming* Streaming : Added)
+				{
+					if (ULevel* Level = Streaming->GetLoadedLevel())
+					{
+						UEditorLevelUtils::SetLevelVisibility(Level, true, true, ELevelVisibilityDirtyMode::DontModify);
+					}
+					else
+					{
+						World->RemoveStreamingLevel(Streaming); // did not load: leave nothing behind
+					}
+				}
+				World->BroadcastLevelsChanged();
 			}
 		}
-		if (List.Num() > 0)
+		else
 		{
-			if (bLoad)
+			for (const FName& PackageName : Packages)
 			{
-				Model->LoadLevels(List);
-			}
-			else
-			{
-				Model->UnloadLevels(List);
+				if (ULevel* Level = LoadedTileLevel(World, PackageName))
+				{
+					if (Level != World->PersistentLevel)
+					{
+						UEditorLevelUtils::RemoveLevelFromWorld(Level);
+					}
+				}
 			}
 		}
-		return true;
-#else
-		return false;
-#endif
+		WorldPackage->SetDirtyFlag(bWasDirty);
 	}
 }
 
@@ -740,7 +755,7 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 			}
 		}
 		WorldJson->SetBoolField(TEXT("composition"), Composition != nullptr);
-		WorldJson->SetBoolField(TEXT("canLoadTiles"), Composition != nullptr && HP_WITH_WORLD_BROWSER != 0);
+		WorldJson->SetBoolField(TEXT("canLoadTiles"), Composition != nullptr);
 		WorldJson->SetArrayField(TEXT("tiles"), Tiles);
 
 		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
@@ -758,7 +773,7 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 		return Json(Root);
 	});
 
-	// Loads and unloads World Composition tiles, like the World Composition window does.
+	// Loads and unloads World Composition tiles.
 	Bind(TEXT("/hp/tiles"), EHttpServerRequestVerbs::VERB_POST, [this](const FHttpServerRequest& Request)
 	{
 		UWorld* World = EditorWorld();
@@ -818,9 +833,13 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 			return Out;
 		};
 		const TSet<FName> Load = Wanted(TEXT("load"), true), Unload = Wanted(TEXT("unload"), false);
-		if ((Load.Num() > 0 && !SetTilesLoaded(World, Load, true)) || (Unload.Num() > 0 && !SetTilesLoaded(World, Unload, false)))
+		if (Load.Num() > 0)
 		{
-			return Text(TEXT("This build of the plugin cannot load tiles. Load them in Unreal's World Composition window."), EHttpServerResponseCodes::BadRequest);
+			SetTilesLoaded(World, Load, true);
+		}
+		if (Unload.Num() > 0)
+		{
+			SetTilesLoaded(World, Unload, false);
 		}
 		int32 Loaded = 0, Unloaded = 0;
 		for (const FName& Name : Load)

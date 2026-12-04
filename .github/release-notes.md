@@ -1,4 +1,4 @@
-Heightmap Painter 0.5.1
+Heightmap Painter 0.5.2
 
 ## Downloads
 - **Windows:** `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer. Uses the WebView2 runtime that ships with Windows 10/11.
@@ -8,9 +8,11 @@ Heightmap Painter 0.5.1
 
 Builds are not code-signed yet: on Windows choose **More info → Run anyway** at the SmartScreen prompt; on macOS right-click → Open.
 
-## New in 0.5.1
+## New in 0.5.2
 - **A ridge that changes along its length:** click a point of a ridge (or any line shape) and the layer's properties show that point's own **Height** and **Width**, as a share of the line's. The line eases from one point to the next, so a ridge can swell, pinch and run out to nothing. The selected point also gets a handle on the dashed outline to drag its width. The line's own Height and Width still scale all of it. No plugin change.
 - **A side panel that folds:** click **Layers** or **Surface** to fold that card down to its title, and the other one gets the height. Each workspace remembers its own. Inside the cards, **Shape**, **Biome and surface**, **Surfaces** and every surface section fold too and stay the way you left them. In the Surface workspace the surface list and the looks now scroll with the rest, and the card you select in gets the room: selecting a layer folds the Surface card, selecting a surface folds the layers, and a click on a card's title swaps them (**Settings → Side panel** turns that off).
+## Fixed in 0.5.1
+- **Unreal plugin: tiles load from the app in every build.** The 0.5.0 plugin loaded World Composition tiles through an engine header that many engine builds do not have, and then said "This plugin build cannot load tiles itself". It now uses Unreal's public level streaming calls, so **Pull**, **Load**, **Unload**, **Update from Unreal** and **Send** load tiles everywhere. Replace the plugin with the one from this release. This code has not been compiled in an engine yet: please report build errors as an issue. If Unreal's World Composition window still shows a tile the app loaded as unloaded, reopen that window.
 
 ## New in 0.5.0
 **Update the Unreal plugin too** (protocol 5). With the 0.4 plugin the app still pulls and sends a single landscape; tiles need the new one. The new plugin code has not been compiled in an engine yet: please report build errors as an issue.
@@ -20,7 +22,6 @@ Builds are not code-signed yet: on Windows choose **More info → Run anyway** a
 - **Works either way tiles are built:** one landscape per tile, or one landscape whose proxies are spread over the tiles (also when its `ALandscape` is in a tile that is not loaded). The same goes for World Partition: only the loaded parts are read and written, and what is not loaded shows as flat ground.
 - **A simpler Unreal dialog:** a connection line, three tabs (**Tiles / Landscape**, **Read from Unreal**, **Send to Unreal**) and a footer with **Send** and **Live** that is always in view. The port sits behind the gear.
 - Projects linked with 0.4 keep their link.
-- If the plugin does not build because of `LevelCollectionModel.h` (the engine header it loads tiles through), set `bUseWorldBrowser = false` in `HeightmapPainterLink.Build.cs`: everything works the same, except that you load tiles in Unreal yourself.
 
 ## New in 0.4.4
 - **Curved ridges:** a ridge (or any line shape) can follow a curve. Drag the line on the terrain to bend it through a new point, drag the points to reshape it, double-click a point to remove it. **Draw path** in the layer's properties lets you draw the whole path freehand in one stroke; it becomes a smooth curve through a few points you can still edit. Works in 2D and 3D, and for line shapes in node graphs.

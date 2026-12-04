@@ -817,3 +817,29 @@ details.ue-help summary { font-weight: 500; padding: 4px 0; }
 .srow input[type=text] { grid-column: span 2; height: 28px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--panel-2); padding: 0 8px; outline: 0; color: var(--text); font: inherit; min-width: 0; }
 .surf-list { min-height: 0; }
 .srow .seg button { white-space: nowrap; }
+
+/* side panel: cards fold to their title bar, sections fold under their title; both are remembered */
+.fold-h { cursor: pointer; user-select: none; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; }
+.fold-h::before { content: ''; flex: none; width: 6px; height: 6px; border-right: 1.5px solid var(--text-3); border-bottom: 1.5px solid var(--text-3); transform: rotate(45deg); transition: transform 0.15s; margin: 0 3px 2px; }
+.fold-h:hover::before { border-color: var(--text); }
+.card.folded .fold-h::before { transform: rotate(-45deg); margin-bottom: 0; }
+.fold-sub { color: var(--text-3); font-weight: 500; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+#layers-sub { display: none; }
+.card.folded #layers-sub { display: inline; }
+.card.folded { flex: 0 0 auto; }
+.card.folded > :not(header) { display: none; }
+.card.folded > header { margin-bottom: 0; }
+.card.folded .hdr-actions .mini:not(.pin) { display: none; }
+/* with the other card folded away, the layers may use the whole height */
+.side:has(.inspector-card.folded) .layers-card, .side:has(.inspector-card[hidden]) .layers-card { max-height: 100%; flex: 0 1 auto; }
+.inspector-card.folded .pill-btn { display: none; }
+.fold-body { display: flex; flex-direction: column; gap: 4px; padding-bottom: 4px; }
+.shape-props details.sec { padding-bottom: 0; }
+.shape-props details.sec:first-child { border-top: 0; }
+.shape-props { padding-top: 0; }
+details summary .mini { margin: -4px 0 -4px auto; }
+details summary .muted { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.insp-scroll .looks { margin-bottom: 6px; }
+/* the selected point of a line, and the handle for its own width */
+.gizmo .gz-sel { fill: var(--accent); stroke: #fff; stroke-width: 2.5; }
+.gizmo .gz-pw { fill: var(--panel); cursor: ew-resize; }

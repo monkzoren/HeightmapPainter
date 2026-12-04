@@ -1,7 +1,7 @@
 import type { App } from '../app';
 import { BLENDS, type Layer, type LayerKind, type Terrain } from '../core/terrain';
-import { armDraw, drawArmed } from './gizmo';
-import { MIN_BIOME_BLEND, PROFILES, SHAPE_FX, SHAPE_PRESETS, newBiome, type Biome, type Shape } from '../core/shapes';
+import { armDraw, drawArmed, selectPoint, selectedPoint } from './gizmo';
+import { MIN_BIOME_BLEND, PROFILES, PT_HEIGHT, PT_WIDTH, SHAPE_FX, SHAPE_PRESETS, linePoints, newBiome, pointScales, setPointScale, withPointScales, type Biome, type Shape } from '../core/shapes';
 import { DEFAULT_SURFACE, LAYER_NAMES, DESERT_NAMES, TINT_NAMES, LOOKS, LOOK_KEYS, SURFACE_SECTIONS, lookOf, matchColours, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceLayer, type SurfaceSettings } from '../core/surface';
 import { icon } from './icons';
 import { openResize, PROCESSES } from './dialogs';
@@ -13,6 +13,10 @@ const KIND_ICON: Record<LayerKind, string> = {
 };
 
 const pct = (v: number) => `${Math.round(v * 100)}%`;
+
+/** A section that folds away under its title and remembers whether it was open. `key` names it in the stored settings. */
+const fold = (app: App, key: string, open: boolean, title: string, body: string, cls = 'sec') =>
+  `<details class="${cls}" data-fold="${key}" ${app.isOpen(key, open) ? 'open' : ''}><summary>${title}</summary>${body}</details>`;
 
 // ---------------------------------------------------------------- Layers
 export function renderLayers(list: HTMLElement, app: App) {
@@ -28,13 +32,16 @@ export function renderLayers(list: HTMLElement, app: App) {
       <button class="mini${l.visible ? '' : ' off'}" data-act="vis" title="${l.visible ? 'Hide' : 'Show'}">${icon(l.visible ? 'eye' : 'eyeOff', 15)}</button>
     </li>`).join('');
   const a = t.active;
+  $('#layers-sub').textContent = a ? `· ${a.name}` : '';
   const focused = props.contains(document.activeElement);
   if (!a) { props.innerHTML = ''; return; }
-  // don't rebuild under the user's pointer, unless the layer became another kind of shape (its settings differ)
-  const key = a.id + (a.shape ? ':' + a.shape.kind : '');
+  // don't rebuild under the user's pointer, unless the layer became another kind of shape or another of its points is selected (the settings differ)
+  const key = a.id + (a.shape ? `:${a.shape.kind}:${selectedPoint(app)}` : '');
   if (focused && props.dataset.id === key) return;
+  const top = props.dataset.id === key ? props.scrollTop : 0;
   props.dataset.id = key;
   const s = a.shape;
+  queueMicrotask(() => { props.scrollTop = top; });
   props.innerHTML = `
     ${s?.mode === 'set' ? '' : `<div class="seg blend-seg" title="How this layer combines with the layers below">
       ${BLENDS.map(b => `<button data-blend="${b.id}" class="${a.blend === b.id ? 'on' : ''}" title="${b.tip}">${b.label}</button>`).join('')}
@@ -73,9 +80,25 @@ function biomeProps(l: Layer): string {
         <label class="slider grow" title="How much of the ground colour it covers"><span>Cover</span><input type="range" min="0" max="1" step="0.01" value="${b.opacity}" data-bk="opacity"><output>${pct(b.opacity)}</output></label></div>` : ''}` : ''}`;
 }
 
+/** The settings of the selected point of a line: its own width and height, as a share of the line's. */
+function pointProps(s: Shape, i: number, app: App): string {
+  const sc = pointScales(s), n = linePoints(s), own = sc.w[i] !== 1 || sc.h[i] !== 1;
+  const row = (k: 'w' | 'h', label: string, lim: [number, number], tip: string) =>
+    `<label class="slider" title="${tip}"><span>${label}</span><input type="range" min="${lim[0]}" max="${lim[1]}" step="0.01" value="${sc[k][i]}" data-pk="${k}"><output>${pct(sc[k][i])}</output></label>`;
+  return fold(app, 'point', true, `${i === 0 ? 'Start point' : i === n - 1 ? 'End point' : `Point ${i + 1} of ${n}`} <span class="muted small">· its own size</span>`, `<div class="fold-body">
+      ${s.mode === 'add' ? row('h', 'Height', PT_HEIGHT, 'How high the line is at this point, as a share of its Height. 0% brings it down to the ground here.') : ''}
+      ${row('w', 'Width', PT_WIDTH, 'How wide the line is at this point, as a share of its Width and its falloff. Also the handle on the dashed outline beside the point.')}
+      <div class="row"><button class="pill-btn" data-act="ptreset" ${own ? '' : 'disabled'} title="This point follows the line's Height and Width again">Reset point</button>
+        <button class="pill-btn" data-act="ptall" ${s.pw || s.ph ? '' : 'disabled'} title="Every point follows the line's Height and Width again">Reset all</button>
+        <button class="pill-btn" data-act="ptdone" title="Stop showing this point (Esc)">Done</button></div>
+    </div>`);
+}
+
 function shapeProps(s: Shape, t: Terrain, a: Layer, app: App): string {
-  const own = app.surfaceOfShape(a);
+  const own = app.surfaceOfShape(a), pt = s.kind === 'line' ? selectedPoint(app) : -1;
   return `<div class="shape-props">
+    ${pt >= 0 ? pointProps(s, pt, app) : ''}
+    ${fold(app, 'shape', true, `Shape <span class="muted small">· ${s.mode === 'add' ? 'raise' : s.mode === 'set' ? 'level' : 'effect'}</span>`, `<div class="fold-body">
     <div class="seg" title="What the shape does to the ground">
       <button data-smode="add" class="${s.mode === 'add' ? 'on' : ''}" title="Adds its height to the ground (negative lowers it)">Raise</button>
       <button data-smode="set" class="${s.mode === 'set' ? 'on' : ''}" title="Pulls the ground to one height: building sites, lake beds, roads">Level</button>
@@ -89,13 +112,14 @@ function shapeProps(s: Shape, t: Terrain, a: Layer, app: App): string {
     }).join('')}
     <div class="seg" title="How the shape fades across its falloff">
       ${PROFILES.map(p => `<button data-sprofile="${p.id}" class="${s.profile === p.id ? 'on' : ''}" title="${p.tip}">${p.label}</button>`).join('')}
-    </div>
+    </div></div>`)}
+    ${fold(app, 'biome', true, `Biome and surface${a.biome || own ? ` <span class="muted small">· ${[a.biome ? 'biome' : '', own ? esc(own.name) : ''].filter(Boolean).join(', ')}</span>` : ''}`, `<div class="fold-body">
     ${biomeProps(a)}
     <label class="slider" title="Give this shape's area a surface of its own: other colours and materials than the ground around it. Edit it in the Surface workspace."><span>Surface</span><select data-ssurf>
-      <option value="">Same as around it</option>${app.surfaces.map(x => `<option value="${x.id}" ${own === x ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="@new">New surface…</option></select></label>
+      <option value="">Same as around it</option>${app.surfaces.map(x => `<option value="${x.id}" ${own === x ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="@new">New surface…</option></select></label></div>`)}
     <div class="row"><button class="pill-btn${drawArmed() ? ' on' : ''}" data-act="drawpath" title="${s.kind === 'line' ? 'Draw the path of the line freehand: drag across the terrain and the line follows your stroke as a smooth curve' : 'Draw the outline freehand: drag a loop on the terrain and the shape takes that outline, as a smooth curve you can still adjust'}">${icon('line', 13)} ${s.kind === 'line' ? 'Draw path' : 'Draw outline'}</button>
       <button class="pill-btn" data-act="rasterise" title="Turns the shape into stored heights you can sculpt on and merge. It can no longer be moved.">Rasterise</button></div>
-    <p class="muted small">${s.kind === 'line' ? 'Drag the line on the terrain to bend it, its points to move them; double-click a point to remove it.' : s.kind === 'poly' ? 'Drag the points on the terrain to reshape the outline, the outline itself to add a point; double-click a point to remove it.' : 'Drag the handles on the terrain to move and size it, or draw its outline.'}</p>
+    <p class="muted small">${s.kind === 'line' ? 'Drag the line on the terrain to bend it, its points to move them; double-click a point to remove it. Click a point to give it a width and height of its own.' : s.kind === 'poly' ? 'Drag the points on the terrain to reshape the outline, the outline itself to add a point; double-click a point to remove it.' : 'Drag the handles on the terrain to move and size it, or draw its outline.'}</p>
   </div>`;
 }
 
@@ -182,6 +206,18 @@ export function bindLayers(list: HTMLElement, app: App) {
     if (b && a && a.blend !== b.dataset.blend) app.setLayerProps(a, { blend: b.dataset.blend as Layer['blend'] }, 'Blend mode');
     if (!a?.shape) return;
     if (tg.closest('[data-act=drawpath]')) { armDraw(app); return; }
+    // the selected point of a line
+    const pact = (tg.closest('[data-act^=pt]') as HTMLElement | null)?.dataset.act, pi = selectedPoint(app);
+    if (pact === 'ptdone') { selectPoint(app, -1); return; }
+    if (pact === 'ptreset' || pact === 'ptall') {
+      const before = a.shape, sc = pointScales(before);
+      if (pact === 'ptreset' && pi >= 0) { sc.w[pi] = 1; sc.h[pi] = 1; }
+      app.editShape(a, pact === 'ptall' ? withPointScales(before, [], []) : withPointScales(before, sc.w, sc.h));
+      app.commitShape(a, before, pact === 'ptall' ? 'Reset points' : 'Reset point');
+      props.dataset.id = '';
+      app.refreshPanels();
+      return;
+    }
     // shape settings that are buttons: one undo step each
     const mode = (tg.closest('[data-smode]') as HTMLElement | null)?.dataset.smode as Shape['mode'] | undefined;
     const profile = (tg.closest('[data-sprofile]') as HTMLElement | null)?.dataset.sprofile as Shape['profile'] | undefined;
@@ -209,6 +245,23 @@ export function bindLayers(list: HTMLElement, app: App) {
     else if (tg.closest('[data-act=rasterise]')) app.rasteriseLayer(a);
   });
   let startShape: Shape | null = null;
+  // the width and height of the selected point of a line
+  props.addEventListener('input', e => {
+    const el = e.target as HTMLInputElement, a = app.t?.active, k = el.dataset.pk as 'w' | 'h' | undefined, i = selectedPoint(app);
+    if (!a?.shape || !k || i < 0) return;
+    startShape ??= a.shape;
+    app.editShape(a, setPointScale(a.shape, k, i, Number(el.value)));
+    el.parentElement!.querySelector('output')!.textContent = pct(Number(el.value));
+  });
+  props.addEventListener('change', e => {
+    const el = e.target as HTMLInputElement, a = app.t?.active;
+    if (!a?.shape || !el.dataset.pk || !startShape) return;
+    const before = startShape;
+    startShape = null;
+    app.commitShape(a, before, el.dataset.pk === 'w' ? 'Point width' : 'Point height');
+    // the reset buttons follow
+    el.blur(); props.dataset.id = ''; app.refreshPanels();
+  });
   props.addEventListener('input', e => {
     const el = e.target as HTMLInputElement, a = app.t?.active, k = el.dataset.sk as keyof Shape | undefined;
     if (!a?.shape || !k) return;
@@ -330,12 +383,15 @@ export function renderInspector(el: HTMLElement, app: App) {
   el.dataset.ws = app.ws;
   const t = app.t;
   if (!t) { el.innerHTML = ''; el.hidden = true; return; }
+  // a redraw keeps the place the list was scrolled to
+  const top = el.querySelector('.insp-scroll')?.scrollTop ?? 0;
+  queueMicrotask(() => { const sc = el.querySelector('.insp-scroll'); if (sc) sc.scrollTop = top; });
   el.hidden = false;
   if (app.ws === 'sculpt') {
     const [mn, mx] = t.range();
     const xy = t.cell * 100, z = (t.heightRange / 512) * 100;
     el.innerHTML = `
-      <header><h3>${icon('map', 15)} Terrain</h3></header>
+      <header><h3 class="fold-h" data-card="inspector" title="Click to fold or unfold">${icon('map', 15)} Terrain</h3></header>
       <div class="kv"><span>Size</span><b>${t.w} × ${t.h} px</b><button class="mini" data-act="resize" title="Resize terrain…">${icon('fullscreen', 14)}</button></div>
       <label class="kv"><span>World size</span><input type="number" min="1" step="1" data-k="worldSize" value="${+t.worldSize.toFixed(2)}"><i>m</i></label>
       <label class="kv"><span>Height range</span><input type="number" min="1" step="1" data-k="heightRange" value="${+t.heightRange.toFixed(2)}"><i>m</i></label>
@@ -353,21 +409,19 @@ export function renderInspector(el: HTMLElement, app: App) {
   // L: the look being edited (the selected surface's, or the base's). The simulation and the wind direction are S, shared by all
   const S = app.S, sd = app.surf, L = app.look, sl = app.surfLayer;
   const status = surfaceStatus(app);
-  const sections = SURFACE_SECTIONS.map((sec, i) => `
-    <details class="sec" ${i === 2 || i === 3 ? '' : 'open'}><summary>${sec.title}</summary>
+  const sections = SURFACE_SECTIONS.map((sec, i) => fold(app, `s:${sec.title}`, i !== 2 && i !== 3, sec.title, `
       ${sec.title === 'Simulation' ? `<label class="srow"><span>Resolution</span><select data-k="res">${[512, 1024, 2048, 4096].map(r => `<option value="${r}" ${S.res === r ? 'selected' : ''}>${r} px${r === 4096 ? ' (slow)' : ''}</option>`).join('')}</select></label>` : ''}
       ${sec.sliders.map(s => `<label class="srow" title="${esc(s.tip ?? s.label)}"><span>${s.label}</span><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${(s.kind === 'live' ? L : S)[s.key]}" data-k="${s.key}" data-kind="${s.kind}"><output>${(s.fmt ?? String)((s.kind === 'live' ? L : S)[s.key] as number)}</output></label>`).join('')}
       ${sec.note ? `<p class="note">${sec.note}</p>` : ''}
-      ${sl && (sec.title === 'Simulation' || sec.title === 'Wind') ? `<p class="note">${sec.title === 'Wind' ? 'Strength is this surface\'s own; the rest of the wind' : 'The simulation'} is shared by all surfaces.</p>` : ''}
-    </details>`).join('');
+      ${sl && (sec.title === 'Simulation' || sec.title === 'Wind') ? `<p class="note">${sec.title === 'Wind' ? 'Strength is this surface\'s own; the rest of the wind' : 'The simulation'} is shared by all surfaces.</p>` : ''}`)).join('');
   el.innerHTML = `
-    <header><h3>${icon('silt', 15)} Surface</h3><button class="pill-btn primary" data-act="analyse" ${sd.running ? 'disabled' : ''}>${icon('play', 13)} ${sd.data ? 'Re-run' : 'Analyse'}</button></header>
+    <header><h3 class="fold-h" data-card="inspector" title="Click to fold or unfold">${icon('silt', 15)} Surface${sl ? ` <span class="fold-sub">· ${esc(sl.name)}</span>` : ''}</h3><button class="pill-btn primary" data-act="analyse" ${sd.running ? 'disabled' : ''}>${icon('play', 13)} ${sd.data ? 'Re-run' : 'Analyse'}</button></header>
     <p class="status" id="surface-status">${status}</p>
-    ${surfaceList(app)}
-    <div class="looks">${LOOKS.map(l => `<button class="chip" data-look="${l.id}" title="Apply the ${esc(l.label)} look">${esc(l.label)}</button>`).join('')}</div>
     <div class="insp-scroll">
+      ${surfaceList(app)}
       ${sl ? surfaceProps(app, sl) : ''}
-      <details class="sec" open><summary>Layer colours${app.surfaces.length ? ` <span class="muted small">· ${sl ? esc(sl.name) : 'Base'}</span>` : ''}</summary>
+      ${fold(app, 's:colours', true, `Layer colours${app.surfaces.length ? ` <span class="muted small">· ${sl ? esc(sl.name) : 'Base'}</span>` : ''}`, `
+        <div class="looks">${LOOKS.map(l => `<button class="chip" data-look="${l.id}" title="Apply the ${esc(l.label)} look">${esc(l.label)}</button>`).join('')}</div>
         <div class="srow"><span>Colour model</span><div class="seg" id="model-seg">${(['desert', 'sediment'] as const).map(m => `<button data-model="${m}" class="${L.model === m ? 'on' : ''}" title="${m === 'desert' ? 'Rock and sand: varnished walls, two-tone sand, scree, wadis' : 'The original sediment & albedo painter'}">${m === 'desert' ? 'Desert' : 'Sediment'}</button>`).join('')}</div></div>
         <div class="swatch-grid">${(L.model === 'desert' ? DESERT_NAMES : LAYER_NAMES).map((n, i) => `<label><input type="color" value="${L.colors[i]}" data-color="${i}"><span>${i} ${n}</span></label>`).join('')}</div>
         <div class="swatch-grid two">${TINT_NAMES[L.model].map((n, i) => `<label><input type="color" value="${L.tints[i]}" data-tint="${i}"><span>${n}</span></label>`).join('')}</div>
@@ -377,10 +431,9 @@ export function renderInspector(el: HTMLElement, app: App) {
           <button class="pill-btn" data-act="match" ${sd.refPixels ? '' : 'disabled'} title="Quick match: take colours from the reference image's brightness bands (any image, no alignment needed)">Match</button>
           <button class="pill-btn" data-act="resetColours">Reset</button>
         </div>
-        ${app.r.display === 'compare' ? `<label class="srow"><span>Wipe</span><input type="range" min="0" max="1" step="0.001" value="${S.wipe}" data-k="wipe" data-kind="live"><output>${pct(S.wipe)}</output></label>` : ''}
-      </details>
+        ${app.r.display === 'compare' ? `<label class="srow"><span>Wipe</span><input type="range" min="0" max="1" step="0.001" value="${S.wipe}" data-k="wipe" data-kind="live"><output>${pct(S.wipe)}</output></label>` : ''}`)}
       ${sections}
-      <details class="sec"><summary>Paint & look</summary>
+      ${fold(app, 's:paint', false, 'Paint & look', `
         <label class="check"><input type="checkbox" data-k="slopeAware" ${S.slopeAware ? 'checked' : ''}> Slope-aware paint (silt on flats, debris on steeps)</label>
         <div class="row">
           <button class="pill-btn" data-act="clearPaint" ${sd.P ? '' : 'disabled'}>${icon('trash', 14)} Clear paint</button>
@@ -388,8 +441,7 @@ export function renderInspector(el: HTMLElement, app: App) {
           <button class="pill-btn" data-act="loadLook">${icon('folder', 14)} Load look…</button>
           <button class="pill-btn" data-act="resetLook">Reset all</button>
         </div>
-        <p class="note">Index map = topmost layer present: 0 bedrock (steep), 1 flat rock, 2 debris, 3 water-laid silt and runoff, 4 wind sand.</p>
-      </details>
+        <p class="note">Index map = topmost layer present: 0 bedrock (steep), 1 flat rock, 2 debris, 3 water-laid silt and runoff, 4 wind sand.</p>`)}
     </div>`;
 }
 
@@ -411,10 +463,10 @@ function surfaceList(app: App): string {
       <button class="mini danger off" data-act="del" title="Delete surface">${icon('trash', 15)}</button>
       <button class="mini${s.visible ? '' : ' off'}" data-act="vis" title="${s.visible ? 'Hide' : 'Show'}">${icon(s.visible ? 'eye' : 'eyeOff', 15)}</button>
     </li>`;
-  return `<div class="surf-head"><h4>Surfaces</h4><button class="mini" data-act="surfAdd" title="Add a surface: a look of its own (colours, materials) that shows where you choose – in a shape's or biome's area, where you paint it, or by height and slope">${icon('plus', 15)}</button></div>
+  return fold(app, 's:surfaces', true, `Surfaces <span class="muted small">· ${app.surfLayer ? esc(app.surfLayer.name) : 'Base'}</span><button class="mini" data-act="surfAdd" title="Add a surface: a look of its own (colours, materials) that shows where you choose – in a shape's or biome's area, where you paint it, or by height and slope">${icon('plus', 15)}</button>`, `
     <ul class="layer-list surf-list">${[...app.surfaces].reverse().map(row).join('')}
       <li class="layer${app.surfId === '' ? ' sel' : ''}" data-surf="" title="The surface of the whole terrain, under the others"><span class="licon">${icon('mountain', 16)}</span><span class="lname">Base</span><span class="lmeta">whole terrain</span></li>
-    </ul>`;
+    </ul>`);
 }
 
 /** Where the selected surface shows: its areas, its painted mask, its limits. */
@@ -424,7 +476,7 @@ function surfaceProps(app: App, s: SurfaceLayer): string {
   const nowhere = s.cover === 'areas' && !s.painted && !shapes.some(l => s.areas.includes(l.id));
   const lim = (id: string, label: string, max: number, step: number, v: number, unit: string, tip: string) =>
     `<label class="srow" title="${tip}"><span>${label}</span><input type="range" min="0" max="${max}" step="${step}" value="${v}" data-lim="${id}"><output>${limText(v, unit)}</output></label>`;
-  return `<details class="sec" open><summary>Where it shows <span class="muted small">· ${esc(s.name)}</span></summary>
+  return fold(app, 's:where', true, `Where it shows <span class="muted small">· ${esc(s.name)}</span>`, `
       <label class="srow"><span>Name</span><input type="text" data-sp="name" value="${esc(s.name)}" maxlength="40"></label>
       <div class="srow"><span>Shows</span><div class="seg">
         <button data-cover="areas" class="${s.cover === 'areas' ? 'on' : ''}" title="Only in the areas you choose and where you paint it">Areas</button>
@@ -436,17 +488,15 @@ function surfaceProps(app: App, s: SurfaceLayer): string {
         <button class="pill-btn" data-act="maskClear" ${s.painted ? '' : 'disabled'}>Clear painted</button>
       </div>
       ${nowhere ? `<p class="note"><b class="warn-t">Shows nowhere yet.</b> Choose a shape's area above, or press Paint mask and paint it on the terrain.</p>` : ''}
-      <label class="srow"><span>Opacity</span><input type="range" min="0" max="1" step="0.01" value="${s.opacity}" data-sp="opacity"><output>${pct(s.opacity)}</output></label>
-    </details>
-    <details class="sec" ${s.height || s.slope ? 'open' : ''}><summary>Limit by height and slope</summary>
+      <label class="srow"><span>Opacity</span><input type="range" min="0" max="1" step="0.01" value="${s.opacity}" data-sp="opacity"><output>${pct(s.opacity)}</output></label>`) +
+    fold(app, 's:limits', !!(s.height || s.slope), `Limit by height and slope${s.height || s.slope ? ' <span class="muted small">· on</span>' : ''}`, `
       ${lim('h0', 'Height from', hmax, 0.5, h[0], 'm', 'Shows only above this height')}
       ${lim('h1', 'Height to', hmax, 0.5, h[1], 'm', 'Shows only below this height')}
       ${lim('s0', 'Slope from', 90, 0.5, sp[0], '°', 'Shows only on ground steeper than this')}
       ${lim('s1', 'Slope to', 90, 0.5, sp[1], '°', 'Shows only on ground flatter than this')}
       <label class="srow" title="How gradually the surface fades in at the limits"><span>Soft edge</span><input type="range" min="0" max="1" step="0.01" value="${s.soft}" data-sp="soft"><output>${pct(s.soft)}</output></label>
       <label class="srow" title="Breaks the limits up, so the edge does not follow a contour line"><span>Break up</span><input type="range" min="0" max="1" step="0.01" value="${s.rough}" data-sp="rough"><output>${pct(s.rough)}</output></label>
-      <p class="note">Keeps the surface to a range of heights or slopes: plateau tops, basin floors, cliffs. Works on top of the areas and the painted mask.</p>
-    </details>`;
+      <p class="note">Keeps the surface to a range of heights or slopes: plateau tops, basin floors, cliffs. Works on top of the areas and the painted mask.</p>`);
 }
 const limText = (v: number, unit: string) => (unit === 'm' ? metres(v) : `${v.toFixed(1)}°`);
 
@@ -546,6 +596,7 @@ export function bindInspector(el: HTMLElement, app: App) {
     switch (b.dataset.act) {
       case 'resize': openResize(app); break;
       case 'surfAdd': {
+        e.preventDefault(); // the button sits in the section's title: adding does not fold it
         const s = app.addSurface();
         if (s) { app.setTool('mask'); toast(`${s.name} added: choose an area for it, or paint it on the terrain`); }
         break;

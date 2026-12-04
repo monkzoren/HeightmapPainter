@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { Terrain } from '../src/core/terrain';
 import { Evaluator } from '../src/core/graph';
 import { OPS, stackGraph } from '../src/core/ops';
-import { MIN_BIOME_BLEND, SPAN_STEPS, insidePath, pathCentre, biomeGeo, biomeShares, fadeAt, moveShape, newShape, pathNearest, shapeBounds, shapeField, shapePath, simplifyStroke, geoOf, type Shape } from '../src/core/shapes';
+import { MIN_BIOME_BLEND, SPAN_STEPS, insidePath, pathCentre, biomeGeo, biomeShares, fadeAt, moveShape, newShape, pathNearest, pathScales, pointScales, setPointScale, withPointScales, shapeBounds, shapeField, shapePath, simplifyStroke, geoOf, type Shape } from '../src/core/shapes';
 
 const W = 200, H = 160;
 const terrain = () => { const t = new Terrain(W, H); t.worldSize = 199 * 5; t.heightRange = 100; return t; }; // 5 m per texel
@@ -203,6 +203,50 @@ describe('curved lines', () => {
     const b = shapeBounds(l, 5, W, H)!;
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1) expect(f[y * W + x]).toBe(0);
     expect(b.y1 * 5).toBeGreaterThan(600); // the bounds follow the bend, not just the two ends
+  });
+
+  it('can be wider and higher at one of its points than at the others', () => {
+    const base = shape({ kind: 'line', x: 100, y: 400, x2: 900, y2: 400, pts: [500, 400], rx: 20, falloff: 40, profile: 'linear', amount: 10 });
+    expect(pointScales(base)).toEqual({ w: [1, 1, 1], h: [1, 1, 1] });
+    expect(pathScales(base, shapePath(base).length)).toBeNull();
+    // twice as wide in the middle: the flat top and the falloff both double there, the ends stay as they were
+    const wide = setPointScale(base, 'w', 1, 2);
+    expect(wide.pw).toEqual([1, 2, 1]);
+    expect(wide.ph).toBeUndefined();
+    expect(fadeAt(wide, 500, 440)).toBeCloseTo(0);
+    expect(fadeAt(wide, 500, 480)).toBeCloseTo(0.5);
+    expect(fadeAt(wide, 100, 420)).toBeCloseTo(0, 1);
+    expect(fadeAt(base, 500, 480)).toBeCloseTo(1.5);
+    const b = shapeBounds(wide, 5, W, H)!;
+    expect(b.y1).toBe(Math.ceil((400 + 120) / 5));
+    // back to 1 everywhere: nothing is stored
+    expect(setPointScale(wide, 'w', 1, 1).pw).toBeUndefined();
+    expect(withPointScales(wide, [], []).pw).toBeUndefined();
+    // half as high at the start: only where the heights are asked for, the area stays whole
+    const low = setPointScale(base, 'h', 0, 0.5), c = { w: W, h: H, cell: 5, range: 100 };
+    const area = shapeField(low, c), tall = shapeField(low, c, true), i = (x: number, y: number) => (y / 5) * W + x / 5;
+    expect(area[i(100, 400)]).toBe(1);
+    expect(tall[i(100, 400)]).toBeCloseTo(0.5);
+    expect(tall[i(500, 400)]).toBeCloseTo(1);
+    expect(tall[i(300, 400)]).toBeGreaterThan(0.5);
+    expect(tall[i(300, 400)]).toBeLessThan(1);
+    // tiles and point by point agree
+    const f = shapeField(wide, c);
+    for (const [x, y] of [[500, 470], [300, 430], [700, 455], [95, 400], [905, 410]]) {
+      const t = fadeAt(wide, x, y);
+      expect(f[i(x, y)]).toBeCloseTo(t <= 0 ? 1 : t >= 1 ? 0 : 1 - t, 5);
+    }
+    // on the terrain: the ridge is lower where its point is
+    const t = terrain();
+    t.addLayer({ name: 'Ridge', kind: 'shape', blend: 'add', shape: low });
+    t.composite();
+    expect(at(t, 100, 400)).toBeCloseTo(0.05);
+    expect(at(t, 900, 400)).toBeCloseTo(0.1);
+    // a levelled line keeps its plain area
+    t.layers[t.layers.length - 1].shape = { ...low, mode: 'set', amount: 50 };
+    t.layers[t.layers.length - 1].version++;
+    t.composite();
+    expect(at(t, 100, 400)).toBeCloseTo(0.5);
   });
 
   it('moves with all its points', () => {

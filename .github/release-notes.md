@@ -1,4 +1,4 @@
-Heightmap Painter 0.5.0
+Heightmap Painter 0.5.1
 
 ## Downloads
 - **Windows:** `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer. Uses the WebView2 runtime that ships with Windows 10/11.
@@ -7,6 +7,10 @@ Heightmap Painter 0.5.0
 - **Unreal Engine 5.2 plugin:** `HeightmapPainterLink-plugin.zip` (source; unzip into your project's `Plugins` folder, replacing the old one, see [unreal/README.md](https://github.com/monkzoren/HeightmapPainter/blob/main/unreal/README.md))
 
 Builds are not code-signed yet: on Windows choose **More info → Run anyway** at the SmartScreen prompt; on macOS right-click → Open.
+
+## New in 0.5.1
+- **A ridge that changes along its length:** click a point of a ridge (or any line shape) and the layer's properties show that point's own **Height** and **Width**, as a share of the line's. The line eases from one point to the next, so a ridge can swell, pinch and run out to nothing. The selected point also gets a handle on the dashed outline to drag its width. The line's own Height and Width still scale all of it. No plugin change.
+- **A side panel that folds:** click **Layers** or **Surface** to fold that card down to its title, and the other one gets the height. Each workspace remembers its own. Inside the cards, **Shape**, **Biome and surface**, **Surfaces** and every surface section fold too and stay the way you left them. In the Surface workspace the surface list and the looks now scroll with the rest.
 
 ## New in 0.5.0
 **Update the Unreal plugin too** (protocol 5). With the 0.4 plugin the app still pulls and sends a single landscape; tiles need the new one. The new plugin code has not been compiled in an engine yet: please report build errors as an issue.

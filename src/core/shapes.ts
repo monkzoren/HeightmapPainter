@@ -25,6 +25,13 @@ export interface ShapeGeo {
    * passes through, three or more; its x, y are then only where it was before it was drawn.
    */
   pts?: number[];
+  /**
+   * A line only: how wide and how high it is at each of its points (start, bend points, end), as a
+   * factor of its width and falloff (`pw`) and of its height (`ph`). Absent = 1 everywhere. In
+   * between the points the factors ease from one to the next.
+   */
+  pw?: number[];
+  ph?: number[];
   /** Half size along its own axes. A line uses rx as its half width. */
   rx: number; ry: number;
   /** Rotation in degrees (ellipse, rectangle). */
@@ -156,6 +163,77 @@ export function geoOf(s: Shape): ShapeGeo {
   return geo;
 }
 
+/** The geometry of a shape's area: without the heights along a line, which do not change where it is. */
+export function areaOf<T extends ShapeGeo>(s: T): T {
+  if (!s.ph) return s;
+  const { ph: _h, ...rest } = s;
+  return rest as T;
+}
+
+/** Limits of the factors a point of a line can have. */
+export const PT_WIDTH: [number, number] = [0.1, 4], PT_HEIGHT: [number, number] = [0, 4];
+
+/** How many points a line has: its two ends and its bend points. */
+export const linePoints = (s: ShapeGeo) => (s.pts?.length ?? 0) / 2 + 2;
+
+/** The width and height factors of every point of a line, 1 where none is set. */
+export function pointScales(s: ShapeGeo): { w: number[]; h: number[] } {
+  const n = linePoints(s), get = (a: number[] | undefined, lim: [number, number]) =>
+    Array.from({ length: n }, (_v, i) => { const v = a?.[i]; return typeof v === 'number' && isFinite(v) ? Math.min(lim[1], Math.max(lim[0], v)) : 1; });
+  return { w: get(s.pw, PT_WIDTH), h: get(s.ph, PT_HEIGHT) };
+}
+
+/** The line with these factors at its points; a list of all ones is not stored. */
+export function withPointScales<T extends ShapeGeo>(s: T, w: number[], h: number[]): T {
+  const { pw: _w, ph: _h, ...rest } = s, out = rest as T;
+  if (s.kind !== 'line') return out;
+  if (w.some(v => v !== 1)) out.pw = w;
+  if (h.some(v => v !== 1)) out.ph = h;
+  return out;
+}
+
+/** The line with one factor of one point changed. */
+export function setPointScale<T extends ShapeGeo>(s: T, which: 'w' | 'h', i: number, v: number): T {
+  const sc = pointScales(s);
+  if (i < 0 || i >= sc.w.length) return s;
+  const lim = which === 'w' ? PT_WIDTH : PT_HEIGHT;
+  sc[which][i] = Math.min(lim[1], Math.max(lim[0], v));
+  return withPointScales(s, sc.w, sc.h);
+}
+
+/**
+ * The factors along the path of a line: one width and one height for every point of shapePath(s),
+ * or null if the line is the same all along. From one of the line's points to the next they ease
+ * (no kink at a point); a straight line with only its two ends tapers evenly.
+ */
+export function pathScales(s: ShapeGeo, pathLen: number): { w: Float32Array; h: Float32Array; maxW: number } | null {
+  if (s.kind !== 'line' || (!s.pw && !s.ph)) return null;
+  const sc = pointScales(s), n = sc.w.length, m = pathLen / 2;
+  const w = new Float32Array(m), h = new Float32Array(m), per = n > 2 ? SPAN_STEPS : 1;
+  for (let j = 0; j < m; j++) {
+    const i = Math.min(n - 2, Math.floor(j / per)), u = j / per - i, e = u * u * (3 - 2 * u);
+    w[j] = sc.w[i] + (sc.w[i + 1] - sc.w[i]) * e;
+    h[j] = sc.h[i] + (sc.h[i + 1] - sc.h[i]) * e;
+  }
+  return { w, h, maxW: Math.max(...sc.w) };
+}
+
+/**
+ * Where (px, py) lies across a line whose width changes along it: how far through the fade (0 or
+ * less on the flat top, 1 at the end of the falloff), and the height factor there. Every piece
+ * of the path is as wide as the factors at its two ends say; the piece that reaches furthest counts.
+ */
+export function scaledFade(path: ArrayLike<number>, sc: { w: ArrayLike<number>; h: ArrayLike<number> }, r: number, F: number, px: number, py: number, only?: ArrayLike<number>, count = only ? only.length : path.length / 2 - 1): { t: number; h: number } {
+  let best = Infinity, bh = 1;
+  for (let k = 0; k < count; k++) {
+    const i = only ? only[k] : k, ax = path[2 * i], ay = path[2 * i + 1], vx = path[2 * i + 2] - ax, vy = path[2 * i + 3] - ay, L2 = vx * vx + vy * vy;
+    const u = L2 > 0 ? Math.min(1, Math.max(0, ((px - ax) * vx + (py - ay) * vy) / L2)) : 0;
+    const w = sc.w[i] + (sc.w[i + 1] - sc.w[i]) * u, t = (Math.hypot(px - ax - vx * u, py - ay - vy * u) - r * w) / (F * w);
+    if (t < best) { best = t; bh = sc.h[i] + (sc.h[i + 1] - sc.h[i]) * u; }
+  }
+  return { t: best, h: bh };
+}
+
 /** The shape moved by (dx, dy) metres. */
 export function moveShape<T extends ShapeGeo>(s: T, dx: number, dy: number): T {
   return { ...s, x: s.x + dx, y: s.y + dy, x2: s.x2 + dx, y2: s.y2 + dy, ...(s.pts ? { pts: s.pts.map((v, i) => v + (i % 2 ? dy : dx)) } : {}) };
@@ -255,7 +333,9 @@ export function pathMid(path: ArrayLike<number>): { x: number; y: number; tx: nu
 /** Texels the shape can change, on a field `w` × `h` texels of `cell` metres (inclusive), or null if it lies outside. */
 export function shapeBounds(s: ShapeGeo, cell: number, w: number, h: number): Rect | null {
   const fade = s.falloff * (1 + Math.max(0, s.rough));
-  const e = (s.kind === 'poly' ? 0 : s.kind === 'line' ? Math.abs(s.rx) : Math.hypot(s.rx, s.ry)) + fade;
+  // a line reaches as far as its widest point
+  const wide = s.kind === 'line' && s.pw ? Math.max(1, ...pointScales(s).w) : 1;
+  const e = ((s.kind === 'poly' ? 0 : s.kind === 'line' ? Math.abs(s.rx) : Math.hypot(s.rx, s.ry)) + fade) * wide;
   let xa = s.x, xb = s.x, ya = s.y, yb = s.y;
   if (s.kind === 'line' || s.kind === 'poly') {
     const p = shapePath(s);
@@ -281,7 +361,10 @@ const PROFILE_FN: Record<Profile, (s: number) => number> = {
  */
 export function fadeAt(s: ShapeGeo, px: number, py: number): number {
   const F = Math.max(1e-6, s.falloff);
-  if (s.kind === 'line') return (pathNearest(shapePath(s), px, py).d - Math.abs(s.rx)) / F;
+  if (s.kind === 'line') {
+    const p = shapePath(s), sc = pathScales(s, p.length);
+    return sc ? scaledFade(p, sc, Math.abs(s.rx), F, px, py).t : (pathNearest(p, px, py).d - Math.abs(s.rx)) / F;
+  }
   if (s.kind === 'poly') {
     const p = shapePath(s), d = pathNearest(p, px, py).d;
     return (insidePath(p, px, py) ? -d : d) / F;
@@ -306,8 +389,11 @@ export function fadeAt(s: ShapeGeo, px: number, py: number): number {
   return (lo + hi) / 2;
 }
 
-/** Strength of the shape (0..1) over a window of the field. */
-export function shapeField(s: ShapeGeo, c: Ctx): Float32Array {
+/**
+ * Strength of the shape (0..1) over a window of the field. With `heights`, a line's strength is
+ * also multiplied by its height factor along it (`ph`), so it can be more than 1.
+ */
+export function shapeField(s: ShapeGeo, c: Ctx, heights = false): Float32Array {
   const out = new Float32Array(c.w * c.h), ox = c.ox ?? 0, oy = c.oy ?? 0, cell = c.cell;
   const b = shapeBounds(s, cell, c.fw ?? c.w, c.fh ?? c.h);
   if (!b) return out;
@@ -315,17 +401,18 @@ export function shapeField(s: ShapeGeo, c: Ctx): Float32Array {
   if (x1 < x0 || y1 < y0) return out;
   const prof = PROFILE_FN[s.profile] ?? PROFILE_FN.smooth, rough = Math.max(0, s.rough), rs = Math.max(cell, s.roughScale);
   const o = { octaves: 4, lacunarity: 2.03, gain: 0.5, seed: s.seed, kind: 'fbm' as const };
-  const put = (x: number, y: number, px: number, py: number, t: number) => {
+  const put = (x: number, y: number, px: number, py: number, t: number, gain = 1) => {
     if (t >= 1 + rough) return;
     if (rough > 0) t += (fractal(px / rs, py / rs, o) - 0.5) * 2 * rough;
-    if (t < 1) out[y * c.w + x] = t <= 0 ? 1 : prof(1 - t);
+    if (t < 1) out[y * c.w + x] = (t <= 0 ? 1 : prof(1 - t)) * gain;
   };
   if (s.kind === 'line' || s.kind === 'poly') {
     // a curve is many straight pieces: work in tiles, each looking only at the pieces that can reach it
     const closed = s.kind === 'poly', path = shapePath(s), segs = path.length / 2 - 1;
     if (segs < 1) return out;
     const near = new Int32Array(segs);
-    const F = Math.max(1e-6, s.falloff), r = closed ? 0 : Math.abs(s.rx), T = 16, reach = r + F * (1 + rough) + Math.SQRT1_2 * T * cell;
+    const sc = pathScales(s, path.length);
+    const F = Math.max(1e-6, s.falloff), r = closed ? 0 : Math.abs(s.rx), T = 16, reach = (r + F * (1 + rough)) * (sc ? Math.max(1, sc.maxW) : 1) + Math.SQRT1_2 * T * cell;
     // an outline: where it crosses each row of texels, so a texel knows whether it is inside by counting crossings to its left
     const rows: number[][] = [];
     if (closed) for (let y = y0; y <= y1; y++) {
@@ -352,7 +439,9 @@ export function shapeField(s: ShapeGeo, c: Ctx): Float32Array {
         continue;
       }
       for (let y = ty; y <= ye; y++) for (let x = tx; x <= xe; x++) {
-        const px = (x + ox) * cell, py = (y + oy) * cell, d = pathNearest(path, px, py, near, n).d;
+        const px = (x + ox) * cell, py = (y + oy) * cell;
+        if (sc) { const f = scaledFade(path, sc, r, F, px, py, near, n); put(x, y, px, py, f.t, heights ? f.h : 1); continue; }
+        const d = pathNearest(path, px, py, near, n).d;
         put(x, y, px, py, (closed ? (inside(y, px) ? -d : d) : d - r) / F);
       }
     }

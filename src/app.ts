@@ -108,6 +108,10 @@ export class App {
   library!: Library;
   lastExport: any = load('lastExport', null);
   pins = load<Record<string, boolean>>('pins', { side: true, history: false });
+  /** Which cards and sections of the side panel are open, where that differs from how they start. */
+  folds = load<Record<string, boolean>>('folds', {});
+  isOpen(key: string, def = true) { return this.folds[key] ?? def; }
+  setOpen(key: string, open: boolean) { if (this.folds[key] === open) return; this.folds[key] = open; store('folds', this.folds); }
   busy = false;
   /** Bumped on every document or surface change; the Unreal live link re-sends when it moves. */
   editVersion = 0;
@@ -1120,6 +1124,9 @@ export class App {
   refreshPanels() {
     renderLayers($('#layers'), this);
     renderInspector($('#inspector'), this);
+    // each workspace remembers which cards it has folded away
+    $('.layers-card').classList.toggle('folded', !this.isOpen(`${this.ws}:layers`));
+    $('#inspector').classList.toggle('folded', !this.isOpen(`${this.ws}:inspector`));
     updateGizmo(this);
     syncNodeEditor(this);
   }
@@ -1653,6 +1660,18 @@ export class App {
     const side = $('#side'), hist = $('#history'), stage = $('#stage');
     this.applyPins();
     $$('.pin').forEach(b => b.addEventListener('click', () => this.togglePin(b.dataset.pin!)));
+    // a card folds to its title bar with a click on the title; a section remembers whether it was open
+    side.addEventListener('click', e => {
+      const h = (e.target as HTMLElement).closest('.fold-h') as HTMLElement | null;
+      if (!h) return;
+      const key = `${this.ws}:${h.dataset.card}`;
+      this.setOpen(key, !this.isOpen(key));
+      this.refreshPanels();
+    });
+    side.addEventListener('toggle', e => {
+      const d = e.target as HTMLDetailsElement;
+      if (d.dataset?.fold) this.setOpen(d.dataset.fold, d.open);
+    }, true);
     for (const [panel, edge] of [[side, 'right'], [hist, 'bottom']] as const) {
       let tm = 0;
       const show = () => {
@@ -1806,7 +1825,7 @@ function shell(app: App): string {
 
       <aside class="side autohide" id="side">
         <section class="card layers-card">
-          <header><h3>Layers</h3>
+          <header><h3 class="fold-h" data-card="layers" title="Click to fold or unfold the layers">Layers <span class="fold-sub" id="layers-sub"></span></h3>
             <div class="hdr-actions">
               <button class="mini" data-lact="add" title="New sculpt layer (${MOD}+Shift+N)">${icon('plus', 15)}</button>
               <button class="mini" data-lact="shape" title="Add a shape: hill, plateau, pit, ridge, levelled area">${icon('ellipse', 15)}</button>

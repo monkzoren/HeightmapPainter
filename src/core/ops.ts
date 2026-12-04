@@ -7,7 +7,7 @@ import { RASTER } from './graph';
 import * as F from './filters';
 import { generate, defaultGen, type GenParams } from './generate';
 import type { Blend } from './terrain';
-import { biomeGeo, geoOf, newShape, shapeField, type Shape, type ShapeGeo } from './shapes';
+import { areaOf, biomeGeo, geoOf, newShape, shapeField, type Shape, type ShapeGeo } from './shapes';
 import { BELOW, liveNodes, type NodeGraph } from './nodegraph';
 
 export interface BlendP { mode: Blend; opacity: number; /** Multiplies the layer before blending (a shape's height). Default 1. */ gain?: number }
@@ -82,10 +82,10 @@ const heightmask: OpDef<{ lo: number; hi: number }> = {
 };
 
 /** The strength field of a shape (core/shapes.ts). `cell` is the metres per texel it was placed on. */
-const shape: OpDef<ShapeGeo & { cell: number }> = {
+const shape: OpDef<ShapeGeo & { cell: number; heights?: boolean }> = {
   id: 'shape', label: 'Shape', inputs: [], defaults: { ...geoOf(newShape('hill', 1000, 1000)), cell: 1 },
   reach: () => 0,
-  run: (_in, c, p) => shapeField(p, { ...c, cell: p.cell }),
+  run: (_in, c, p) => shapeField(p, { ...c, cell: p.cell }, !!p.heights),
 };
 
 const one = <P>(id: string, label: string, defaults: P, reach: OpDef<P>['reach'], fn: (h: Float32Array, c: F.Ctx, p: P, prog?: (l: string, f: number) => void) => Float32Array): OpDef<P> =>
@@ -161,7 +161,9 @@ export function stackGraph(layers: StackLayer[], cell = 1, range = 1): Graph {
       nodes[out] = { id: out, op: 'blend', params: { mode: l.blend, opacity: l.opacity }, in: [below, src] };
     } else {
       // the strength field depends only on the geometry, so changing the height does not redraw it
-      nodes[src] = { id: src, op: 'shape', params: { ...(l.biome ? biomeGeo(l.shape, cell) : geoOf(l.shape)), cell }, in: [] };
+      // a line's height along it counts only where it raises or lowers; a levelled area or an effect keeps its plain area
+      const tall = l.shape.mode === 'add' && !!l.shape.ph, geo = l.biome ? biomeGeo(l.shape, cell) : geoOf(l.shape);
+      nodes[src] = { id: src, op: 'shape', params: tall ? { ...geo, cell, heights: true } : { ...areaOf(geo), cell }, in: [] };
       const fx = l.shape.mode === 'fx' && l.shape.fx && OPS[l.shape.fx.op] ? l.shape.fx : null;
       if (fx) {
         // a process applied to the ground below, kept only inside the shape

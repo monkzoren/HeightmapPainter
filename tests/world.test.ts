@@ -304,6 +304,7 @@ describe('level of detail', () => {
 });
 
 import { runJob } from '../src/world/job';
+import { DEFAULT_HYDRAULIC } from '../src/core/filters';
 import { Pending, type BakePool } from '../src/world/pool';
 
 describe('baking on several workers', () => {
@@ -347,5 +348,19 @@ describe('baking on several workers', () => {
     for (const h of [a.host, b.host]) { await h.handle({ t: 'stamp', stamp: s }); await h.handle({ t: 'strokeEnd' }); }
     const win: Win = { x0: 960, y0: 960, w: 80, h: 80 };
     expect(maxDiff(await b.host.withTiles(() => b.host.evalWindow(0, win)), a.host.evalWindow(0, win))).toBe(0);
+  });
+
+  it('erodes with what the worker has: the graphics card where there is one, the processor otherwise', () => {
+    const win: Win = { x0: 0, y0: 0, w: 48, h: 48 };
+    const job = (gpu: boolean) => ({ steps: [{ gen: GEN_PRESETS[0].p, blend: 'add' as const, o: 1 }], win, cell: 40, erode: { up: null, range: 3000, params: { ...DEFAULT_HYDRAULIC, lifetime: 20 }, gpu } });
+    const cpu = runJob(job(true));
+    let calls = 0;
+    const card = (h: Float32Array) => { calls++; return h.map(v => v - 0.5); };
+    expect(maxDiff(runJob(job(true), () => null), cpu)).toBe(0);          // a card that cannot: the processor does it
+    expect(maxDiff(runJob(job(false), card), cpu)).toBe(0);               // the layer says processor
+    expect(calls).toBe(0);
+    const g = runJob(job(true), card);
+    expect(calls).toBe(1);
+    expect(Math.abs(g[100] + 0.5)).toBeLessThan(1e-6);                    // what comes back is the difference
   });
 });

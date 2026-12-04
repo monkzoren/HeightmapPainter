@@ -56,6 +56,7 @@ export class WorldView {
     document.body.appendChild(this.el);
     this.client = new WorldClient(app.p, doc.id);
     this.client.onMessage = m => this.fromHost(m);
+    this.client.onGpu = () => this.refreshProps();
     try {
       this.r = new WorldRenderer($('.world-stage', this.el));
     } catch (e: any) {
@@ -525,6 +526,8 @@ export class WorldView {
       html += sl('ero.density', 'Rain', 0.05, 1, 0.01, p.density, p.density.toFixed(2));
       html += sl('ero.detail', 'Fine detail', 0, 1, 0.01, p.detail, `${Math.round(p.detail * 100)}%`, 'How strongly each closer level carves gullies of its own');
       html += `<label class="slider wide" title="Samples across the whole-world pass. More shows smaller valleys from far away and takes longer."><span>World pass</span><select data-k="ero.coarse">${[512, 1024, 2048].map(v => `<option value="${v}" ${p.coarse === v ? 'selected' : ''}>${v} samples</option>`).join('')}</select></label>`;
+      const has = this.client.gpu > 0;
+      html += `<label class="slider wide" title="The graphics card is much faster. The two give the same kind of ground from the same settings, not exactly the same ground."><span>Worked out on</span><select data-k="ero.gpu"><option value="1" ${p.gpu !== false ? 'selected' : ''}>Graphics card${has ? '' : ' (not available here)'}</option><option value="0" ${p.gpu === false ? 'selected' : ''}>Processor</option></select></label>`;
     } else {
       html += `<p class="muted small">Painted with the brushes. A large brush writes at a coarse level, so a stroke costs the same whether it is 20 m or 20 km wide.</p>`;
     }
@@ -538,6 +541,7 @@ export class WorldView {
         else if (key === 'gen.kind') x.gen.kind = raw;
         else if (key === 'gen.scale') x.gen.scale = Math.round(Math.exp(+raw));
         else if (key === 'ero.coarse') x.ero.coarse = +raw;
+        else if (key === 'ero.gpu') x.ero.gpu = raw === '1';
         else { const [a, b] = key.split('.'); x[a][b] = +raw; }
       });
     };

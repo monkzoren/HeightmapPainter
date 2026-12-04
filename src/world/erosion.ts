@@ -89,7 +89,7 @@ export class Erosion {
     const win: Win = { x0: -MARGIN, y0: -MARGIN, w: Math.ceil(w / s) + 1 + 2 * MARGIN, h: Math.ceil(h / s) + 1 + 2 * MARGIN };
     // the ground it starts from is the ground as it was when the pass was first asked for
     if (!this.passFrom.has(this.runs)) this.passFrom.set(this.runs, this.touches);
-    const out = this.env.exec(`${this.id}:${this.runs}:world`, () => ({ steps: this.env.steps(C, win), win, cell: cellOf(cell, C), erode: { up: null, range, params: this.params(false, this.p.seed) } }));
+    const out = this.env.exec(`${this.id}:${this.runs}:world`, () => ({ steps: this.env.steps(C, win), win, cell: cellOf(cell, C), erode: { up: null, range, params: this.params(false, this.p.seed), gpu: this.p.gpu !== false } }));
     const levels = [{ data: out, win }];
     for (let L = C; L < top + 2; L++) { const r = restrict(levels[levels.length - 1].data, levels[levels.length - 1].win); levels.push(r); }
     this.coarse = levels;
@@ -145,7 +145,7 @@ export class Erosion {
     // the job is only put together when it starts: a block that is being worked out costs nothing to ask for again
     const out = this.env.exec(`${this.id}:${this.runs}:${key}`, () => {
       const up = upsample(this.delta(L + 1, cw), cw, win);
-      return { steps: this.env.steps(L, win), win, cell: cellOf(this.size.cell, L), erode: { up, range: this.size.range, params: this.params(true, seed) } };
+      return { steps: this.env.steps(L, win), win, cell: cellOf(this.size.cell, L), erode: { up, range: this.size.range, params: this.params(true, seed), gpu: this.p.gpu !== false } };
     });
     this.blocks.set(key, out);
     this.blocksRun++;

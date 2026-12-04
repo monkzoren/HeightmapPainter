@@ -20,6 +20,8 @@ export interface EroP {
   /** Samples along the longer side of the whole-world pass. */
   coarse: number;
   seed: number;
+  /** Erode on the graphics card where there is one (on unless false). The two give the same kind of ground, not the same numbers. */
+  gpu?: boolean;
 }
 export const DEFAULT_ERO: EroP = { density: 0.35, capacity: 0.6, erosion: 0.3, deposition: 0.3, lifetime: 60, detail: 0.6, coarse: 1024, seed: 1 };
 

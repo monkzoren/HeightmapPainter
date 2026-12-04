@@ -9,6 +9,9 @@ export class WorldClient {
   private bakers: Worker[] = [];
   /** Bake workers running beside the engine. */
   get workers() { return this.bakers.length; }
+  /** Bake workers that erode on the graphics card. */
+  gpu = 0;
+  onGpu: () => void = () => {};
   onMessage: (m: FromHost) => void = () => {};
   private savedWaiters: (() => void)[] = [];
 
@@ -28,7 +31,9 @@ export class WorldClient {
     try {
       for (let i = 0; i < n; i++) {
         const b = new Worker(new URL('../workers/bake.worker.ts', import.meta.url), { type: 'module' }), ch = new MessageChannel();
-        b.postMessage({ port: ch.port1 }, [ch.port1]);
+        b.onmessage = (e: MessageEvent) => { if (e.data?.gpu) { this.gpu++; this.onGpu(); } };
+        // ?gpu=software lets erosion run on an emulated graphics card too (for testing; it is slower than the processor)
+        b.postMessage({ port: ch.port1, software: /[?&]gpu=software/.test(location.search) }, [ch.port1]);
         this.bakers.push(b);
         ports.push(ch.port2);
       }

@@ -33,8 +33,8 @@
 | **Sculpt** with non-destructive layers, in 2D or 3D | **Generate** from presets with a live preview |
 | <img src="docs/images/surface-top.jpg" alt="Top-down satellite view of desert jebels"> | <img src="docs/images/dunes-3d.jpg" alt="3D view of a Sahara dune sea"> |
 | **Satellite view**: colours calibrated on real imagery | **Dune seas** shaped by wind, with matching sand colours |
-| <img src="docs/images/unreal.jpg" alt="Unreal live link dialog: landscape, paint layer mapping, textures, Live"> | <img src="docs/images/export.jpg" alt="Export dialog with engine presets"> |
-| **Unreal live link**: pull a landscape, send paint layers back | **Export** presets with the exact import scale values |
+| <img src="docs/images/unreal.jpg" alt="Unreal live link dialog: the tiles of a World Composition world, with Send and Live"> | <img src="docs/images/export.jpg" alt="Export dialog with engine presets"> |
+| **Unreal live link**: pull a landscape or World Composition tiles, send heights and paint layers back | **Export** presets with the exact import scale values |
 
 ## Download
 
@@ -65,7 +65,7 @@ Get the [latest release](https://github.com/monkzoren/HeightmapPainter/releases/
 | **Biomes** | Tick **Biome** on a shape: its area can then colour the surface (as silt, debris, water, rock or its own colour) and be sent to Unreal as a paint layer. Neighbouring biomes cross-fade over a blend band instead of meeting in a line. With the live link, actors tagged `Biome:Name` in Unreal become biome layers that follow the actor. |
 | **Node graphs** | A node graph layer (Layers → the circle button → Node graph) makes its result from the terrain below it through nodes you wire up: generator, noise, terraces, smooth, levels, edge falloff, thermal and hydraulic erosion, normalise, invert, slope, height and shape masks, mix by mask, blend. A shape node is placed on the terrain with the same handles as a shape layer: select it in the editor. Erosion is worked out in a background worker: the terrain keeps showing the node's previous result until the new one is ready. Drag from a node's output to an input to connect; the node marked **Result** is what the layer becomes. Every change is an undo step, and only the nodes downstream of a change are recomputed. |
 | **Export** | Presets for **Unreal** (16-bit PNG or R16 + the exact X/Y/Z scale to type in), **Unity** (RAW, Windows or Mac byte order, 2ⁿ+1 sizes), **Houdini** (zip with 16-bit masks, simulation layers and a loader script), **Blender / generic** (PNG, OBJ mesh, normal map). Also R32 float in metres, slope mask, albedo, satellite image, splat, weightmaps, index. Resample on export; pick a folder once and exports overwrite in place. <kbd>Ctrl+Shift+E</kbd> repeats the last export. |
-| **Unreal live link** | A small editor plugin for **Unreal Engine 5.2** ([unreal/](unreal/README.md)). Press **Unreal** in the top bar to pull a landscape's heights straight from the open level, paint the surface here, read your existing **paint layers** to colour the surface (as silt, debris, water, rock or a colour ramp), then send it back as the **heightmap** (in an edit layer of its own), **paint-layer weights** (you choose which weight, mask or colour layer goes to which of your layers) and/or **textures** (weights RGB, albedo, satellite). **Live** re-reads the landscape whenever you sculpt it in Unreal and re-sends whenever you change the paint here. |
+| **Unreal live link** | A small editor plugin for **Unreal Engine 5.2** ([unreal/](unreal/README.md)). Press **Unreal** in the top bar to pull a landscape's heights straight from the open level, paint the surface here, read your existing **paint layers** to colour the surface (as silt, debris, water, rock or a colour ramp), then send it back as the **heightmap** (in an edit layer of its own), **paint-layer weights** (you choose which weight, mask or colour layer goes to which of your layers) and/or **textures** (weights RGB, albedo, satellite). In a **World Composition** world it lists every tile, loads and unloads tiles for you, and pulls several tiles as one terrain that goes back without opening the borders between them. **Live** re-reads the landscape whenever you sculpt it in Unreal and re-sends whenever you change the paint here. |
 | **Projects** | Autosaved to a library folder (Documents/Heightmap Painter by default). Put it in Google Drive, Dropbox or OneDrive to sync. Projects strip at the bottom edge, searchable gallery with <kbd>Ctrl+H</kbd>. Undo / redo for every stroke, process and layer change. |
 | **Clean by default** | Tool options appear in a small bar only for the active tool. The projects strip hides until you move to the bottom edge; the layers panel can be pinned or left to slide in. <kbd>Tab</kbd> toggles focus mode. |
 
@@ -167,7 +167,7 @@ Library layout:
 
 ## Known limitations
 
-- The Unreal plugin was written against the 5.2 API but hasn't been compiled in an engine yet. The app side is tested against a mock of the plugin.
+- The Unreal plugin is written against the 5.2 API. Its World Composition part (0.5) hasn't been compiled in an engine yet; the app side is tested against a mock of the plugin.
 - EXR and compressed / tiled TIFF can't be opened yet; save those as 16-bit PNG or uncompressed TIFF.
 - The surface simulation runs at up to 4096 px (2048 is a good default for big maps); its masks are upsampled to the terrain size on export.
 - No in-app auto-update yet; download new versions from Releases.

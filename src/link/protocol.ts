@@ -2,9 +2,10 @@
 // the conversions, kept free of app and DOM code so they can be tested.
 //
 // The plugin serves on 127.0.0.1:<port>:
-//   GET  /hp/status                         JSON: engine, project, landscapes
-//   GET  /hp/heights?landscape=ID&y0=&y1=   rows y0..y1-1 of the landscape, uint16 little-endian
-//   GET  /hp/layer?landscape=ID&layer=NAME&y0=&y1=   rows of one paint layer's weights, uint8 (protocol 2)
+//   GET  /hp/status                         JSON: engine, project, landscapes, World Composition tiles
+//   GET  /hp/heights?landscape=ID&x0=&y0=&x1=&y1=   a rectangle of the landscape, uint16 little-endian
+//   GET  /hp/layer?landscape=ID&layer=NAME&x0=&y0=&x1=&y1=   one paint layer's weights, uint8 (protocol 2)
+//   POST /hp/tiles                          JSON body { load: [package], unload: [package] } (protocol 5)
 //   POST /hp/heights/set?landscape=ID      JSON body: the final heights, from an uploaded uint16 blob; the plugin
 //                                         keeps them in an edit layer of its own (protocol 3)
 //   GET  /hp/volumes?landscape=ID           JSON: actors tagged "Biome" or "Biome:<name>", as footprints on the
@@ -12,18 +13,34 @@
 //   POST /hp/blob?id=&offset=&total=        one chunk of a large upload (kept until used)
 //   POST /hp/weights?landscape=ID           JSON body: paint-layer weights from uploaded blobs
 //   POST /hp/texture                        JSON body: texture asset from an uploaded RGBA blob
+//
+// Rectangles are in landscape coordinates (vertices), ends exclusive (protocol 5; older plugins
+// take rows of the whole landscape and ignore x). Writes carry { x, y, width, height }.
 
 export const DEFAULT_PORT = 30090;
-export const PROTOCOL = 4;
+export const PROTOCOL = 5;
 /** The edit layer in Unreal that holds the app's heights. The app writes it and never reads it back. */
 export const APP_EDIT_LAYER = 'Heightmap Painter';
 /** Largest single request or response body. */
 export const CHUNK = 4 * 1024 * 1024;
 
 export interface UeLayer { name: string; hasInfo: boolean }
+/** A rectangle of vertices: `w` × `h` of them from `x`, `y`. */
+export interface UeRect { x: number; y: number; w: number; h: number }
+/** What one loaded proxy of a landscape covers, in landscape coordinates, and the level (tile) it is in. */
+export interface UePart extends UeRect { tile: string }
 export interface UeLandscape {
+  /** The landscape guid (protocol 5), or the actor path. */
   id: string;
+  /** Path of the ALandscape actor, the id before protocol 5. Empty if only streaming proxies are loaded. */
+  actor?: string;
   label: string;
+  /** Landscape coordinates of the first loaded vertex (protocol 5). */
+  min?: { x: number; y: number };
+  /** Where landscape coordinate (0, 0) is in the world, in vertices (centimetres / scale). */
+  origin?: { x: number; y: number };
+  yaw?: number;
+  parts?: UePart[];
   width: number;
   height: number;
   /** Landscape scale in centimetres (actor scale). */
@@ -39,7 +56,11 @@ export interface UeLandscape {
 /** A biome volume in Unreal: an actor tagged "Biome", as its footprint on the landscape. Texels; yaw in degrees. */
 export interface UeVolume { id: string; label: string; biome: string; shape: 'rect' | 'ellipse'; x: number; y: number; hx: number; hy: number; yaw: number }
 
-export interface UeStatus { plugin: string; protocol: number; engine: string; project: string; landscapes: UeLandscape[] }
+/** A World Composition tile. `bounds` is its box in the world, in centimetres. */
+export interface UeTile { package: string; name: string; layer: string; loaded: boolean; dirty: boolean; bounds?: UeRect }
+export interface UeWorld { composition: boolean; canLoadTiles: boolean; tiles: UeTile[] }
+
+export interface UeStatus { plugin: string; protocol: number; engine: string; project: string; landscapes: UeLandscape[]; world?: UeWorld }
 
 /** Unreal maps 16-bit heights to ±256 × (Z scale / 100) metres around the actor. */
 export function ueToMetres(h: number, zScale: number): number {
@@ -292,7 +313,202 @@ export function query(params: Record<string, string | number>): string {
   return Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&');
 }
 
-/** Rows per height request so each response stays under CHUNK. */
+/** Rows per request so each response stays under CHUNK. */
 export function rowsPerRequest(width: number): number {
   return Math.max(1, Math.floor(CHUNK / (width * 2)));
 }
+
+// ------------------------------------------------------------------ the world grid
+// Landscapes of one world (the tiles of World Composition) lie on a common grid of vertices, and
+// neighbours share their border row. The app works on a rectangle of that grid, so one vertex here
+// is one vertex there, whichever landscapes own it.
+
+const round3 = (v: number) => Math.round(v * 1000) / 1000;
+
+/** Landscapes with the same key lie on the same grid and can be stitched together. */
+export function gridKey(ls: UeLandscape): string {
+  const o = ls.origin;
+  if (!o || Math.abs(ls.yaw ?? 0) > 0.01) return `own:${ls.id}`;
+  const frac = (v: number) => { const f = v - Math.round(v); return Math.abs(f) < 0.02 ? 0 : Math.round(f * 100) / 100; };
+  return [round3(ls.scale.x), round3(ls.scale.y), round3(ls.scale.z), frac(o.x), frac(o.y)].join('|');
+}
+
+/** Landscape coordinates + this = grid coordinates. */
+export function gridOffset(ls: UeLandscape): { x: number; y: number } {
+  return { x: Math.round(ls.origin?.x ?? 0), y: Math.round(ls.origin?.y ?? 0) };
+}
+
+/** What is loaded of a landscape, on the grid. */
+export function extentOf(ls: UeLandscape): UeRect {
+  const o = gridOffset(ls);
+  return { x: (ls.min?.x ?? 0) + o.x, y: (ls.min?.y ?? 0) + o.y, w: ls.width, h: ls.height };
+}
+
+/** The loaded pieces of a landscape on the grid, one per proxy. */
+export function partsOf(ls: UeLandscape): UePart[] {
+  const o = gridOffset(ls);
+  return ls.parts?.length ? ls.parts.map(p => ({ tile: p.tile, x: p.x + o.x, y: p.y + o.y, w: p.w, h: p.h })) : [{ tile: '', ...extentOf(ls) }];
+}
+
+export function intersect(a: UeRect, b: UeRect): UeRect | null {
+  const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y), w = Math.min(a.x + a.w, b.x + b.w) - x, h = Math.min(a.y + a.h, b.y + b.h) - y;
+  return w > 0 && h > 0 ? { x, y, w, h } : null;
+}
+
+export function union(rects: UeRect[]): UeRect | null {
+  if (!rects.length) return null;
+  const x = Math.min(...rects.map(r => r.x)), y = Math.min(...rects.map(r => r.y));
+  return { x, y, w: Math.max(...rects.map(r => r.x + r.w)) - x, h: Math.max(...rects.map(r => r.y + r.h)) - y };
+}
+
+/** A rectangle of a grid: what a project is linked to. */
+export interface GridRect extends UeRect { grid: string }
+
+/** One landscape's share of a grid rectangle: `rect` is read and written, `covered` is where it has data. */
+export interface Piece { ls: UeLandscape; rect: UeRect; covered: UeRect[] }
+
+/**
+ * The landscapes that have data inside a grid rectangle. A landscape that only touches it with
+ * its border row is a neighbour, not a piece.
+ */
+export function pieces(link: GridRect, landscapes: UeLandscape[]): Piece[] {
+  const out: Piece[] = [];
+  for (const ls of landscapes) {
+    if (gridKey(ls) !== link.grid) continue;
+    const covered = partsOf(ls).map(p => intersect(p, link)).filter((r): r is UeRect => !!r && r.w > 1 && r.h > 1);
+    if (covered.length) out.push({ ls, rect: union(covered)!, covered });
+  }
+  return out;
+}
+
+/** The grid rectangle of one landscape, or of the chosen tiles (the largest group on one grid). */
+export function gridRectFor(landscapes: UeLandscape[], tiles: string[] | null): GridRect | null {
+  const want = tiles && new Set(tiles), groups = new Map<string, UeRect[]>();
+  for (const ls of landscapes) {
+    const rects = partsOf(ls).filter(p => !want || want.has(p.tile));
+    if (rects.length) groups.set(gridKey(ls), [...(groups.get(gridKey(ls)) ?? []), ...rects]);
+  }
+  let best: [string, UeRect[]] | null = null;
+  for (const g of groups) if (!best || g[1].length > best[1].length) best = g;
+  return best ? { grid: best[0], ...union(best[1])! } : null;
+}
+
+/** A tile's bounds (centimetres) as a rectangle of grid vertices. Approximate: other actors widen the bounds. */
+export function tileRect(bounds: UeRect, scale: { x: number; y: number }): UeRect {
+  const x = Math.round(bounds.x / scale.x), y = Math.round(bounds.y / scale.y);
+  return { x, y, w: Math.round((bounds.x + bounds.w) / scale.x) - x + 1, h: Math.round((bounds.y + bounds.h) / scale.y) - y + 1 };
+}
+
+/**
+ * The rectangles next to a linked rectangle that the app does not write: loaded landscapes that
+ * are not pieces of it, and tiles that are not loaded. In grid coordinates.
+ */
+export function neighbours(link: GridRect, landscapes: UeLandscape[], tiles: UeTile[]): UeRect[] {
+  const out: UeRect[] = [];
+  let scale: { x: number; y: number } | null = null;
+  for (const ls of landscapes) {
+    if (gridKey(ls) !== link.grid) continue;
+    scale ??= ls.scale;
+    for (const p of partsOf(ls)) { const i = intersect(p, link); if (!i || i.w <= 1 || i.h <= 1) out.push(p); }
+  }
+  if (!scale) return out;
+  const x1 = link.x + link.w - 1, y1 = link.y + link.h - 1;
+  for (const t of tiles) {
+    if (t.loaded || !t.bounds) continue;
+    const r = tileRect(t.bounds, scale), cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+    // a tile whose middle is inside is a hole (handled as such) or not a landscape tile at all
+    if (cx > link.x && cx < x1 && cy > link.y && cy < y1) continue;
+    // its bounds are only roughly its landscape: keep it on its own side of the border
+    let a = r.x, b = r.x + r.w - 1, c = r.y, d = r.y + r.h - 1;
+    if (cx <= link.x) b = Math.min(b, link.x); else if (cx >= x1) a = Math.max(a, x1);
+    if (cy <= link.y) d = Math.min(d, link.y); else if (cy >= y1) c = Math.max(c, y1);
+    if (b >= a && d >= c) out.push({ x: a, y: c, w: b - a + 1, h: d - c + 1 });
+  }
+  return out;
+}
+
+/** Copies `src` (the rectangle `r`) into `dst` (the rectangle `into`), where they overlap. */
+export function paste<T extends Uint8Array | Uint16Array>(dst: T, into: UeRect, src: T, r: UeRect, add = 0): void {
+  const i = intersect(into, r);
+  if (!i) return;
+  for (let y = 0; y < i.h; y++) {
+    const s = (i.y - r.y + y) * r.w + (i.x - r.x), d = (i.y - into.y + y) * into.w + (i.x - into.x);
+    if (!add) dst.set(src.subarray(s, s + i.w), d);
+    else for (let x = 0; x < i.w; x++) dst[d + x] = Math.min(65535, Math.max(0, src[s + x] + add));
+  }
+}
+
+/** The rectangle `r` cut out of `src` (the rectangle `from`); `r` must lie inside. */
+export function cut<T extends Uint8Array | Uint16Array>(src: T, from: UeRect, r: UeRect, add = 0): T {
+  const out = new (src.constructor as { new(n: number): T })(r.w * r.h);
+  paste(out, r, src, from, add);
+  return out;
+}
+
+/** 1 where the linked rectangle has data from a piece, else 0. Null if it has everywhere. */
+export function coverage(link: UeRect, list: Piece[]): Uint8Array | null {
+  const m = new Uint8Array(link.w * link.h);
+  let n = 0;
+  for (const p of list) for (const c of p.covered) for (let y = c.y - link.y; y < c.y - link.y + c.h; y++) m.fill(1, y * link.w + c.x - link.x, y * link.w + c.x - link.x + c.w);
+  for (let i = 0; i < m.length; i++) n += m[i];
+  return n === m.length ? null : m;
+}
+
+/**
+ * How far each vertex of a `w` × `h` rectangle is from a vertex the app must leave as it is: one
+ * shared with a neighbour (`fixed`, rectangles in the same coordinates) or without data (`holes`).
+ * Distances are in vertices, capped at `margin`. Null if nothing is fixed.
+ */
+export function seamDistance(w: number, h: number, fixed: UeRect[], holes: Uint8Array | null, margin: number): Uint8Array | null {
+  const far = Math.min(84, Math.max(1, Math.round(margin))) * 3, d = new Uint8Array(w * h).fill(far), all = { x: 0, y: 0, w, h };
+  let any = false;
+  for (const f of fixed) {
+    const i = intersect(f, all);
+    if (!i) continue;
+    any = true;
+    for (let y = i.y; y < i.y + i.h; y++) d.fill(0, y * w + i.x, y * w + i.x + i.w);
+  }
+  if (holes) for (let i = 0; i < d.length; i++) if (!holes[i]) { d[i] = 0; any = true; }
+  if (!any) return null;
+  // chamfer distance (3 straight, 4 diagonal), forwards then backwards
+  for (let y = 0; y < h; y++) for (let x = 0, i = y * w; x < w; x++, i++) {
+    let v = d[i];
+    if (!v) continue;
+    if (x > 0 && d[i - 1] + 3 < v) v = d[i - 1] + 3;
+    if (y > 0) {
+      if (d[i - w] + 3 < v) v = d[i - w] + 3;
+      if (x > 0 && d[i - w - 1] + 4 < v) v = d[i - w - 1] + 4;
+      if (x < w - 1 && d[i - w + 1] + 4 < v) v = d[i - w + 1] + 4;
+    }
+    d[i] = v;
+  }
+  for (let y = h - 1; y >= 0; y--) for (let x = w - 1, i = y * w + x; x >= 0; x--, i--) {
+    let v = d[i];
+    if (!v) continue;
+    if (x < w - 1 && d[i + 1] + 3 < v) v = d[i + 1] + 3;
+    if (y < h - 1) {
+      if (d[i + w] + 3 < v) v = d[i + w] + 3;
+      if (x < w - 1 && d[i + w + 1] + 4 < v) v = d[i + w + 1] + 4;
+      if (x > 0 && d[i + w - 1] + 4 < v) v = d[i + w - 1] + 4;
+    }
+    d[i] = v;
+  }
+  return d;
+}
+
+/**
+ * Heights that fit the neighbouring tiles: `data` as it is away from the fixed vertices, easing
+ * into `base` (the heights as pulled) towards them and equal to it on them. `dist` is from
+ * seamDistance with the same margin.
+ */
+export function fitSeams(data: Float32Array, base: Float32Array, dist: Uint8Array, margin: number): Float32Array {
+  const far = Math.min(84, Math.max(1, Math.round(margin))) * 3, lut = new Float32Array(far + 1), out = new Float32Array(data.length);
+  for (let v = 0; v <= far; v++) { const t = v / far; lut[v] = t * t * (3 - 2 * t); }
+  for (let i = 0; i < out.length; i++) { const k = lut[dist[i]]; out[i] = k >= 1 ? data[i] : base[i] + (data[i] - base[i]) * k; }
+  return out;
+}
+
+/** Vertices over which height changes ease out towards a neighbouring tile. */
+export const SEAM_MARGIN = 48;
+/** The largest side the app pulls. */
+export const MAX_SIDE = 8193;

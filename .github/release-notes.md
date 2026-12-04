@@ -1,4 +1,4 @@
-Heightmap Painter 0.4.1
+Heightmap Painter 0.4.2
 
 ## Downloads
 - **Windows:** `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer. Uses the WebView2 runtime that ships with Windows 10/11.
@@ -7,6 +7,9 @@ Heightmap Painter 0.4.1
 - **Unreal Engine 5.2 plugin:** `HeightmapPainterLink-plugin.zip` (source; unzip into your project's `Plugins` folder, replacing the old one, see [unreal/README.md](https://github.com/monkzoren/HeightmapPainter/blob/main/unreal/README.md))
 
 Builds are not code-signed yet: on Windows choose **More info → Run anyway** at the SmartScreen prompt; on macOS right-click → Open.
+
+## Fixed in 0.4.2
+- **Unreal plugin: build error** `'CalcComponentsBoundingBoxInLocalSpace': is not a member of 'AActor'`. The plugin now works out a biome actor's bounds itself. Replace the plugin with the one from this release.
 
 ## New in 0.4.1
 - **The node editor can be resized:** drag its bottom-right corner. It stays inside the window and remembers its size.

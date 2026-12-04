@@ -116,24 +116,50 @@ describe('shapes', () => {
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (f[y * W + x] > 0) expect(x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1).toBe(true);
   });
 
-  it('blends with Replace, Max and Min inside the shape only', () => {
-    for (const blend of ['normal', 'max', 'min'] as const) for (const amount of [80, -20]) {
+  it('blends with Replace, Max and Min inside the shape only, from the ground at its rim', () => {
+    for (const blend of ['normal', 'max', 'min'] as const) for (const amount of [30, -20]) {
       const t = terrain(), base = t.addLayer({ name: 'base', blend: 'normal' });
-      for (let i = 0; i < base.data.length; i++) base.data[i] = 0.3 + 0.2 * Math.sin(i / 37);
+      for (let i = 0; i < base.data.length; i++) base.data[i] = 0.4 + 0.1 * Math.sin((i % W) / 9) * Math.cos(Math.floor(i / W) / 7);
       const s = shape({ kind: 'ellipse', x: 500, y: 400, rx: 60, ry: 60, falloff: 80, mode: 'add', amount });
       t.addLayer({ name: 'hill', kind: 'shape', blend, shape: s });
       t.composite();
-      const f = shapeField(geoOf(s), { w: W, h: H, cell: t.cell, range: 100 }), d = amount / 100;
-      let step = 0;
+      // the ground at the rim: the median of the base on the circle where the falloff ends
+      const ring = Array.from({ length: 720 }, (_v, k) => at({ comp: base.data, cell: t.cell, w: W } as Terrain, 500 + 140 * Math.cos(k / 720 * 2 * Math.PI), 400 + 140 * Math.sin(k / 720 * 2 * Math.PI))).sort((a, b) => a - b);
+      const ground = (ring[359] + ring[360]) / 2;
+      const f = shapeField(geoOf(s), { w: W, h: H, cell: t.cell, range: 100 });
+      let step = 0, top = 0;
       for (let i = 0; i < f.length; i++) {
-        const b = base.data[i], full = blend === 'normal' ? d * f[i] : blend === 'max' ? Math.max(b, d * f[i]) : Math.min(b, d * f[i]);
+        const b = base.data[i];
         if (f[i] === 0) expect(t.comp[i]).toBe(b);              // outside the outer circle: untouched
-        else if (f[i] === 1) expect(t.comp[i]).toBeCloseTo(full, 6); // on the flat top: the blend as it always was
+        else if (f[i] === 1) {                                  // on the flat top: the blend, with the height counted from the rim
+          const d = t.comp[i] - (blend === 'normal' ? 0 : b);
+          if (blend === 'normal') top = d; else if (d !== 0) top = t.comp[i];
+          if (blend === 'max') expect(t.comp[i]).toBeGreaterThanOrEqual(b); else if (blend === 'min') expect(t.comp[i]).toBeLessThanOrEqual(b);
+        }
         if (i % W) step = Math.max(step, Math.abs((t.comp[i] - t.comp[i - 1]) - (b - base.data[i - 1])));
       }
       expect(step).toBeLessThan(0.1); // no cliff at the edge
-      expect(at(t, 500, 400)).toBeCloseTo(blend === 'normal' ? d : blend === 'max' ? Math.max(at({ comp: base.data, cell: t.cell, w: W } as Terrain, 500, 400), d) : Math.min(at({ comp: base.data, cell: t.cell, w: W } as Terrain, 500, 400), d), 6);
+      if (blend === 'normal' || (blend === 'max') === (amount > 0)) expect(Math.abs(top - (ground + amount / 100))).toBeLessThan(0.01);
     }
+  });
+
+  it('gives two overlapping pits on Min the depth of one, and follows the ground below', () => {
+    const t = terrain(), base = t.addLayer({ name: 'base', blend: 'normal' });
+    base.data.fill(0.5);
+    const pit = (x: number) => t.addLayer({ name: 'pit', kind: 'shape', blend: 'min', shape: shape({ kind: 'ellipse', x, y: 400, rx: 60, ry: 60, falloff: 40, mode: 'add', amount: -20 }) });
+    pit(450); pit(550);
+    t.composite();
+    expect(at(t, 500, 400)).toBeGreaterThan(0.29);  // where both are at full depth: 20 m, not 40
+    expect(at(t, 500, 400)).toBeLessThan(0.31);
+    expect(at(t, 100, 100)).toBe(0.5);
+    // sculpt the ground up under everything: a partial recomposite moves the whole of both pits
+    for (let i = 0; i < base.data.length; i++) base.data[i] = 0.7;
+    const r = t.composite({ x0: 0, y0: 0, x1: W - 1, y1: 3 });
+    expect(r.y1).toBeGreaterThan(80);
+    base.version++;
+    t.composite();
+    expect(at(t, 500, 400)).toBeGreaterThan(0.49);
+    expect(at(t, 500, 400)).toBeLessThan(0.51);
   });
 
   it('applies a process inside the shape only', () => {

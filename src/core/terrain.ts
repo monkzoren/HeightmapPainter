@@ -6,7 +6,9 @@
 // an effect back.
 
 import { Evaluator, Raster, type HeavyJob } from './graph';
-import { OPS, stackGraph } from './ops';
+import { OPS, stackGraph, type StackLayer } from './ops';
+import { rimPoints, shapeBounds, type ShapeGeo } from './shapes';
+import type { Graph } from './graph';
 import type { Biome, Shape } from './shapes';
 import { BELOW, type NodeGraph } from './nodegraph';
 
@@ -46,9 +48,9 @@ export interface Rect { x0: number; y0: number; x1: number; y1: number } // incl
 
 export const BLENDS: { id: Blend; label: string; tip: string }[] = [
   { id: 'add', label: 'Add', tip: 'Adds this layer to everything below (sculpting, erosion)' },
-  { id: 'normal', label: 'Replace', tip: 'Covers what is below, faded by opacity. A shape covers only its own area' },
-  { id: 'max', label: 'Max', tip: 'Keeps the higher of this layer and what is below. A shape does so only in its own area' },
-  { id: 'min', label: 'Min', tip: 'Keeps the lower of this layer and what is below. A shape does so only in its own area' },
+  { id: 'normal', label: 'Replace', tip: 'Covers what is below, faded by opacity. A shape covers only its own area, with its height measured from the ground at its rim' },
+  { id: 'max', label: 'Max', tip: 'Keeps the higher of this layer and what is below. A shape does so only in its own area, with its height measured from the ground at its rim' },
+  { id: 'min', label: 'Min', tip: 'Keeps the lower of this layer and what is below. A shape does so only in its own area, with its height measured from the ground at its rim (overlapping pits do not add up)' },
 ];
 
 let seq = 0;
@@ -131,16 +133,56 @@ export class Terrain {
   /**
    * Recomputes the composite. Without a rectangle: after layers were added, removed, reordered,
    * changed in blend, opacity or visibility, or had their heights replaced (bump `version` when
-   * heights change). With one: after heights changed inside it.
+   * heights change). With one: after heights changed inside it. Returns the rectangle it
+   * recomputed, which is larger than the one given when a shape above had to follow.
    */
-  composite(r?: Rect) {
-    const ev = this.sync(r), g = stackGraph(this.layers, this.cell, this.heightRange), { w, comp } = this;
+  composite(r?: Rect): Rect {
+    const ev = this.sync(r), grounds = new Map<string, { v: number; geo: ShapeGeo }>(), g = this.stack(this.layers, grounds), { w, comp } = this;
+    if (r) {
+      // a shape that stands on the ground at its rim moves as a whole when that ground changes
+      for (const [id, now] of grounds) {
+        const was = this.grounds.get(id), b = shapeBounds(now.geo, this.cell, this.w, this.h);
+        if (b && (!was || Math.abs(was.v - now.v) > 1e-7)) r = { x0: Math.min(r.x0, b.x0), y0: Math.min(r.y0, b.y0), x1: Math.max(r.x1, b.x1), y1: Math.max(r.y1, b.y1) };
+      }
+    }
+    this.grounds = grounds;
     if (!r) comp.set(ev.field(g));
     else {
       const win = { x0: r.x0, y0: r.y0, w: r.x1 - r.x0 + 1, h: r.y1 - r.y0 + 1 }, part = ev.field(g, g.out, win);
       for (let y = 0; y < win.h; y++) comp.set(part.subarray(y * win.w, (y + 1) * win.w), (y + r.y0) * w + r.x0);
     }
     this.pending = new Set(ev.wanted);
+    return r ?? this.full();
+  }
+
+  /** The ground each rim-standing shape stood on at the last composite. */
+  private grounds = new Map<string, { v: number; geo: ShapeGeo }>();
+
+  /**
+   * The graph of a stack of layers (call sync() first). A shape blended with Replace, Max or Min
+   * measures its height from the ground at its rim: the median of what is below it along its
+   * outer outline, read here. `grounds` collects those heights.
+   */
+  private stack(layers: StackLayer[], grounds?: Map<string, { v: number; geo: ShapeGeo }>): Graph {
+    const ev = this.ev!, { w, h, cell } = this;
+    return stackGraph(layers, cell, this.heightRange, (l, geo, below) => {
+      let v = 0;
+      if (below) {
+        const pts = rimPoints(geo), seen = new Set<number>(), vals: number[] = [];
+        for (let i = 0; i < pts.length; i += 2) {
+          // a rim that runs off the terrain counts with the ground at the terrain's edge
+          const x = Math.min(w - 1, Math.max(0, Math.round(pts[i] / cell))), y = Math.min(h - 1, Math.max(0, Math.round(pts[i + 1] / cell)));
+          if (seen.has(y * w + x)) continue;
+          seen.add(y * w + x);
+          vals.push(ev.field(below, below.out, { x0: x, y0: y, w: 1, h: 1 })[0]);
+        }
+        // the median: a neighbouring pit or hill that cuts into part of the rim does not pull the ground with it
+        vals.sort((a, b) => a - b);
+        v = vals.length % 2 ? vals[(vals.length - 1) / 2] : (vals[vals.length / 2 - 1] + vals[vals.length / 2]) / 2;
+      }
+      grounds?.set(l.id, { v, geo });
+      return v;
+    });
   }
 
   // ------------------------------------------------------------------ heavy operators, worked out elsewhere
@@ -166,7 +208,8 @@ export class Terrain {
   /** Composite of every visible layer *below* the given one (what a filter on that layer would see). */
   compositeBelow(layer: Layer): Float32Array {
     const i = this.layers.indexOf(layer);
-    return this.sync().field(stackGraph(this.layers.slice(0, i < 0 ? this.layers.length : i), this.cell, this.heightRange));
+    const ev = this.sync();
+    return ev.field(this.stack(this.layers.slice(0, i < 0 ? this.layers.length : i)));
   }
 
   /**
@@ -175,7 +218,7 @@ export class Terrain {
    */
   contribution(layer: Layer): Float32Array {
     const i = this.layers.indexOf(layer), below = this.compositeBelow(layer);
-    const withIt = this.sync().field(stackGraph([...this.layers.slice(0, i), { ...layer, visible: true }], this.cell, this.heightRange));
+    const ev = this.sync(), withIt = ev.field(this.stack([...this.layers.slice(0, i), { ...layer, visible: true }]));
     for (let k = 0; k < withIt.length; k++) withIt[k] -= below[k];
     return withIt;
   }
@@ -190,7 +233,7 @@ export class Terrain {
     if (i < 0 || !n || (n.op !== BELOW && !OPS[n.op])) return null;
     const ev = this.sync(), below = this.layers.slice(0, i);
     // the same graph the composite is made from, with this node as the layer's result: what is stored for one serves the other
-    const g = stackGraph(n.op === BELOW ? below : [...below, { ...layer, visible: true, opacity: 1, graph: { ...layer.graph!, out: nodeId } }], this.cell, this.heightRange);
+    const g = this.stack(n.op === BELOW ? below : [...below, { ...layer, visible: true, opacity: 1, graph: { ...layer.graph!, out: nodeId } }]);
     const defer = ev.defer;
     ev.defer = job => ev.forget(job.key);
     try { return ev.samples(g, n.op === BELOW ? g.out : `g:${layer.id}:${nodeId}`, cols, rows); } finally { ev.defer = defer; }

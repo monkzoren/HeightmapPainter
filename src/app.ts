@@ -113,7 +113,7 @@ export class App {
   isOpen(key: string, def = true) { return this.folds[key] ?? def; }
   /**
    * The card just worked in gets the room: in the Surface workspace, where the two cards compete
-   * for height, selecting a layer folds the Surface card and selecting a surface folds the layers.
+   * for height, selecting a layer folds the Surface card and selecting a surface folds the layers; a click on a card's title does the same.
    * Only on a click in the card itself, so nothing moves before the click. Can be turned off in the settings.
    */
   focusCard(card: 'layers' | 'inspector') {
@@ -1674,8 +1674,10 @@ export class App {
     side.addEventListener('click', e => {
       const h = (e.target as HTMLElement).closest('.fold-h') as HTMLElement | null;
       if (!h) return;
-      const key = `${this.ws}:${h.dataset.card}`;
-      this.setOpen(key, !this.isOpen(key));
+      const card = h.dataset.card as 'layers' | 'inspector', key = `${this.ws}:${card}`, open = !this.isOpen(key);
+      this.setOpen(key, open);
+      // where the cards take turns (focusCard), unfolding one folds the other, and folding one unfolds the other
+      this.focusCard(open ? card : card === 'layers' ? 'inspector' : 'layers');
       this.refreshPanels();
     });
     side.addEventListener('toggle', e => {

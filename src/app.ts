@@ -1,3 +1,4 @@
+import { openWorld, openNewWorld, isWorld, type WorldView } from './world/view';
 import { Terrain, type Layer, type Rect, isProcedural } from './core/terrain';
 import { History, layerSnapshot, type Entry } from './core/history';
 import { Stroke, applyRamp, DEFAULT_BRUSH, falloff, type BrushSettings, type SculptTool } from './core/brush';
@@ -125,6 +126,9 @@ export class App {
   private spaceDown = false;
   private lastPointer: { x: number; y: number } | null = null;
 
+  /** The large-world workspace, while one is open. */
+  world: WorldView | null = null;
+
   constructor(public p: Platform) {}
 
   get tool(): Tool { return this.ws === 'sculpt' ? this.sculptTool : this.surfTool; }
@@ -207,6 +211,11 @@ export class App {
   }
 
   async openProject(id: string) {
+    if (this.world?.doc.id === id) return;
+    // a large world has a workspace of its own (world/view.ts)
+    const raw = await this.p.loadProject(id).catch(() => null);
+    if (isWorld(raw)) { await this.flush(); await openWorld(this, raw); return; }
+    if (this.world) await this.world.close();
     if (this.t?.id === id) return;
     await this.flush();
     this.setBusy(true, 'Opening…');
@@ -1434,6 +1443,7 @@ export class App {
       m.innerHTML = `
         <button class="menu-item" data-act="new">${icon('mountain', 16)}<span>New terrain…</span><kbd>${MOD}+N</kbd></button>
         <button class="menu-item" data-act="import">${icon('import', 16)}<span>Open heightmap…</span><kbd>${MOD}+O</kbd></button>
+        <button class="menu-item" data-act="world">${icon('map', 16)}<span>New large world…</span></button>
         <div class="menu-sep"></div>
         <button class="menu-item" data-act="genlayer" ${this.t ? '' : 'disabled'}>${icon('plus', 16)}<span>Add generated layer…</span></button>
         <button class="menu-item" data-act="importlayer" ${this.t ? '' : 'disabled'}>${icon('image', 16)}<span>Import heightmap as layer…</span></button>`;
@@ -1444,6 +1454,7 @@ export class App {
         m.classList.remove('open');
         if (a.dataset.act === 'new') openNewTerrain(this);
         if (a.dataset.act === 'import') void openImport(this);
+        if (a.dataset.act === 'world') openNewWorld(this);
         if (a.dataset.act === 'genlayer') openNewTerrain(this, true);
         if (a.dataset.act === 'importlayer') void openImport(this, true);
       };

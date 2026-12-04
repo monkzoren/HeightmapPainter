@@ -1,7 +1,7 @@
 // Shapes: hills, plateaus, pits and ridges described by a few numbers instead of painted
 // heights. A shape layer stays editable for ever: move it, resize it, change its height.
 //
-// A shape is a footprint (ellipse, rectangle or line) with a falloff around it. Inside the
+// A shape is a footprint (ellipse, rectangle, line or a drawn outline) with a falloff around it. Inside the
 // footprint its strength is 1, beyond the falloff 0, and in between it follows a profile.
 // That strength either raises or lowers the terrain, or pulls it to a fixed height.
 
@@ -9,7 +9,7 @@ import type { Ctx } from './filters';
 import { fractal } from './noise';
 import type { Rect } from './terrain';
 
-export type Footprint = 'ellipse' | 'rect' | 'line';
+export type Footprint = 'ellipse' | 'rect' | 'line' | 'poly';
 export type Profile = 'smooth' | 'linear' | 'round' | 'sharp';
 
 /** Where a shape is and how it fades. Distances in metres from the terrain's top-left corner. */
@@ -19,6 +19,12 @@ export interface ShapeGeo {
   x: number; y: number;
   /** End of a line. */
   x2: number; y2: number;
+  /**
+   * Points as x, y, x, y, … For a line: the points it bends through between its start and end
+   * (absent or empty = straight). For a drawn outline ('poly'): the points its closed outline
+   * passes through, three or more; its x, y are then only where it was before it was drawn.
+   */
+  pts?: number[];
   /** Half size along its own axes. A line uses rx as its half width. */
   rx: number; ry: number;
   /** Rotation in degrees (ellipse, rectangle). */
@@ -128,7 +134,7 @@ export const SHAPE_PRESETS: { id: string; label: string; icon: string; tip: stri
   { id: 'hill', label: 'Hill', icon: 'ellipse', tip: 'A rounded hill', make: s => ({ kind: 'ellipse', rx: s * 0.02, ry: s * 0.02, falloff: s * 0.12, profile: 'smooth', mode: 'add', amount: s * 0.04, rough: 0.15 }) },
   { id: 'plateau', label: 'Plateau', icon: 'rect', tip: 'A flat-topped block with sloping sides', make: s => ({ kind: 'rect', rx: s * 0.1, ry: s * 0.07, falloff: s * 0.04, profile: 'round', mode: 'add', amount: s * 0.03, rough: 0.25 }) },
   { id: 'pit', label: 'Pit', icon: 'ellipse', tip: 'A hollow or crater floor', make: s => ({ kind: 'ellipse', rx: s * 0.05, ry: s * 0.05, falloff: s * 0.06, profile: 'round', mode: 'add', amount: -s * 0.025, rough: 0.1 }) },
-  { id: 'ridge', label: 'Ridge', icon: 'line', tip: 'A ridge between two points; a negative height makes a valley', make: s => ({ kind: 'line', rx: s * 0.01, falloff: s * 0.08, profile: 'sharp', mode: 'add', amount: s * 0.04, rough: 0.2 }) },
+  { id: 'ridge', label: 'Ridge', icon: 'line', tip: 'A ridge along a line you can bend or draw; a negative height makes a valley', make: s => ({ kind: 'line', rx: s * 0.01, falloff: s * 0.08, profile: 'sharp', mode: 'add', amount: s * 0.04, rough: 0.2 }) },
   { id: 'level', label: 'Levelled area', icon: 'rect', tip: 'Flattens the ground to one height: building sites, lake beds, roads', make: s => ({ kind: 'rect', rx: s * 0.08, ry: s * 0.06, falloff: s * 0.04, profile: 'smooth', mode: 'set', amount: 0, rough: 0 }) },
 ];
 
@@ -150,18 +156,115 @@ export function geoOf(s: Shape): ShapeGeo {
   return geo;
 }
 
-/** Furthest the shape reaches from its anchor points, in metres. */
-function extent(s: ShapeGeo): number {
-  const fade = s.falloff * (1 + Math.max(0, s.rough));
-  return (s.kind === 'line' ? Math.abs(s.rx) : Math.hypot(s.rx, s.ry)) + fade;
+/** The shape moved by (dx, dy) metres. */
+export function moveShape<T extends ShapeGeo>(s: T, dx: number, dy: number): T {
+  return { ...s, x: s.x + dx, y: s.y + dy, x2: s.x2 + dx, y2: s.y2 + dy, ...(s.pts ? { pts: s.pts.map((v, i) => v + (i % 2 ? dy : dx)) } : {}) };
+}
+
+/** Straight pieces a line's curve is cut into between two of its points. */
+export const SPAN_STEPS = 16;
+
+/**
+ * The path of a line as a row of points (x, y, x, y, …): its two ends if it is straight, else a
+ * smooth curve through its start, its bend points and its end, SPAN_STEPS pieces between each two.
+ * For a drawn outline: the closed curve through its points, ending where it starts (nothing if it
+ * has fewer than three points).
+ * The curve is a centripetal Catmull-Rom spline: it passes through every point and does not loop
+ * or overshoot where points lie close together.
+ */
+export function shapePath(s: ShapeGeo): number[] {
+  const closed = s.kind === 'poly';
+  const P = closed ? s.pts ?? [] : [s.x, s.y, ...(s.pts ?? []), s.x2, s.y2], n = P.length / 2;
+  if (n < 3) return closed ? [] : P;
+  const w = (i: number) => ((i % n) + n) % n;
+  const X = (i: number) => (closed ? P[2 * w(i)] : i < 0 ? 2 * P[0] - P[2] : i >= n ? 2 * P[2 * n - 2] - P[2 * n - 4] : P[2 * i]);
+  const Y = (i: number) => (closed ? P[2 * w(i) + 1] : i < 0 ? 2 * P[1] - P[3] : i >= n ? 2 * P[2 * n - 1] - P[2 * n - 3] : P[2 * i + 1]);
+  const knot = (i: number, j: number) => Math.max(1e-6, Math.sqrt(Math.hypot(X(j) - X(i), Y(j) - Y(i))));
+  const out = [P[0], P[1]];
+  for (let i = 0; i < (closed ? n : n - 1); i++) {
+    const t1 = knot(i - 1, i), t2 = t1 + knot(i, i + 1), t3 = t2 + knot(i + 1, i + 2);
+    const x0 = X(i - 1), y0 = Y(i - 1), x1 = X(i), y1 = Y(i), x2 = X(i + 1), y2 = Y(i + 1), x3 = X(i + 2), y3 = Y(i + 2);
+    for (let k = 1; k <= SPAN_STEPS; k++) {
+      if (k === SPAN_STEPS) { out.push(x2, y2); break; }
+      const t = t1 + ((t2 - t1) * k) / SPAN_STEPS;
+      const a1 = (t1 - t) / t1, a2 = (t2 - t) / (t2 - t1), a3 = (t3 - t) / (t3 - t2), b1 = (t2 - t) / t2, b2 = (t3 - t) / (t3 - t1);
+      const ax = a1 * x0 + (1 - a1) * x1, ay = a1 * y0 + (1 - a1) * y1;
+      const bx = a2 * x1 + (1 - a2) * x2, by = a2 * y1 + (1 - a2) * y2;
+      const cx = a3 * x2 + (1 - a3) * x3, cy = a3 * y2 + (1 - a3) * y3;
+      const dx = b1 * ax + (1 - b1) * bx, dy = b1 * ay + (1 - b1) * by, ex = b2 * bx + (1 - b2) * cx, ey = b2 * by + (1 - b2) * cy;
+      out.push(a2 * dx + (1 - a2) * ex, a2 * dy + (1 - a2) * ey);
+    }
+  }
+  return out;
+}
+
+/**
+ * The point of a path nearest to (px, py): its distance, and the piece it lies on. `only` limits
+ * the search to the first `count` pieces listed in it.
+ */
+export function pathNearest(path: ArrayLike<number>, px: number, py: number, only?: ArrayLike<number>, count = only ? only.length : path.length / 2 - 1): { d: number; seg: number } {
+  let best = Infinity, seg = 0;
+  for (let k = 0; k < count; k++) {
+    const i = only ? only[k] : k, ax = path[2 * i], ay = path[2 * i + 1], vx = path[2 * i + 2] - ax, vy = path[2 * i + 3] - ay, L2 = vx * vx + vy * vy;
+    const u = L2 > 0 ? Math.min(1, Math.max(0, ((px - ax) * vx + (py - ay) * vy) / L2)) : 0;
+    const dx = px - ax - vx * u, dy = py - ay - vy * u, d2 = dx * dx + dy * dy;
+    if (d2 < best) { best = d2; seg = i; }
+  }
+  return { d: Math.sqrt(best), seg };
+}
+
+/** Whether (px, py) lies inside a closed path (one that ends where it starts). */
+export function insidePath(path: ArrayLike<number>, px: number, py: number): boolean {
+  let in_ = false;
+  for (let i = 0; i + 3 < path.length; i += 2) {
+    const ay = path[i + 1], by = path[i + 3];
+    if ((ay <= py) !== (by <= py) && path[i] + ((py - ay) / (by - ay)) * (path[i + 2] - path[i]) < px) in_ = !in_;
+  }
+  return in_;
+}
+
+/** The middle of the area inside a closed path. */
+export function pathCentre(path: ArrayLike<number>): [number, number] {
+  let a = 0, cx = 0, cy = 0, sx = 0, sy = 0;
+  const n = path.length / 2 - 1;
+  for (let i = 0; i < n; i++) {
+    const k = path[2 * i] * path[2 * i + 3] - path[2 * i + 2] * path[2 * i + 1];
+    a += k; cx += (path[2 * i] + path[2 * i + 2]) * k; cy += (path[2 * i + 1] + path[2 * i + 3]) * k;
+    sx += path[2 * i]; sy += path[2 * i + 1];
+  }
+  return Math.abs(a) > 1e-9 ? [cx / (3 * a), cy / (3 * a)] : n > 0 ? [sx / n, sy / n] : [0, 0];
+}
+
+/** The point half way along a path, and the direction the path runs there (a unit vector). */
+export function pathMid(path: ArrayLike<number>): { x: number; y: number; tx: number; ty: number } {
+  const n = path.length / 2 - 1;
+  let total = 0;
+  for (let i = 0; i < n; i++) total += Math.hypot(path[2 * i + 2] - path[2 * i], path[2 * i + 3] - path[2 * i + 1]);
+  let run = 0;
+  for (let i = 0; i < n; i++) {
+    const vx = path[2 * i + 2] - path[2 * i], vy = path[2 * i + 3] - path[2 * i + 1], L = Math.hypot(vx, vy);
+    if (L > 0 && (run + L >= total / 2 || i === n - 1)) {
+      const u = Math.min(1, (total / 2 - run) / L);
+      return { x: path[2 * i] + vx * u, y: path[2 * i + 1] + vy * u, tx: vx / L, ty: vy / L };
+    }
+    run += L;
+  }
+  return { x: path[0], y: path[1], tx: 1, ty: 0 };
 }
 
 /** Texels the shape can change, on a field `w` × `h` texels of `cell` metres (inclusive), or null if it lies outside. */
 export function shapeBounds(s: ShapeGeo, cell: number, w: number, h: number): Rect | null {
-  const e = extent(s);
-  const xs = s.kind === 'line' ? [s.x, s.x2] : [s.x], ys = s.kind === 'line' ? [s.y, s.y2] : [s.y];
-  const x0 = Math.max(0, Math.floor((Math.min(...xs) - e) / cell)), x1 = Math.min(w - 1, Math.ceil((Math.max(...xs) + e) / cell));
-  const y0 = Math.max(0, Math.floor((Math.min(...ys) - e) / cell)), y1 = Math.min(h - 1, Math.ceil((Math.max(...ys) + e) / cell));
+  const fade = s.falloff * (1 + Math.max(0, s.rough));
+  const e = (s.kind === 'poly' ? 0 : s.kind === 'line' ? Math.abs(s.rx) : Math.hypot(s.rx, s.ry)) + fade;
+  let xa = s.x, xb = s.x, ya = s.y, yb = s.y;
+  if (s.kind === 'line' || s.kind === 'poly') {
+    const p = shapePath(s);
+    if (!p.length) return null;
+    xa = xb = p[0]; ya = yb = p[1];
+    for (let i = 0; i < p.length; i += 2) { xa = Math.min(xa, p[i]); xb = Math.max(xb, p[i]); ya = Math.min(ya, p[i + 1]); yb = Math.max(yb, p[i + 1]); }
+  }
+  const x0 = Math.max(0, Math.floor((xa - e) / cell)), x1 = Math.min(w - 1, Math.ceil((xb + e) / cell));
+  const y0 = Math.max(0, Math.floor((ya - e) / cell)), y1 = Math.min(h - 1, Math.ceil((yb + e) / cell));
   return x1 < x0 || y1 < y0 ? null : { x0, y0, x1, y1 };
 }
 
@@ -178,10 +281,10 @@ const PROFILE_FN: Record<Profile, (s: number) => number> = {
  */
 export function fadeAt(s: ShapeGeo, px: number, py: number): number {
   const F = Math.max(1e-6, s.falloff);
-  if (s.kind === 'line') {
-    const vx = s.x2 - s.x, vy = s.y2 - s.y, L2 = vx * vx + vy * vy;
-    const u = L2 > 0 ? Math.min(1, Math.max(0, ((px - s.x) * vx + (py - s.y) * vy) / L2)) : 0;
-    return (Math.hypot(px - s.x - vx * u, py - s.y - vy * u) - Math.abs(s.rx)) / F;
+  if (s.kind === 'line') return (pathNearest(shapePath(s), px, py).d - Math.abs(s.rx)) / F;
+  if (s.kind === 'poly') {
+    const p = shapePath(s), d = pathNearest(p, px, py).d;
+    return (insidePath(p, px, py) ? -d : d) / F;
   }
   const a = (s.rot * Math.PI) / 180, c = Math.cos(a), sn = Math.sin(a);
   const dx = px - s.x, dy = py - s.y, u = dx * c + dy * sn, v = -dx * sn + dy * c;
@@ -212,13 +315,77 @@ export function shapeField(s: ShapeGeo, c: Ctx): Float32Array {
   if (x1 < x0 || y1 < y0) return out;
   const prof = PROFILE_FN[s.profile] ?? PROFILE_FN.smooth, rough = Math.max(0, s.rough), rs = Math.max(cell, s.roughScale);
   const o = { octaves: 4, lacunarity: 2.03, gain: 0.5, seed: s.seed, kind: 'fbm' as const };
+  const put = (x: number, y: number, px: number, py: number, t: number) => {
+    if (t >= 1 + rough) return;
+    if (rough > 0) t += (fractal(px / rs, py / rs, o) - 0.5) * 2 * rough;
+    if (t < 1) out[y * c.w + x] = t <= 0 ? 1 : prof(1 - t);
+  };
+  if (s.kind === 'line' || s.kind === 'poly') {
+    // a curve is many straight pieces: work in tiles, each looking only at the pieces that can reach it
+    const closed = s.kind === 'poly', path = shapePath(s), segs = path.length / 2 - 1;
+    if (segs < 1) return out;
+    const near = new Int32Array(segs);
+    const F = Math.max(1e-6, s.falloff), r = closed ? 0 : Math.abs(s.rx), T = 16, reach = r + F * (1 + rough) + Math.SQRT1_2 * T * cell;
+    // an outline: where it crosses each row of texels, so a texel knows whether it is inside by counting crossings to its left
+    const rows: number[][] = [];
+    if (closed) for (let y = y0; y <= y1; y++) {
+      const py = (y + oy) * cell, xs: number[] = [];
+      for (let i = 0; i < segs; i++) {
+        const ay = path[2 * i + 1], by = path[2 * i + 3];
+        if ((ay <= py) !== (by <= py)) xs.push(path[2 * i] + ((py - ay) / (by - ay)) * (path[2 * i + 2] - path[2 * i]));
+      }
+      rows.push(xs);
+    }
+    const inside = (y: number, px: number) => { const xs = rows[y - y0]; let k = 0; for (let i = 0; i < xs.length; i++) if (xs[i] < px) k++; return (k & 1) === 1; };
+    for (let ty = y0; ty <= y1; ty += T) for (let tx = x0; tx <= x1; tx += T) {
+      const mx = (tx + ox + T / 2) * cell, my = (ty + oy + T / 2) * cell;
+      let n = 0;
+      for (let i = 0; i < segs; i++) {
+        const ax = path[2 * i], ay = path[2 * i + 1], vx = path[2 * i + 2] - ax, vy = path[2 * i + 3] - ay, L2 = vx * vx + vy * vy;
+        const u = L2 > 0 ? Math.min(1, Math.max(0, ((mx - ax) * vx + (my - ay) * vy) / L2)) : 0;
+        if (Math.hypot(mx - ax - vx * u, my - ay - vy * u) <= reach) near[n++] = i;
+      }
+      const ye = Math.min(y1, ty + T - 1), xe = Math.min(x1, tx + T - 1);
+      if (!n) {
+        // far from the outline: deep inside it, or outside
+        if (closed) for (let y = ty; y <= ye; y++) for (let x = tx; x <= xe; x++) if (inside(y, (x + ox) * cell)) out[y * c.w + x] = 1;
+        continue;
+      }
+      for (let y = ty; y <= ye; y++) for (let x = tx; x <= xe; x++) {
+        const px = (x + ox) * cell, py = (y + oy) * cell, d = pathNearest(path, px, py, near, n).d;
+        put(x, y, px, py, (closed ? (inside(y, px) ? -d : d) : d - r) / F);
+      }
+    }
+    return out;
+  }
   for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
     const px = (x + ox) * cell, py = (y + oy) * cell;
-    let t = fadeAt(s, px, py);
-    if (t >= 1 + rough) continue;
-    if (rough > 0) t += (fractal(px / rs, py / rs, o) - 0.5) * 2 * rough;
-    if (t >= 1) continue;
-    out[y * c.w + x] = t <= 0 ? 1 : prof(1 - t);
+    put(x, y, px, py, fadeAt(s, px, py));
   }
   return out;
+}
+
+/**
+ * A drawn stroke (x, y, x, y, …) reduced to the few points a line needs to follow it: no point of
+ * the stroke ends up further than `tol` metres from the straight run between the points kept, and
+ * at most `max` points are kept.
+ */
+export function simplifyStroke(raw: ArrayLike<number>, tol: number, max = 24): number[] {
+  const n = raw.length / 2;
+  if (n < 3) return Array.from(raw);
+  for (;; tol *= 1.5) {
+    const keep = new Uint8Array(n), todo: [number, number][] = [[0, n - 1]];
+    keep[0] = keep[n - 1] = 1;
+    let kept = 2;
+    while (todo.length) {
+      const [a, b] = todo.pop()!, ends = [raw[2 * a], raw[2 * a + 1], raw[2 * b], raw[2 * b + 1]];
+      let far = -1, fd = tol;
+      for (let i = a + 1; i < b; i++) { const d = pathNearest(ends, raw[2 * i], raw[2 * i + 1]).d; if (d > fd) { fd = d; far = i; } }
+      if (far >= 0) { keep[far] = 1; kept++; todo.push([a, far], [far, b]); }
+    }
+    if (kept > max) continue;
+    const out: number[] = [];
+    for (let i = 0; i < n; i++) if (keep[i]) out.push(raw[2 * i], raw[2 * i + 1]);
+    return out;
+  }
 }

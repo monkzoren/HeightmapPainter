@@ -96,7 +96,7 @@ export function openUnreal(app: App) {
         <button class="pill-btn" data-act="unload" ${busy || !rows.some(r => ticked.has(r.package) && r.loaded && !r.fixed) || !L.canLoadTiles ? 'disabled' : ''} title="Unload the ticked tiles in Unreal. Tiles with unsaved changes stay loaded.">Unload</button>
         <span class="muted small">${!ticked.size ? 'Tick the tiles to work on.' : toLoad ? (L.canLoadTiles ? `Pulling loads ${plural(toLoad, 'tile')} in Unreal first.` : 'Load the ticked tiles in Unreal first.') : rect ? `One terrain of ${rect.w} × ${rect.h}.` : 'The ticked tiles have no landscape.'}</span>
       </div>
-      ${L.canLoadTiles ? '' : '<p class="note">This plugin build cannot load tiles itself. Load them in Unreal\'s World Composition window, then press Refresh.</p>'}`;
+      ${L.canLoadTiles ? '' : '<p class="note">The Unreal plugin in this project is 0.5.0, which often cannot load tiles. Replace it with the plugin from the latest release, or load the tiles in Unreal\'s World Composition window and press Refresh.</p>'}`;
   };
 
   // ---------------------------------------------------------------- Read tab

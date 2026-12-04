@@ -341,6 +341,19 @@ namespace HeightmapPainterLink
 		return Level && World->ContainsLevel(Level) ? Level : nullptr;
 	}
 
+	template <typename LevelsType>
+	static void RefreshLevels(UWorld* World, void (UWorld::*Refresh)(const LevelsType&), const TArray<ULevelStreaming*>& Levels)
+	{
+		// The container UWorld::RefreshStreamingLevels takes differs between engine versions
+		// (TArray<ULevelStreaming*> in stock UE5, FStreamingLevels in some branches), so it is deduced.
+		LevelsType ToRefresh;
+		for (ULevelStreaming* Level : Levels)
+		{
+			ToRefresh.Add(Level);
+		}
+		(World->*Refresh)(ToRefresh);
+	}
+
 	/**
 	 * Loads or unloads World Composition tiles, with public engine calls only: a transient streaming
 	 * level per tile, as the World Composition window makes them. The world places a tile at its
@@ -369,7 +382,7 @@ namespace HeightmapPainterLink
 			}
 			if (Added.Num() > 0)
 			{
-				World->RefreshStreamingLevels(Added); // blocks until they are loaded
+				RefreshLevels(World, &UWorld::RefreshStreamingLevels, Added); // blocks until they are loaded
 				for (ULevelStreaming* Streaming : Added)
 				{
 					if (ULevel* Level = Streaming->GetLoadedLevel())

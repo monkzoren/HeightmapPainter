@@ -5,7 +5,7 @@ import { Terrain, type Blend } from '../src/core/terrain';
 import * as F from '../src/core/filters';
 import { mulberry } from '../src/core/noise';
 import { geoOf, newShape, shapeField } from '../src/core/shapes';
-import { connect, liveNodes, nodeId, removeNode, starterGraph, wouldLoop } from '../src/core/nodegraph';
+import { cloneNodes, connect, consumers, dissolveNode, insertOnWire, isolate, liveNodes, nodeId, removeNode, removeNodes, starterGraph, tidy, wouldLoop, type UNode } from '../src/core/nodegraph';
 
 const W = 150, H = 110; // not a multiple of the tile size, so edge tiles are partial
 const D: Domain = { w: W, h: H, cell: 2, range: 100 };
@@ -391,3 +391,63 @@ describe('heavy operators handed over', () => {
   });
 });
 
+
+describe('node graph editing', () => {
+  const mk = (id: string, op: string, ...inputs: (string | null)[]): UNode => ({ id, op, params: {}, in: inputs, x: 0, y: 0 });
+  // below -> terrace -> smooth -> mix(below, smooth, slope(below))
+  const g = () => ({ out: 'mix', nodes: [mk('below', 'below'), mk('terrace', 'terrace', 'below'), mk('smooth', 'smooth', 'terrace'), mk('slope', 'slopemask', 'below'), mk('mix', 'mix', 'below', 'smooth', 'slope')] });
+
+  it('removes several nodes at once and unhooks what they fed', () => {
+    const r = removeNodes(g(), ['smooth', 'slope']);
+    expect(r.nodes.map(n => n.id)).toEqual(['below', 'terrace', 'mix']);
+    expect(r.nodes.find(n => n.id === 'mix')!.in).toEqual(['below', null, null]);
+    expect(r.out).toBe('mix');
+    expect(removeNodes(g(), ['mix']).out).toBeNull();
+  });
+
+  it('lists what a node feeds, and isolates a selection', () => {
+    expect(consumers(g(), 'below')).toEqual([{ id: 'terrace', port: 0 }, { id: 'slope', port: 0 }, { id: 'mix', port: 0 }]);
+    const r = isolate(g(), ['terrace', 'smooth']);
+    expect(r.nodes.find(n => n.id === 'terrace')!.in).toEqual([null]); // from outside: gone
+    expect(r.nodes.find(n => n.id === 'smooth')!.in).toEqual(['terrace']); // inside: kept
+    expect(r.nodes.find(n => n.id === 'mix')!.in).toEqual(['below', null, 'slope']);
+  });
+
+  it('copies nodes with the wires between them', () => {
+    const src = g().nodes.filter(n => n.id === 'terrace' || n.id === 'smooth');
+    src[0].params = { steps: 4, nested: { a: 1 } };
+    const [t2, s2] = cloneNodes(src, 30, 40);
+    expect(t2.id).not.toBe('terrace');
+    expect(s2.in).toEqual([t2.id]); // rewired to the copy
+    expect(t2.in).toEqual(['below']); // still fed from outside
+    expect([t2.x, t2.y]).toEqual([30, 40]);
+    t2.params.nested.a = 2;
+    expect(src[0].params.nested.a).toBe(1); // settings are not shared
+    // pasted into another graph: wires to nodes that are not there are dropped
+    expect(cloneNodes(src, 0, 0, () => false)[0].in).toEqual([null]);
+  });
+
+  it('puts a node on a wire, and takes one out again', () => {
+    const a = insertOnWire(g(), mk('inv', 'invert', null), 'mix', 1);
+    expect(a.nodes.find(n => n.id === 'inv')!.in).toEqual(['smooth']);
+    expect(a.nodes.find(n => n.id === 'mix')!.in).toEqual(['below', 'inv', 'slope']);
+    const b = dissolveNode(a, 'inv');
+    expect(b.nodes.find(n => n.id === 'mix')!.in).toEqual(['below', 'smooth', 'slope']);
+    expect(b.nodes.some(n => n.id === 'inv')).toBe(false);
+    // dissolving the result hands the result to what fed it
+    expect(dissolveNode({ ...g(), out: 'smooth' }, 'smooth').out).toBe('terrace');
+  });
+
+  it('tidies into columns in evaluation order without overlaps', () => {
+    const before = g();
+    before.nodes.forEach((n, k) => { n.x = 500 - k * 37; n.y = 80 + (k % 2) * 300; });
+    const r = tidy(before, () => ({ w: 190, h: 100 }));
+    const at = (id: string) => r.nodes.find(n => n.id === id)!;
+    for (const n of r.nodes) for (const v of n.in) if (v) expect(at(v).x + 190).toBeLessThanOrEqual(n.x); // inputs are to the left
+    expect(at('terrace').x).toBe(at('slope').x);
+    expect(Math.abs(at('terrace').y - at('slope').y)).toBeGreaterThanOrEqual(100);
+    expect(Math.min(...r.nodes.map(n => n.x))).toBe(Math.min(...before.nodes.map(n => n.x)));
+    expect(r.out).toBe('mix');
+    expect(r.nodes.map(n => n.in)).toEqual(before.nodes.map(n => n.in)); // only positions change
+  });
+});

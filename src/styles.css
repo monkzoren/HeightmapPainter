@@ -855,6 +855,8 @@ details.ue-help summary { font-weight: 500; padding: 4px 0; }
 .ne-row input[type=range] { width: 100%; min-width: 0; }
 .ne-row output { text-align: right; font-variant-numeric: tabular-nums; color: var(--text); font-size: 11px; white-space: nowrap; }
 .ne-node p { margin: 4px 10px; }
+.ne-thumb { display: block; height: 112px; max-width: calc(100% - 16px); margin: 6px auto 2px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); }
+.ne-preview { display: block; width: 100%; max-height: 212px; object-fit: contain; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); flex: none; }
 
 .ne-status { display: flex; align-items: center; gap: 12px; height: 24px; padding: 0 22px 0 12px; border-top: 1px solid var(--line); font-size: 11px; color: var(--text-3); flex: none; white-space: nowrap; overflow: hidden; }
 .ne-hint { overflow: hidden; text-overflow: ellipsis; }

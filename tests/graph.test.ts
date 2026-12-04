@@ -392,6 +392,51 @@ describe('heavy operators handed over', () => {
 });
 
 
+describe('node previews', () => {
+  it('samples a node at evenly spaced texels, from the same tiles as the field', () => {
+    const { ev } = setup();
+    const g = graph('n', src, node('n', 'smooth', { radius: 2, keepDetail: 0 }, 'src'));
+    const whole = ev.field(g), s = ev.samples(g, 'n', 12, 9);
+    expect(s.length).toBe(108);
+    for (let j = 0; j < 9; j++) for (let i = 0; i < 12; i++)
+      expect(s[j * 12 + i]).toBe(whole[Math.floor(((j + 0.5) * H) / 9) * W + Math.floor(((i + 0.5) * W) / 12)]);
+    const runs = { ...ev.stats.runs };
+    ev.samples(g, 'n', 12, 9);
+    expect(ev.stats.runs).toEqual(runs); // everything was stored: nothing ran again
+  });
+
+  it('shows any node of a graph layer, used or not, without starting heavy work', () => {
+    const t = new Terrain(W, H);
+    t.addLayer({ name: 'base', data: noiseField(3) });
+    const g = starterGraph(), [below, terrace, slope] = g.nodes.map(n => n.id);
+    const spare = nodeId(), ero = nodeId();
+    g.nodes.push({ id: spare, op: 'invert', params: {}, in: [terrace], x: 0, y: 0 }, { id: ero, op: 'thermal', params: OPS.thermal.defaults, in: [below], x: 0, y: 0 });
+    const l = t.addLayer({ name: 'nodes', kind: 'graph', blend: 'normal', graph: g });
+    const jobs: any[] = [];
+    t.onHeavy = j => jobs.push(j);
+    t.composite();
+    const pick = (a: Float32Array) => { const o = new Float32Array(30); for (let j = 0; j < 5; j++) for (let i = 0; i < 6; i++) o[j * 6 + i] = a[Math.floor(((j + 0.5) * H) / 5) * W + Math.floor(((i + 0.5) * W) / 6)]; return o; };
+    const base = t.layers[0].data, ctx2: F.Ctx = { w: W, h: H, cell: t.cell, range: t.heightRange };
+    expect(maxDiff(t.nodeSamples(l, below, 6, 5)!, pick(base))).toBe(0);
+    expect(maxDiff(t.nodeSamples(l, terrace, 6, 5)!, pick(runWhole('terrace', [base], ctx2, g.nodes[1].params)))).toBeLessThan(1e-5);
+    const sl = t.nodeSamples(l, slope, 6, 5)!;
+    expect(sl.every(v => v >= 0 && v <= 1)).toBe(true);
+    // a node the result does not use
+    expect(maxDiff(t.nodeSamples(l, spare, 6, 5)!, pick(runWhole('invert', [runWhole('terrace', [base], ctx2, g.nodes[1].params)], ctx2, {})))).toBeLessThan(1e-5);
+    // an erosion node nobody uses: its input for now, and no job
+    expect(maxDiff(t.nodeSamples(l, ero, 6, 5)!, pick(base))).toBe(0);
+    expect(jobs.length).toBe(0);
+    expect(t.nodeSamples(l, 'nope', 6, 5)).toBeNull();
+    // once it is the result, the composite still hands the work over
+    l.graph = { ...g, out: ero }; l.version++;
+    t.composite();
+    expect(jobs.length).toBe(1);
+    t.nodeSamples(l, ero, 6, 5);
+    t.composite();
+    expect(jobs.length).toBe(1);
+  });
+});
+
 describe('node graph editing', () => {
   const mk = (id: string, op: string, ...inputs: (string | null)[]): UNode => ({ id, op, params: {}, in: inputs, x: 0, y: 0 });
   // below -> terrace -> smooth -> mix(below, smooth, slope(below))

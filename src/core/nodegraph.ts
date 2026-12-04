@@ -145,10 +145,10 @@ export function starterGraph(): NodeGraph {
   return {
     out: mix,
     nodes: [
-      { id: below, op: BELOW, params: {}, in: [], x: 20, y: 90 },
+      { id: below, op: BELOW, params: {}, in: [], x: 20, y: 150 },
       { id: terrace, op: 'terrace', params: { steps: 12, sharpness: 0.7, offset: 0 }, in: [below], x: 250, y: 20 },
-      { id: slope, op: 'slopemask', params: { lo: 8, hi: 25 }, in: [below], x: 250, y: 190 },
-      { id: mix, op: 'mix', params: { opacity: 1 }, in: [below, terrace, slope], x: 500, y: 90 },
+      { id: slope, op: 'slopemask', params: { lo: 8, hi: 25 }, in: [below], x: 250, y: 290 },
+      { id: mix, op: 'mix', params: { opacity: 1 }, in: [below, terrace, slope], x: 500, y: 130 },
     ],
   };
 }

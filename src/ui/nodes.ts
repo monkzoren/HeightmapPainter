@@ -92,7 +92,7 @@ let A: App; // set when the editor opens
 const views = new Map<string, View>();
 /** Copied nodes: they can be pasted into any graph. */
 let clip: UNode[] = [];
-let ui = { lib: true, insp: true, map: true };
+let ui = { lib: true, insp: true, map: true, thumbs: true };
 /** The pointer over the canvas: where pasted and searched-for nodes go. */
 let last: { world: Pt; x: number; y: number } | null = null;
 let space = false;
@@ -120,7 +120,7 @@ export function editShapeNode(app: App, layer: Layer, id: string, geo: ShapeGeo)
 }
 export function closeNodeEditor() {
   closeMenus();
-  open = null;
+  open = null; thumbQueue = []; thumbs.clear();
   const el = document.getElementById('node-editor');
   if (el) { el.classList.remove('show'); el.innerHTML = ''; }
 }
@@ -149,6 +149,7 @@ export function syncNodeEditor(app: App) {
   const l = open.layer;
   if (!app.t || !app.t.layers.includes(l) || !l.graph) { closeNodeEditor(); return; }
   if (open.shown !== l.graph) render();
+  scheduleThumbs(); // the terrain below, a setting or a finished erosion may have changed what the nodes make
 }
 
 // ------------------------------------------------------------------ drawing
@@ -167,7 +168,7 @@ function shell(): string {
       ${tb('zoomout', 'minus', 'Zoom out')}<button class="ne-zoom" data-act="zoom100" title="Zoom to 100%">100%</button>${tb('zoomin', 'plus', 'Zoom in')}
       ${tb('fit', 'frame', 'Frame the selection, or everything (F)')}
       <i class="ne-div"></i>
-      ${tb('lib', 'panelLeft', 'Show or hide the node library')}${tb('map', 'map', 'Show or hide the overview map')}${tb('insp', 'panelRight', 'Show or hide the settings panel')}
+      ${tb('thumbs', 'image', 'Show or hide a preview of its result in every node')}${tb('lib', 'panelLeft', 'Show or hide the node library')}${tb('map', 'map', 'Show or hide the overview map')}${tb('insp', 'panelRight', 'Show or hide the settings panel')}
       <i class="ne-div"></i>
       ${tb('max', 'max', 'Fill the window (double-click the title bar)')}${tb('close', 'close', 'Close')}</header>
     <div class="ne-main">
@@ -216,6 +217,7 @@ function render() {
   drawWires();
   renderInspector();
   chrome();
+  blitThumbs();
   if (!st.fitted && q('.ne-view').clientWidth > 50) { st.fitted = true; fit(); } else applyView();
   if (had && !el.contains(document.activeElement)) ((key && el.querySelector<HTMLElement>(key)) || el).focus({ preventScroll: true });
 }
@@ -242,7 +244,75 @@ function nodeHtml(n: UNode, g: NodeGraph, live: boolean, on: boolean, t: Terrain
     ${(d.selects ?? []).map(s => `<label class="ne-row"><span>${s.label}</span><select data-nk="${s.k}">${s.options.map(([v, l]) => `<option value="${v}" ${String(n.params[s.k]) === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`).join('')}
     ${slidersOf(d, t).map(s => { const v = Number(n.params[s.k] ?? d.defaults[s.k]); return `<label class="ne-row" title="${s.label}"><span>${s.label}</span><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${v}" data-nk="${s.k}"><output data-ok="${s.k}">${(s.fmt ?? String)(v)}</output></label>`; }).join('')}
     ${d.note ? `<p class="muted small">${d.note}</p>` : ''}
+    ${ui.thumbs && t ? thumbHtml(n.id, t, 'ne-thumb') : ''}
   </div>`;
+}
+
+// ------------------------------------------------------------------ previews
+/** Longest side of a preview, in samples. */
+const TH = 128;
+const thumbSize = (t: Terrain): [number, number] => (t.w >= t.h ? [TH, Math.max(8, Math.round((TH * t.h) / t.w))] : [Math.max(8, Math.round((TH * t.w) / t.h)), TH]);
+const thumbHtml = (id: string, t: Terrain, cls: string) => { const [c, r] = thumbSize(t); return `<canvas class="${cls}" data-th="${esc(id)}" width="${c}" height="${r}" style="aspect-ratio:${c}/${r}"></canvas>`; };
+/** The last picture of each node: shown at once when the editor is redrawn. */
+const thumbs = new Map<string, HTMLCanvasElement>();
+let thumbTimer = 0, thumbAt = 0, thumbQueue: string[] = [];
+
+/** A node's result as a picture: masks as plain grey from 0 to 1, heights lit from the top left over their own range. */
+function paintThumb(id: string, s: Float32Array, cols: number, rows: number, mask: boolean) {
+  let cv = thumbs.get(id);
+  if (!cv || cv.width !== cols || cv.height !== rows) { cv = document.createElement('canvas'); cv.width = cols; cv.height = rows; thumbs.set(id, cv); }
+  const ctx = cv.getContext('2d')!, img = ctx.createImageData(cols, rows), px = img.data;
+  let mn = Infinity, mx = -Infinity;
+  for (const v of s) { if (v < mn) mn = v; if (v > mx) mx = v; }
+  const span = mx - mn, flat = !(span > 1e-6), k = flat ? 0 : (cols / 20) / span;
+  for (let j = 0, o = 0; j < rows; j++) for (let i = 0; i < cols; i++, o += 4) {
+    const v = s[j * cols + i];
+    let g: number;
+    if (mask || flat) g = clamp(v, 0, 1);
+    else {
+      const dx = (s[j * cols + Math.min(cols - 1, i + 1)] - s[j * cols + Math.max(0, i - 1)]) * k, dy = (s[Math.min(rows - 1, j + 1) * cols + i] - s[Math.max(0, j - 1) * cols + i]) * k;
+      const lit = clamp((0.5 * dx + 0.6 * dy + 0.62) / Math.sqrt(dx * dx + dy * dy + 1), 0, 1);
+      g = (0.2 + 0.8 * lit) * (0.5 + 0.5 * (v - mn) / span);
+    }
+    px[o] = px[o + 1] = px[o + 2] = Math.round(g * 255); px[o + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+/** Copies the stored pictures into the canvases on screen (all of them, or one node's). */
+function blitThumbs(only?: string) {
+  root().querySelectorAll<HTMLCanvasElement>(only ? `canvas[data-th="${CSS.escape(only)}"]` : 'canvas[data-th]').forEach(c => {
+    const src = thumbs.get(c.dataset.th!);
+    if (src && src.width === c.width && src.height === c.height) c.getContext('2d')!.drawImage(src, 0, 0);
+  });
+}
+/** Redraws every preview soon: a few times a second while a slider moves, and never for long at a time. */
+function scheduleThumbs() {
+  if (!open || (!ui.thumbs && !ui.insp)) return;
+  thumbQueue = []; // what is being drawn is out of date: start over
+  if (thumbTimer) return;
+  thumbTimer = window.setTimeout(() => {
+    thumbTimer = 0; thumbAt = performance.now();
+    if (!open) return;
+    // the selected node first, then the ones the result is made from
+    const g = graph(), live = liveNodes(g), rank = (n: UNode) => (open!.sel.has(n.id) ? 0 : live.has(n.id) ? 1 : 2);
+    thumbQueue = (ui.thumbs ? g.nodes : g.nodes.filter(n => open!.sel.has(n.id))).slice().sort((a, b) => rank(a) - rank(b)).map(n => n.id);
+    for (const id of thumbs.keys()) if (!g.nodes.some(n => n.id === id)) thumbs.delete(id);
+    drawThumbs();
+  }, Math.max(0, 120 - (performance.now() - thumbAt)));
+}
+function drawThumbs() {
+  const t = A.t, start = performance.now();
+  if (!open || !t || !t.layers.includes(open.layer)) { thumbQueue = []; return; }
+  const [cols, rows] = thumbSize(t);
+  while (thumbQueue.length) {
+    const id = thumbQueue.shift()!, n = nodeOf(id);
+    try {
+      const s = n ? t.nodeSamples(open.layer, id, cols, rows) : null;
+      if (s) { paintThumb(id, s, cols, rows, NODE_DEFS[n!.op]?.group === 'Masks'); blitThumbs(id); }
+    } catch (e) { console.error(e); }
+    // a node nothing has worked out yet can take a while: let the page breathe before the next
+    if (thumbQueue.length && performance.now() - start > 12) { window.setTimeout(() => { if (thumbQueue.length) drawThumbs(); }, 0); return; }
+  }
 }
 
 /** The right panel: the selected node's settings, or what the graph is doing. */
@@ -278,10 +348,11 @@ function renderInspector() {
     return;
   }
   el.dataset.n = n.id;
-  const d = NODE_DEFS[n.op], result = g.out === n.id;
+  const d = NODE_DEFS[n.op], result = g.out === n.id, t = A.t;
   if (!d) { el.innerHTML = `<div class="ne-ihead"><b>${esc(n.op)}</b></div><p class="muted small">This version does not know this node. It feeds nothing until it is opened in a version that does.</p><div class="ne-ibtns">${btn('del', 'trash', 'Delete')}</div>`; return; }
   el.innerHTML = `<div class="ne-ihead"><b>${esc(d.label)}</b><span class="ne-chip">${d.group}</span></div>
     <p class="muted small">${esc(d.tip)}</p>
+    ${t ? thumbHtml(n.id, t, 'ne-preview') : ''}
     <p class="small ${result || live.has(n.id) ? 'muted' : 'ne-warn'}">${result ? 'This node is the layer\'s result.' : live.has(n.id) ? 'Feeds the result.' : 'Not used: nothing leads from it to the result.'}</p>
     ${d.inputs.length ? `<h4>Inputs</h4>${d.inputs.map((name, k) => { const s = byId.get(n.in[k] ?? ''); return `<div class="ne-irow"><span>${name}</span>${s ? `<button class="ne-link" data-goto="${esc(s.id)}" title="Select this node">${esc(labelOf(s))}</button><button class="mini" data-unplug="${k}" title="Disconnect">${icon('close', 12)}</button>` : '<i class="muted">not connected</i>'}</div>`; }).join('')}` : ''}
     ${(d.selects?.length ?? 0) + slidersOf(d, A.t).length ? '<h4>Settings</h4>' : ''}
@@ -296,7 +367,7 @@ function chrome() {
   const st = open!, g = graph(), el = root(), unused = g.nodes.length - liveNodes(g).size;
   const set = (act: string, on: boolean | null, off = false) => { const b = el.querySelector<HTMLButtonElement>(`.ne-bar [data-act=${act}]`)!; b.disabled = off; if (on !== null) b.classList.toggle('on', on); };
   set('del', null, !st.sel.size && !st.wire); set('dup', null, !st.sel.size); set('tidy', null, g.nodes.length < 2);
-  set('lib', ui.lib); set('insp', ui.insp); set('map', ui.map); set('max', el.classList.contains('max'));
+  set('lib', ui.lib); set('insp', ui.insp); set('map', ui.map); set('thumbs', ui.thumbs); set('max', el.classList.contains('max'));
   el.classList.toggle('no-lib', !ui.lib); el.classList.toggle('no-insp', !ui.insp); el.classList.toggle('no-map', !ui.map);
   q('.ne-count').textContent = `${st.sel.size ? `${st.sel.size} selected · ` : ''}${g.nodes.length} node${g.nodes.length === 1 ? '' : 's'}${unused ? ` · ${unused} unused` : ''}`;
 }
@@ -305,7 +376,8 @@ function chrome() {
 function selChanged() {
   const st = open!;
   root().querySelectorAll<HTMLElement>('.ne-nodes .ne-node').forEach(x => x.classList.toggle('sel', st.sel.has(x.dataset.n!)));
-  drawWires(); renderInspector(); chrome(); drawMap();
+  drawWires(); renderInspector(); chrome(); drawMap(); blitThumbs();
+  if ([...st.sel].some(id => !thumbs.has(id))) scheduleThumbs();
   A.r.draw(); // a selected shape node shows its handles on the terrain
 }
 function select(ids: Iterable<string>, w: WireRef | null = null) { open!.sel = new Set(ids); open!.wire = w; selChanged(); }
@@ -517,7 +589,11 @@ function resetNode(id: string) {
   if (n && d && n.op !== 'shape') apply({ ...g, nodes: g.nodes.map(x => (x.id === id ? { ...x, params: { ...d.defaults } } : x)) }, 'Reset node');
 }
 function tidyUp() { const g = graph(); relayout(tidy(g, sizeOf), 'Tidy up nodes'); fit(); }
-function toggle(k: keyof typeof ui) { ui = { ...ui, [k]: !ui[k] }; store('nodeEditorUi', ui); chrome(); applyView(); }
+function toggle(k: keyof typeof ui) {
+  ui = { ...ui, [k]: !ui[k] }; store('nodeEditorUi', ui);
+  if (k === 'thumbs') { open!.shown = null; syncNodeEditor(A); } // the nodes change height
+  else { chrome(); applyView(); scheduleThumbs(); }
+}
 function toggleMax() { root().classList.toggle('max'); chrome(); applyView(); }
 
 /** What a right-click offers, by what is under the pointer. */
@@ -630,7 +706,7 @@ function bind(el: HTMLElement) {
     undo: () => A.undo(), redo: () => A.redo(),
     dup: duplicateSelection, del: deleteSelection, tidy: tidyUp,
     zoomin: () => zoomBy(1.25), zoomout: () => zoomBy(0.8), zoom100: () => zoomBy(1, 1), fit: () => fit(open!.sel),
-    lib: () => toggle('lib'), insp: () => toggle('insp'), map: () => toggle('map'), max: toggleMax,
+    thumbs: () => toggle('thumbs'), lib: () => toggle('lib'), insp: () => toggle('insp'), map: () => toggle('map'), max: toggleMax,
     result: () => { if (open!.sel.size === 1) setResult([...open!.sel][0]); },
     reset: () => { if (open!.sel.size === 1) resetNode([...open!.sel][0]); },
     unlink: () => apply(isolate(graph(), open!.sel), 'Disconnect'),

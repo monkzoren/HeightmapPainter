@@ -225,6 +225,28 @@ export class Evaluator {
     return this.request(() => this.tileData(g, node, tx, ty, prog));
   }
 
+  /**
+   * A small picture of a node's result: `cols` × `rows` values picked at evenly spaced texels.
+   * Tiles that are already stored are only read, so this costs little for a node the terrain
+   * is made from.
+   */
+  samples(g: Graph, node: string, cols: number, rows: number): Float32Array {
+    if (!this.depth) checkGraph({ nodes: g.nodes, out: node }, this.ops);
+    return this.request(() => {
+      const d = this.domain, T = this.tile, out = new Float32Array(cols * rows), tiles = new Map<number, Float32Array>();
+      for (let j = 0; j < rows; j++) {
+        const y = Math.min(d.h - 1, Math.floor(((j + 0.5) * d.h) / rows)), ty = Math.floor(y / T);
+        for (let i = 0; i < cols; i++) {
+          const x = Math.min(d.w - 1, Math.floor(((i + 0.5) * d.w) / cols)), tx = Math.floor(x / T), k = ty * this.tilesX + tx;
+          let t = tiles.get(k);
+          if (!t) tiles.set(k, t = this.tileData(g, node, tx, ty));
+          out[j * cols + i] = t[(y - ty * T) * Math.min(T, d.w - tx * T) + x - tx * T];
+        }
+      }
+      return out;
+    });
+  }
+
   // ------------------------------------------------------------------ internals
   // ------------------------------------------------------------------ work handed over
   /** Set to hand heavy operators over instead of running them in place. Called once per result until it is provided or forgotten. */

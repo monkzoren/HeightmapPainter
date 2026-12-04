@@ -1,5 +1,6 @@
 import type { App } from '../app';
 import { BLENDS, type Layer, type LayerKind, type Terrain } from '../core/terrain';
+import { armDraw, drawArmed } from './gizmo';
 import { MIN_BIOME_BLEND, PROFILES, SHAPE_FX, SHAPE_PRESETS, newBiome, type Biome, type Shape } from '../core/shapes';
 import { DEFAULT_SURFACE, LAYER_NAMES, DESERT_NAMES, TINT_NAMES, LOOKS, SURFACE_SECTIONS, matchColours, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceSettings } from '../core/surface';
 import { icon } from './icons';
@@ -87,8 +88,9 @@ function shapeProps(s: Shape, t: Terrain, a: Layer): string {
       ${PROFILES.map(p => `<button data-sprofile="${p.id}" class="${s.profile === p.id ? 'on' : ''}" title="${p.tip}">${p.label}</button>`).join('')}
     </div>
     ${biomeProps(a)}
-    <div class="row"><button class="pill-btn" data-act="rasterise" title="Turns the shape into stored heights you can sculpt on and merge. It can no longer be moved.">Rasterise</button>
-      <span class="muted small">Drag the handles on the terrain to move and size it.</span></div>
+    <div class="row">${s.kind === 'line' ? `<button class="pill-btn${drawArmed() ? ' on' : ''}" data-act="drawpath" title="Draw the path of the line freehand: drag across the terrain and the line follows your stroke as a smooth curve">${icon('line', 13)} Draw path</button>` : ''}
+      <button class="pill-btn" data-act="rasterise" title="Turns the shape into stored heights you can sculpt on and merge. It can no longer be moved.">Rasterise</button></div>
+    <p class="muted small">${s.kind === 'line' ? 'Drag the line on the terrain to bend it, its points to move them; double-click a point to remove it.' : 'Drag the handles on the terrain to move and size it.'}</p>
   </div>`;
 }
 
@@ -174,6 +176,7 @@ export function bindLayers(list: HTMLElement, app: App) {
     const a = app.t?.active;
     if (b && a && a.blend !== b.dataset.blend) app.setLayerProps(a, { blend: b.dataset.blend as Layer['blend'] }, 'Blend mode');
     if (!a?.shape) return;
+    if (tg.closest('[data-act=drawpath]')) { armDraw(app); return; }
     // shape settings that are buttons: one undo step each
     const mode = (tg.closest('[data-smode]') as HTMLElement | null)?.dataset.smode as Shape['mode'] | undefined;
     const profile = (tg.closest('[data-sprofile]') as HTMLElement | null)?.dataset.sprofile as Shape['profile'] | undefined;

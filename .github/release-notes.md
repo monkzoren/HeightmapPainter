@@ -1,4 +1,4 @@
-Heightmap Painter 0.4.2
+Heightmap Painter 0.4.3
 
 ## Downloads
 - **Windows:** `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer. Uses the WebView2 runtime that ships with Windows 10/11.
@@ -7,6 +7,9 @@ Heightmap Painter 0.4.2
 - **Unreal Engine 5.2 plugin:** `HeightmapPainterLink-plugin.zip` (source; unzip into your project's `Plugins` folder, replacing the old one, see [unreal/README.md](https://github.com/monkzoren/HeightmapPainter/blob/main/unreal/README.md))
 
 Builds are not code-signed yet: on Windows choose **More info → Run anyway** at the SmartScreen prompt; on macOS right-click → Open.
+
+## New in 0.4.3
+- **Curved ridges:** a ridge (or any line shape) can follow a curve. Drag the line on the terrain to bend it through a new point, drag the points to reshape it, double-click a point to remove it. **Draw path** in the layer's properties lets you draw the whole path freehand in one stroke; it becomes a smooth curve through a few points you can still edit. Works in 2D and 3D, and for line shapes in node graphs.
 
 ## Fixed in 0.4.2
 - **Unreal plugin: build error** `'CalcComponentsBoundingBoxInLocalSpace': is not a member of 'AActor'`. The plugin now works out a biome actor's bounds itself. Replace the plugin with the one from this release.

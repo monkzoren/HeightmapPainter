@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { Terrain } from '../src/core/terrain';
 import { Evaluator } from '../src/core/graph';
 import { OPS, stackGraph } from '../src/core/ops';
-import { MIN_BIOME_BLEND, biomeGeo, biomeShares, fadeAt, newShape, shapeBounds, shapeField, geoOf, type Shape } from '../src/core/shapes';
+import { MIN_BIOME_BLEND, SPAN_STEPS, biomeGeo, biomeShares, fadeAt, moveShape, newShape, pathNearest, shapeBounds, shapeField, shapePath, simplifyStroke, geoOf, type Shape } from '../src/core/shapes';
 
 const W = 200, H = 160;
 const terrain = () => { const t = new Terrain(W, H); t.worldSize = 199 * 5; t.heightRange = 100; return t; }; // 5 m per texel
@@ -170,5 +170,59 @@ describe('shapes', () => {
     // a biome on its own is its own field
     const [alone] = biomeShares([a], c), f = shapeField(biomeGeo(a, 5), c);
     expect(Array.from(alone)).toEqual(Array.from(f));
+  });
+});
+
+describe('curved lines', () => {
+  const line = (p: Partial<Shape> = {}) => geoOf(shape({ kind: 'line', x: 200, y: 400, x2: 800, y2: 400, rx: 20, falloff: 60, ...p }));
+
+  it('passes through its bend points and stays a straight line without any', () => {
+    expect(shapePath(line())).toEqual([200, 400, 800, 400]);
+    const l = line({ pts: [400, 250, 600, 520] }), p = shapePath(l);
+    expect(p.length).toBe((3 * SPAN_STEPS + 1) * 2);
+    for (const [x, y] of [[200, 400], [400, 250], [600, 520], [800, 400]]) expect(pathNearest(p, x, y).d).toBeLessThan(1e-6);
+    // the ridge follows the bend: full strength at the bend point, nothing on the straight run it left
+    expect(fadeAt(l, 400, 250)).toBeLessThan(0);
+    expect(fadeAt(l, 400, 400)).toBeGreaterThan(1);
+    // points on top of each other do not break it
+    expect(shapePath(line({ pts: [400, 250, 400, 250] })).every(Number.isFinite)).toBe(true);
+  });
+
+  it('gives the same field in tiles as point by point, and in a window', () => {
+    const l = line({ pts: [350, 180, 520, 600, 700, 300], rough: 0.3 }), c = { w: W, h: H, cell: 5, range: 100 };
+    const f = shapeField(l, c), smooth = shapeField({ ...l, rough: 0 }, c);
+    let m = 0;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const t = fadeAt(l, x * 5, y * 5), want = t >= 1 ? 0 : t <= 0 ? 1 : (1 - t) * (1 - t) * (3 - 2 * (1 - t));
+      m = Math.max(m, Math.abs(smooth[y * W + x] - want));
+    }
+    expect(m).toBeLessThan(1e-6);
+    const part = shapeField(l, { ...c, w: 70, h: 50, ox: 60, oy: 40, fw: W, fh: H });
+    for (let y = 0; y < 50; y++) for (let x = 0; x < 70; x++) expect(part[y * 70 + x]).toBe(f[(y + 40) * W + x + 60]);
+    // nothing outside the texels it says it can change
+    const b = shapeBounds(l, 5, W, H)!;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1) expect(f[y * W + x]).toBe(0);
+    expect(b.y1 * 5).toBeGreaterThan(600); // the bounds follow the bend, not just the two ends
+  });
+
+  it('moves with all its points', () => {
+    const m = moveShape(line({ pts: [400, 250] }), 10, -20);
+    expect([m.x, m.y, m.x2, m.y2, m.pts]).toEqual([210, 380, 810, 380, [410, 230]]);
+    expect(moveShape(line(), 1, 1).pts).toBeUndefined();
+  });
+
+  it('reduces a drawn stroke to a few points that follow it', () => {
+    const raw: number[] = [];
+    for (let i = 0; i <= 300; i++) raw.push(100 + i * 2, 400 + Math.sin(i / 40) * 120 + (i % 2));
+    const p = simplifyStroke(raw, 6);
+    expect(p.length / 2).toBeLessThanOrEqual(24);
+    expect(p.length / 2).toBeGreaterThan(3);
+    expect(p.slice(0, 2)).toEqual(raw.slice(0, 2));
+    expect(p.slice(-2)).toEqual(raw.slice(-2));
+    const path = shapePath(line({ x: p[0], y: p[1], x2: p[p.length - 2], y2: p[p.length - 1], pts: p.slice(2, -2) }));
+    let far = 0;
+    for (let i = 0; i < raw.length; i += 2) far = Math.max(far, pathNearest(path, raw[i], raw[i + 1]).d);
+    expect(far).toBeLessThan(15);
+    expect(simplifyStroke(raw, 0.01, 8).length / 2).toBeLessThanOrEqual(8);
   });
 });

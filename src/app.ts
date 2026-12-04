@@ -3,7 +3,7 @@ import { History, layerSnapshot, type Entry } from './core/history';
 import { Stroke, applyRamp, DEFAULT_BRUSH, falloff, type BrushSettings, type SculptTool } from './core/brush';
 import { TileRecorder } from './core/history';
 import { JobRunner, isCancel } from './core/jobs';
-import { MIN_BIOME_BLEND, SHAPE_PRESETS, biomeShares, newShape, shapeBounds, type Biome, type Shape } from './core/shapes';
+import { MIN_BIOME_BLEND, SHAPE_PRESETS, biomeShares, moveShape, newShape, shapeBounds, type Biome, type Shape } from './core/shapes';
 import { bindGizmo, updateGizmo } from './ui/gizmo';
 import { openNodeEditor, syncNodeEditor } from './ui/nodes';
 import { starterGraph, type NodeGraph } from './core/nodegraph';
@@ -330,7 +330,7 @@ export class App {
     const t = this.t!;
     // a copied shape sits a little to the side, so it can be seen and grabbed
     const d = t.worldSize * 0.03;
-    const shape = l.shape ? { ...l.shape, x: l.shape.x + d, y: l.shape.y + d, x2: l.shape.x2 + d, y2: l.shape.y2 + d } : undefined;
+    const shape = l.shape ? moveShape(l.shape, d, d) : undefined;
     this.addLayer({ name: `${l.name} copy`, kind: l.kind, blend: l.blend, opacity: l.opacity, data: l.data.slice(), shape, graph: l.graph, biome: l.biome && { ...l.biome, volume: undefined } }, t.layers.indexOf(l) + 1, 'Duplicate layer');
   }
 
@@ -1110,7 +1110,7 @@ export class App {
     const layer = t.active;
     if (!layer) return;
     if (layer.locked) { toast(`"${layer.name}" is locked`, 'err'); return; }
-    if (layer.shape) { toast(`"${layer.name}" is a shape: move it with its handles, or pick a sculpt layer to paint on`, 'err'); return; }
+    if (layer.shape) { toast(`"${layer.name}" is a shape: move it with its handles${layer.shape.kind === 'line' ? ', draw its path with Draw path' : ''}, or pick a sculpt layer to paint on`, 'err'); return; }
     if (layer.graph) { toast(`"${layer.name}" is a node graph: edit its nodes, or pick a sculpt layer to paint on`, 'err'); return; }
     if (!layer.visible) { toast(`"${layer.name}" is hidden – show it to sculpt`, 'err'); return; }
     if (tool === 'ramp') { this.rampStart = s; this.r.ramp = [s[0], s[1], s[0], s[1]]; this.r.draw(); return; }

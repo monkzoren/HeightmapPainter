@@ -687,6 +687,10 @@ details.sec:first-child { border-top: 0; }
 .gizmo .gz-h:hover, .gizmo.dragging .gz-h { fill: var(--accent); stroke: #fff; }
 .gizmo .gz-move { cursor: move; }
 .gizmo .gz-falloff { fill: var(--panel); }
+.gizmo .gz-grab { stroke: transparent; stroke-width: 14; filter: none; pointer-events: stroke; cursor: copy; }
+.gizmo .gz-pt { cursor: grab; }
+.gizmo.drawing { pointer-events: all; cursor: crosshair; }
+.gizmo.drawing .gz-h, .gizmo.drawing .gz-grab { pointer-events: none; }
 .layers-card:has(.shape-props) { max-height: 72%; }
 .layer-props { overflow-y: auto; min-height: 0; flex: 0 1 auto; }
 .node-editor {

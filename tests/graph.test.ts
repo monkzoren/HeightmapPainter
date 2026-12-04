@@ -5,7 +5,7 @@ import { Terrain, type Blend } from '../src/core/terrain';
 import * as F from '../src/core/filters';
 import { mulberry } from '../src/core/noise';
 import { geoOf, newShape, shapeField } from '../src/core/shapes';
-import { connect, liveNodes, nodeId, removeNode, starterGraph, wouldLoop } from '../src/core/nodegraph';
+import { cloneNodes, connect, consumers, dissolveNode, insertOnWire, isolate, liveNodes, nodeId, removeNode, removeNodes, starterGraph, tidy, wouldLoop, type UNode } from '../src/core/nodegraph';
 
 const W = 150, H = 110; // not a multiple of the tile size, so edge tiles are partial
 const D: Domain = { w: W, h: H, cell: 2, range: 100 };
@@ -391,3 +391,108 @@ describe('heavy operators handed over', () => {
   });
 });
 
+
+describe('node previews', () => {
+  it('samples a node at evenly spaced texels, from the same tiles as the field', () => {
+    const { ev } = setup();
+    const g = graph('n', src, node('n', 'smooth', { radius: 2, keepDetail: 0 }, 'src'));
+    const whole = ev.field(g), s = ev.samples(g, 'n', 12, 9);
+    expect(s.length).toBe(108);
+    for (let j = 0; j < 9; j++) for (let i = 0; i < 12; i++)
+      expect(s[j * 12 + i]).toBe(whole[Math.floor(((j + 0.5) * H) / 9) * W + Math.floor(((i + 0.5) * W) / 12)]);
+    const runs = { ...ev.stats.runs };
+    ev.samples(g, 'n', 12, 9);
+    expect(ev.stats.runs).toEqual(runs); // everything was stored: nothing ran again
+  });
+
+  it('shows any node of a graph layer, used or not, without starting heavy work', () => {
+    const t = new Terrain(W, H);
+    t.addLayer({ name: 'base', data: noiseField(3) });
+    const g = starterGraph(), [below, terrace, slope] = g.nodes.map(n => n.id);
+    const spare = nodeId(), ero = nodeId();
+    g.nodes.push({ id: spare, op: 'invert', params: {}, in: [terrace], x: 0, y: 0 }, { id: ero, op: 'thermal', params: OPS.thermal.defaults, in: [below], x: 0, y: 0 });
+    const l = t.addLayer({ name: 'nodes', kind: 'graph', blend: 'normal', graph: g });
+    const jobs: any[] = [];
+    t.onHeavy = j => jobs.push(j);
+    t.composite();
+    const pick = (a: Float32Array) => { const o = new Float32Array(30); for (let j = 0; j < 5; j++) for (let i = 0; i < 6; i++) o[j * 6 + i] = a[Math.floor(((j + 0.5) * H) / 5) * W + Math.floor(((i + 0.5) * W) / 6)]; return o; };
+    const base = t.layers[0].data, ctx2: F.Ctx = { w: W, h: H, cell: t.cell, range: t.heightRange };
+    expect(maxDiff(t.nodeSamples(l, below, 6, 5)!, pick(base))).toBe(0);
+    expect(maxDiff(t.nodeSamples(l, terrace, 6, 5)!, pick(runWhole('terrace', [base], ctx2, g.nodes[1].params)))).toBeLessThan(1e-5);
+    const sl = t.nodeSamples(l, slope, 6, 5)!;
+    expect(sl.every(v => v >= 0 && v <= 1)).toBe(true);
+    // a node the result does not use
+    expect(maxDiff(t.nodeSamples(l, spare, 6, 5)!, pick(runWhole('invert', [runWhole('terrace', [base], ctx2, g.nodes[1].params)], ctx2, {})))).toBeLessThan(1e-5);
+    // an erosion node nobody uses: its input for now, and no job
+    expect(maxDiff(t.nodeSamples(l, ero, 6, 5)!, pick(base))).toBe(0);
+    expect(jobs.length).toBe(0);
+    expect(t.nodeSamples(l, 'nope', 6, 5)).toBeNull();
+    // once it is the result, the composite still hands the work over
+    l.graph = { ...g, out: ero }; l.version++;
+    t.composite();
+    expect(jobs.length).toBe(1);
+    t.nodeSamples(l, ero, 6, 5);
+    t.composite();
+    expect(jobs.length).toBe(1);
+  });
+});
+
+describe('node graph editing', () => {
+  const mk = (id: string, op: string, ...inputs: (string | null)[]): UNode => ({ id, op, params: {}, in: inputs, x: 0, y: 0 });
+  // below -> terrace -> smooth -> mix(below, smooth, slope(below))
+  const g = () => ({ out: 'mix', nodes: [mk('below', 'below'), mk('terrace', 'terrace', 'below'), mk('smooth', 'smooth', 'terrace'), mk('slope', 'slopemask', 'below'), mk('mix', 'mix', 'below', 'smooth', 'slope')] });
+
+  it('removes several nodes at once and unhooks what they fed', () => {
+    const r = removeNodes(g(), ['smooth', 'slope']);
+    expect(r.nodes.map(n => n.id)).toEqual(['below', 'terrace', 'mix']);
+    expect(r.nodes.find(n => n.id === 'mix')!.in).toEqual(['below', null, null]);
+    expect(r.out).toBe('mix');
+    expect(removeNodes(g(), ['mix']).out).toBeNull();
+  });
+
+  it('lists what a node feeds, and isolates a selection', () => {
+    expect(consumers(g(), 'below')).toEqual([{ id: 'terrace', port: 0 }, { id: 'slope', port: 0 }, { id: 'mix', port: 0 }]);
+    const r = isolate(g(), ['terrace', 'smooth']);
+    expect(r.nodes.find(n => n.id === 'terrace')!.in).toEqual([null]); // from outside: gone
+    expect(r.nodes.find(n => n.id === 'smooth')!.in).toEqual(['terrace']); // inside: kept
+    expect(r.nodes.find(n => n.id === 'mix')!.in).toEqual(['below', null, 'slope']);
+  });
+
+  it('copies nodes with the wires between them', () => {
+    const src = g().nodes.filter(n => n.id === 'terrace' || n.id === 'smooth');
+    src[0].params = { steps: 4, nested: { a: 1 } };
+    const [t2, s2] = cloneNodes(src, 30, 40);
+    expect(t2.id).not.toBe('terrace');
+    expect(s2.in).toEqual([t2.id]); // rewired to the copy
+    expect(t2.in).toEqual(['below']); // still fed from outside
+    expect([t2.x, t2.y]).toEqual([30, 40]);
+    t2.params.nested.a = 2;
+    expect(src[0].params.nested.a).toBe(1); // settings are not shared
+    // pasted into another graph: wires to nodes that are not there are dropped
+    expect(cloneNodes(src, 0, 0, () => false)[0].in).toEqual([null]);
+  });
+
+  it('puts a node on a wire, and takes one out again', () => {
+    const a = insertOnWire(g(), mk('inv', 'invert', null), 'mix', 1);
+    expect(a.nodes.find(n => n.id === 'inv')!.in).toEqual(['smooth']);
+    expect(a.nodes.find(n => n.id === 'mix')!.in).toEqual(['below', 'inv', 'slope']);
+    const b = dissolveNode(a, 'inv');
+    expect(b.nodes.find(n => n.id === 'mix')!.in).toEqual(['below', 'smooth', 'slope']);
+    expect(b.nodes.some(n => n.id === 'inv')).toBe(false);
+    // dissolving the result hands the result to what fed it
+    expect(dissolveNode({ ...g(), out: 'smooth' }, 'smooth').out).toBe('terrace');
+  });
+
+  it('tidies into columns in evaluation order without overlaps', () => {
+    const before = g();
+    before.nodes.forEach((n, k) => { n.x = 500 - k * 37; n.y = 80 + (k % 2) * 300; });
+    const r = tidy(before, () => ({ w: 190, h: 100 }));
+    const at = (id: string) => r.nodes.find(n => n.id === id)!;
+    for (const n of r.nodes) for (const v of n.in) if (v) expect(at(v).x + 190).toBeLessThanOrEqual(n.x); // inputs are to the left
+    expect(at('terrace').x).toBe(at('slope').x);
+    expect(Math.abs(at('terrace').y - at('slope').y)).toBeGreaterThanOrEqual(100);
+    expect(Math.min(...r.nodes.map(n => n.x))).toBe(Math.min(...before.nodes.map(n => n.x)));
+    expect(r.out).toBe('mix');
+    expect(r.nodes.map(n => n.in)).toEqual(before.nodes.map(n => n.in)); // only positions change
+  });
+});

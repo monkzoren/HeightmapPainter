@@ -8,7 +8,7 @@
 import { Evaluator, Raster, type HeavyJob } from './graph';
 import { OPS, stackGraph } from './ops';
 import type { Biome, Shape } from './shapes';
-import type { NodeGraph } from './nodegraph';
+import { BELOW, type NodeGraph } from './nodegraph';
 
 /** True for a layer whose heights are made from settings (a shape, a node graph) rather than stored. */
 export const isProcedural = (l: { shape?: unknown; graph?: unknown }) => !!(l.shape || l.graph);
@@ -178,6 +178,22 @@ export class Terrain {
     const withIt = this.sync().field(stackGraph([...this.layers.slice(0, i), { ...layer, visible: true }], this.cell, this.heightRange));
     for (let k = 0; k < withIt.length; k++) withIt[k] -= below[k];
     return withIt;
+  }
+
+  /**
+   * A small picture of what one node of a graph layer makes (see Evaluator.samples), whether or
+   * not the layer's result uses it. Null for a node that cannot be worked out. It never starts
+   * heavy work: an erosion node whose result is not there yet shows what the terrain shows for it.
+   */
+  nodeSamples(layer: Layer, nodeId: string, cols: number, rows: number): Float32Array | null {
+    const i = this.layers.indexOf(layer), n = layer.graph?.nodes.find(x => x.id === nodeId);
+    if (i < 0 || !n || (n.op !== BELOW && !OPS[n.op])) return null;
+    const ev = this.sync(), below = this.layers.slice(0, i);
+    // the same graph the composite is made from, with this node as the layer's result: what is stored for one serves the other
+    const g = stackGraph(n.op === BELOW ? below : [...below, { ...layer, visible: true, opacity: 1, graph: { ...layer.graph!, out: nodeId } }], this.cell, this.heightRange);
+    const defer = ev.defer;
+    ev.defer = job => ev.forget(job.key);
+    try { return ev.samples(g, n.op === BELOW ? g.out : `g:${layer.id}:${nodeId}`, cols, rows); } finally { ev.defer = defer; }
   }
 
   /** Bilinear sample of the composite in texel coordinates. */

@@ -672,6 +672,7 @@ export async function openSettings(app: App) {
       <label class="check"><input type="checkbox" id="migrate" checked> Move existing projects</label></div>` : '<p class="muted small">The browser version keeps projects in this browser. The desktop app saves to a folder.</p>'}
     <h3>Appearance</h3>
     <div class="field"><span>Theme</span><div class="seg" id="theme">${['system', 'light', 'dark'].map(v => `<button data-v="${v}" class="${theme === v ? 'on' : ''}">${v[0].toUpperCase() + v.slice(1)}</button>`).join('')}</div></div>
+    <div class="field" title="In the Surface workspace: selecting a layer folds the Surface card, selecting a surface folds the layers, and so does a click on a card's title."><span>Side panel</span><div class="seg" id="autofold">${[[1, 'Fold the other card on select'], [0, 'Fold by hand only']].map(([v, l]) => `<button data-v="${v}" class="${load('autoFold', true) === !!v ? 'on' : ''}">${l}</button>`).join('')}</div></div>
     <h3>3D view</h3>
     <div class="field"><span>Mesh detail</span><div class="seg" id="mesh">${[[512, 'Fast'], [1024, 'Balanced'], [2048, 'Detailed']].map(([v, l]) => `<button data-v="${v}" class="${q === v ? 'on' : ''}">${l}</button>`).join('')}</div></div>
     <h3>About</h3>
@@ -686,6 +687,11 @@ export async function openSettings(app: App) {
       if (v === 'system') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = v;
       el.querySelectorAll('#theme button').forEach(b => b.classList.toggle('on', b === th));
       app.r.draw();
+    }
+    const af = tg.closest('#autofold [data-v]') as HTMLElement | null;
+    if (af) {
+      store('autoFold', af.dataset.v === '1');
+      el.querySelectorAll('#autofold button').forEach(b => b.classList.toggle('on', b === af));
     }
     const ms = tg.closest('#mesh [data-v]') as HTMLElement | null;
     if (ms) {

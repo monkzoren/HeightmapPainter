@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { Terrain } from '../src/core/terrain';
 import { Evaluator } from '../src/core/graph';
 import { OPS, stackGraph } from '../src/core/ops';
-import { MIN_BIOME_BLEND, SPAN_STEPS, insidePath, pathCentre, biomeGeo, biomeShares, fadeAt, moveShape, newShape, pathNearest, pathScales, pointScales, setPointScale, withPointScales, shapeBounds, shapeField, shapePath, simplifyStroke, geoOf, type Shape } from '../src/core/shapes';
+import { MIN_BIOME_BLEND, NO_SCALES, SPAN_STEPS, insidePath, pathCentre, biomeGeo, biomeShares, fadeAt, moveShape, newShape, pathNearest, pathScales, pointScales, setPointScale, withPointScales, shapeBounds, shapeField, shapePath, simplifyStroke, geoOf, type Shape } from '../src/core/shapes';
 
 const W = 200, H = 160;
 const terrain = () => { const t = new Terrain(W, H); t.worldSize = 199 * 5; t.heightRange = 100; return t; }; // 5 m per texel
@@ -207,7 +207,7 @@ describe('curved lines', () => {
 
   it('can be wider and higher at one of its points than at the others', () => {
     const base = shape({ kind: 'line', x: 100, y: 400, x2: 900, y2: 400, pts: [500, 400], rx: 20, falloff: 40, profile: 'linear', amount: 10 });
-    expect(pointScales(base)).toEqual({ w: [1, 1, 1], h: [1, 1, 1] });
+    expect(pointScales(base)).toEqual({ w: [1, 1, 1], h: [1, 1, 1], l: [0, 0, 0] });
     expect(pathScales(base, shapePath(base).length)).toBeNull();
     // twice as wide in the middle: the flat top and the falloff both double there, the ends stay as they were
     const wide = setPointScale(base, 'w', 1, 2);
@@ -221,7 +221,7 @@ describe('curved lines', () => {
     expect(b.y1).toBe(Math.ceil((400 + 120) / 5));
     // back to 1 everywhere: nothing is stored
     expect(setPointScale(wide, 'w', 1, 1).pw).toBeUndefined();
-    expect(withPointScales(wide, [], []).pw).toBeUndefined();
+    expect(withPointScales(wide, NO_SCALES).pw).toBeUndefined();
     // half as high at the start: only where the heights are asked for, the area stays whole
     const low = setPointScale(base, 'h', 0, 0.5), c = { w: W, h: H, cell: 5, range: 100 };
     const area = shapeField(low, c), tall = shapeField(low, c, true), i = (x: number, y: number) => (y / 5) * W + x / 5;
@@ -247,6 +247,37 @@ describe('curved lines', () => {
     t.layers[t.layers.length - 1].version++;
     t.composite();
     expect(at(t, 100, 400)).toBeCloseTo(0.5);
+  });
+
+  it('levels the ground to a height that slopes from point to point', () => {
+    // a road from 20 m at its start, over 30 m and 60 m, to 60 m at its end
+    const road = shape({ kind: 'line', x: 100, y: 400, x2: 900, y2: 400, pts: [300, 400, 700, 400], rx: 20, falloff: 20, mode: 'set', amount: 20, pl: [0, 10, 40, 40] });
+    const t = terrain();
+    t.addLayer({ name: 'base', blend: 'normal' }).data.fill(0.9);
+    const l = t.addLayer({ name: 'road', kind: 'shape', shape: road });
+    t.composite();
+    for (const [x, h] of [[100, 20], [300, 30], [700, 60], [900, 60]]) expect(at(t, x, 400) * 100).toBeCloseTo(h, 3);
+    // it only climbs, also in between, and is level across the road
+    let last = 0;
+    for (let x = 100; x <= 900; x += 5) { const h = at(t, x, 400); expect(h).toBeGreaterThanOrEqual(last - 1e-6); last = h; expect(at(t, x, 415)).toBeCloseTo(h, 5); }
+    expect(at(t, 500, 400) * 100).toBeGreaterThan(40);
+    expect(at(t, 500, 400) * 100).toBeLessThan(50);
+    expect(at(t, 500, 100)).toBeCloseTo(0.9);            // the ground beside it stays
+    // the line's own level moves all of it; without levels of their own the points share one
+    l.shape = { ...road, amount: 30 }; l.version++;
+    t.composite();
+    expect(at(t, 300, 400) * 100).toBeCloseTo(40, 3);
+    l.shape = withPointScales(road, NO_SCALES); l.version++;
+    t.composite();
+    expect(at(t, 700, 400) * 100).toBeCloseTo(20, 3);
+    // the same in tiles as in one piece
+    l.shape = road; l.version++;
+    t.composite();
+    const whole = t.comp.slice();
+    t.composite({ x0: 40, y0: 70, x1: 90, y1: 90 });
+    expect(Array.from(t.comp)).toEqual(Array.from(whole));
+    // a raising line does not use the levels
+    expect(shapeField({ ...road, pl: undefined }, { w: W, h: H, cell: 5, range: 100 }, 'level').some(v => v !== 0)).toBe(false);
   });
 
   it('moves with all its points', () => {

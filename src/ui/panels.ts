@@ -1,7 +1,7 @@
 import type { App } from '../app';
 import { BLENDS, type Layer, type LayerKind, type Terrain } from '../core/terrain';
-import { armDraw, drawArmed, selectPoint, selectedPoint } from './gizmo';
-import { MIN_BIOME_BLEND, PROFILES, PT_HEIGHT, PT_WIDTH, SHAPE_FX, SHAPE_PRESETS, linePoints, newBiome, pointScales, setPointScale, withPointScales, type Biome, type Shape } from '../core/shapes';
+import { armDraw, drawArmed, pointAt, selectPoint, selectedPoint } from './gizmo';
+import { MIN_BIOME_BLEND, NO_SCALES, PROFILES, PT_HEIGHT, PT_WIDTH, SHAPE_FX, SHAPE_PRESETS, linePoints, newBiome, pointScales, setPointScale, withPointScales, type Biome, type Shape } from '../core/shapes';
 import { DEFAULT_SURFACE, LAYER_NAMES, DESERT_NAMES, TINT_NAMES, LOOKS, LOOK_KEYS, SURFACE_SECTIONS, lookOf, matchColours, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceLayer, type SurfaceSettings } from '../core/surface';
 import { icon } from './icons';
 import { openResize, PROCESSES } from './dialogs';
@@ -80,16 +80,20 @@ function biomeProps(l: Layer): string {
         <label class="slider grow" title="How much of the ground colour it covers"><span>Cover</span><input type="range" min="0" max="1" step="0.01" value="${b.opacity}" data-bk="opacity"><output>${pct(b.opacity)}</output></label></div>` : ''}` : ''}`;
 }
 
-/** The settings of the selected point of a line: its own width and height, as a share of the line's. */
-function pointProps(s: Shape, i: number, app: App): string {
-  const sc = pointScales(s), n = linePoints(s), own = sc.w[i] !== 1 || sc.h[i] !== 1;
+/** The settings of the selected point of a line: its own width and height, as a share of the line's; for a line that levels, its own level. */
+function pointProps(s: Shape, i: number, t: Terrain, app: App): string {
+  const sc = pointScales(s), n = linePoints(s), set = s.mode === 'set', own = sc.w[i] !== 1 || (s.mode === 'add' && sc.h[i] !== 1) || (set && sc.l[i] !== 0);
+  const lv = Math.min(t.heightRange, Math.max(0, s.amount + sc.l[i]));
   const row = (k: 'w' | 'h', label: string, lim: [number, number], tip: string) =>
     `<label class="slider" title="${tip}"><span>${label}</span><input type="range" min="${lim[0]}" max="${lim[1]}" step="0.01" value="${sc[k][i]}" data-pk="${k}"><output>${pct(sc[k][i])}</output></label>`;
   return fold(app, 'point', true, `${i === 0 ? 'Start point' : i === n - 1 ? 'End point' : `Point ${i + 1} of ${n}`} <span class="muted small">· its own size</span>`, `<div class="fold-body">
       ${s.mode === 'add' ? row('h', 'Height', PT_HEIGHT, 'How high the line is at this point, as a share of its Height. 0% brings it down to the ground here.') : ''}
+      ${set ? `<label class="slider" title="The height the ground is pulled to at this point. Between the points the level runs smoothly from one to the next: a road that slopes. The line's own Level moves all of them."><span>Level</span><input type="range" min="0" max="${t.heightRange}" step="0.5" value="${lv}" data-pk="l"><output>${metres(lv)}</output></label>
+      <div class="row"><button class="pill-btn" data-act="ptground" title="This point takes the height of the ground under it">To ground</button>
+        <button class="pill-btn" data-act="ptgroundall" title="Every point takes the height of the ground under it: the line follows the terrain from point to point">All to ground</button></div>` : ''}
       ${row('w', 'Width', PT_WIDTH, 'How wide the line is at this point, as a share of its Width and its falloff. Also the handle on the dashed outline beside the point.')}
-      <div class="row"><button class="pill-btn" data-act="ptreset" ${own ? '' : 'disabled'} title="This point follows the line's Height and Width again">Reset point</button>
-        <button class="pill-btn" data-act="ptall" ${s.pw || s.ph ? '' : 'disabled'} title="Every point follows the line's Height and Width again">Reset all</button>
+      <div class="row"><button class="pill-btn" data-act="ptreset" ${own ? '' : 'disabled'} title="This point follows the line's own settings again">Reset point</button>
+        <button class="pill-btn" data-act="ptall" ${s.pw || s.ph || s.pl ? '' : 'disabled'} title="Every point follows the line's own settings again">Reset all</button>
         <button class="pill-btn" data-act="ptdone" title="Stop showing this point (Esc)">Done</button></div>
     </div>`);
 }
@@ -97,7 +101,7 @@ function pointProps(s: Shape, i: number, app: App): string {
 function shapeProps(s: Shape, t: Terrain, a: Layer, app: App): string {
   const own = app.surfaceOfShape(a), pt = s.kind === 'line' ? selectedPoint(app) : -1;
   return `<div class="shape-props">
-    ${pt >= 0 ? pointProps(s, pt, app) : ''}
+    ${pt >= 0 ? pointProps(s, pt, t, app) : ''}
     ${fold(app, 'shape', true, `Shape <span class="muted small">· ${s.mode === 'add' ? 'raise' : s.mode === 'set' ? 'level' : 'effect'}</span>`, `<div class="fold-body">
     <div class="seg" title="What the shape does to the ground">
       <button data-smode="add" class="${s.mode === 'add' ? 'on' : ''}" title="Adds its height to the ground (negative lowers it)">Raise</button>
@@ -119,7 +123,7 @@ function shapeProps(s: Shape, t: Terrain, a: Layer, app: App): string {
       <option value="">Same as around it</option>${app.surfaces.map(x => `<option value="${x.id}" ${own === x ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="@new">New surface…</option></select></label></div>`)}
     <div class="row"><button class="pill-btn${drawArmed() ? ' on' : ''}" data-act="drawpath" title="${s.kind === 'line' ? 'Draw the path of the line freehand: drag across the terrain and the line follows your stroke as a smooth curve' : 'Draw the outline freehand: drag a loop on the terrain and the shape takes that outline, as a smooth curve you can still adjust'}">${icon('line', 13)} ${s.kind === 'line' ? 'Draw path' : 'Draw outline'}</button>
       <button class="pill-btn" data-act="rasterise" title="Turns the shape into stored heights you can sculpt on and merge. It can no longer be moved.">Rasterise</button></div>
-    <p class="muted small">${s.kind === 'line' ? 'Drag the line on the terrain to bend it, its points to move them; double-click a point to remove it. Click a point to give it a width and height of its own.' : s.kind === 'poly' ? 'Drag the points on the terrain to reshape the outline, the outline itself to add a point; double-click a point to remove it.' : 'Drag the handles on the terrain to move and size it, or draw its outline.'}</p>
+    <p class="muted small">${s.kind === 'line' ? 'Drag the line on the terrain to bend it, its points to move them; double-click a point to remove it. ' + (s.mode === 'set' ? 'Click a point to give it a width and a level of its own: a road that slopes.' : 'Click a point to give it a width and height of its own.') : s.kind === 'poly' ? 'Drag the points on the terrain to reshape the outline, the outline itself to add a point; double-click a point to remove it.' : 'Drag the handles on the terrain to move and size it, or draw its outline.'}</p>
   </div>`;
 }
 
@@ -210,10 +214,21 @@ export function bindLayers(list: HTMLElement, app: App) {
     // the selected point of a line
     const pact = (tg.closest('[data-act^=pt]') as HTMLElement | null)?.dataset.act, pi = selectedPoint(app);
     if (pact === 'ptdone') { selectPoint(app, -1); return; }
+    if (pact === 'ptground' || pact === 'ptgroundall') {
+      // the ground as it is without this layer, at each point
+      const t = app.t!, before = a.shape, sc = pointScales(before), g = t.compositeBelow(a);
+      const ground = (i: number) => { const [x, y] = pointAt(before, i), tx = Math.min(t.w - 1, Math.max(0, Math.round(x / t.cell))), ty = Math.min(t.h - 1, Math.max(0, Math.round(y / t.cell))); return g[ty * t.w + tx] * t.heightRange; };
+      for (let i = 0; i < sc.l.length; i++) if (pact === 'ptgroundall' || i === pi) sc.l[i] = Math.round((ground(i) - before.amount) * 10) / 10;
+      app.editShape(a, withPointScales(before, sc));
+      app.commitShape(a, before, 'Level to ground');
+      props.dataset.id = '';
+      app.refreshPanels();
+      return;
+    }
     if (pact === 'ptreset' || pact === 'ptall') {
       const before = a.shape, sc = pointScales(before);
-      if (pact === 'ptreset' && pi >= 0) { sc.w[pi] = 1; sc.h[pi] = 1; }
-      app.editShape(a, pact === 'ptall' ? withPointScales(before, [], []) : withPointScales(before, sc.w, sc.h));
+      if (pact === 'ptreset' && pi >= 0) { sc.w[pi] = 1; sc.h[pi] = 1; sc.l[pi] = 0; }
+      app.editShape(a, withPointScales(before, pact === 'ptall' ? NO_SCALES : sc));
       app.commitShape(a, before, pact === 'ptall' ? 'Reset points' : 'Reset point');
       props.dataset.id = '';
       app.refreshPanels();
@@ -248,18 +263,19 @@ export function bindLayers(list: HTMLElement, app: App) {
   let startShape: Shape | null = null;
   // the width and height of the selected point of a line
   props.addEventListener('input', e => {
-    const el = e.target as HTMLInputElement, a = app.t?.active, k = el.dataset.pk as 'w' | 'h' | undefined, i = selectedPoint(app);
+    const el = e.target as HTMLInputElement, a = app.t?.active, k = el.dataset.pk as 'w' | 'h' | 'l' | undefined, i = selectedPoint(app);
     if (!a?.shape || !k || i < 0) return;
     startShape ??= a.shape;
-    app.editShape(a, setPointScale(a.shape, k, i, Number(el.value)));
-    el.parentElement!.querySelector('output')!.textContent = pct(Number(el.value));
+    // a point's level is shown as a height, and kept as how far it is from the line's own level
+    app.editShape(a, setPointScale(a.shape, k, i, k === 'l' ? Math.round((Number(el.value) - a.shape.amount) * 10) / 10 : Number(el.value)));
+    el.parentElement!.querySelector('output')!.textContent = k === 'l' ? metres(Number(el.value)) : pct(Number(el.value));
   });
   props.addEventListener('change', e => {
     const el = e.target as HTMLInputElement, a = app.t?.active;
     if (!a?.shape || !el.dataset.pk || !startShape) return;
     const before = startShape;
     startShape = null;
-    app.commitShape(a, before, el.dataset.pk === 'w' ? 'Point width' : 'Point height');
+    app.commitShape(a, before, el.dataset.pk === 'w' ? 'Point width' : el.dataset.pk === 'l' ? 'Point level' : 'Point height');
     // the reset buttons follow
     el.blur(); props.dataset.id = ''; app.refreshPanels();
   });

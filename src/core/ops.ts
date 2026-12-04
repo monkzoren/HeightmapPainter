@@ -42,6 +42,18 @@ const level: OpDef<{ level: number; opacity: number }> = {
   },
 };
 
+/** Like Level, with a level that differs from place to place. Inputs: below, mask (0..1), offset (added to the level). */
+const levelBy: OpDef<{ level: number; opacity: number }> = {
+  id: 'levelby', label: 'Level along a line', inputs: ['below', 'mask', 'offset'], defaults: { level: 0, opacity: 1 },
+  reach: () => 0,
+  cache: false,
+  run([below, m, off], _c, p) {
+    const out = new Float32Array(below.length);
+    for (let i = 0; i < out.length; i++) out[i] = below[i] + (p.level + off[i] - below[i]) * m[i] * p.opacity;
+    return out;
+  },
+};
+
 /** A changed version of the ground, shown as strongly as the mask says. Inputs: below, changed, mask (0..1). */
 const mix: OpDef<{ opacity: number }> = {
   id: 'mix', label: 'Mix', inputs: ['below', 'changed', 'mask'], defaults: { opacity: 1 },
@@ -82,17 +94,17 @@ const heightmask: OpDef<{ lo: number; hi: number }> = {
 };
 
 /** The strength field of a shape (core/shapes.ts). `cell` is the metres per texel it was placed on. */
-const shape: OpDef<ShapeGeo & { cell: number; heights?: boolean }> = {
+const shape: OpDef<ShapeGeo & { cell: number; heights?: boolean | 'level' }> = {
   id: 'shape', label: 'Shape', inputs: [], defaults: { ...geoOf(newShape('hill', 1000, 1000)), cell: 1 },
   reach: () => 0,
-  run: (_in, c, p) => shapeField(p, { ...c, cell: p.cell }, !!p.heights),
+  run: (_in, c, p) => shapeField(p, { ...c, cell: p.cell }, p.heights ?? false),
 };
 
 const one = <P>(id: string, label: string, defaults: P, reach: OpDef<P>['reach'], fn: (h: Float32Array, c: F.Ctx, p: P, prog?: (l: string, f: number) => void) => Float32Array): OpDef<P> =>
   ({ id, label, inputs: ['height'], defaults, reach, run: ([h], c, p, prog) => fn(h, c, p, prog) });
 
 export const OPS: Record<string, OpDef> = Object.fromEntries(([
-  blend, level, mix, shape, slopemask, heightmask,
+  blend, level, levelBy, mix, shape, slopemask, heightmask,
   // three box-blur passes of the rounded radius, each reading that far to both sides
   one<F.SmoothP>('smooth', 'Smooth', { radius: 4, keepDetail: 0 }, p => Math.max(1, Math.round(p.radius)) * 3, F.smooth),
   one<F.TerraceP>('terrace', 'Terraces', { steps: 10, sharpness: 0.6, offset: 0 }, () => 0, F.terrace),
@@ -169,6 +181,10 @@ export function stackGraph(layers: StackLayer[], cell = 1, range = 1): Graph {
         // a process applied to the ground below, kept only inside the shape
         nodes[`f:${l.id}`] = { id: `f:${l.id}`, op: fx.op, params: fx.params, in: [below] };
         nodes[out] = { id: out, op: 'mix', params: { opacity: l.opacity }, in: [below, `f:${l.id}`, src] };
+      } else if (l.shape.mode === 'set' && l.shape.kind === 'line' && l.shape.pl) {
+        // a line whose level changes along it (a sloping road): the level it has at every texel it reaches
+        nodes[`v:${l.id}`] = { id: `v:${l.id}`, op: 'shape', params: { ...geo, cell, heights: 'level' }, in: [] };
+        nodes[out] = { id: out, op: 'levelby', params: { level: l.shape.amount / range, opacity: l.opacity }, in: [below, src, `v:${l.id}`] };
       } else if (l.shape.mode === 'set') nodes[out] = { id: out, op: 'level', params: { level: l.shape.amount / range, opacity: l.opacity }, in: [below, src] };
       else nodes[out] = { id: out, op: 'blend', params: { mode: l.blend, opacity: l.opacity, gain: l.shape.mode === 'fx' ? 0 : l.shape.amount / range }, in: [below, src] };
     }

@@ -9,7 +9,7 @@
 // height, and a handle on the dashed outline beside the point drags its width.
 
 import type { App } from '../app';
-import { SPAN_STEPS, insidePath, linePoints, moveShape, pathCentre, pathMid, pathNearest, pathScales, pointScales, scaledFade, setPointScale, shapePath, simplifyStroke, withPointScales, type ShapeGeo } from '../core/shapes';
+import { NO_SCALES, SPAN_STEPS, insidePath, linePoints, moveShape, pathCentre, pathMid, pathNearest, pathScales, pointScales, scaledFade, setPointScale, shapePath, simplifyStroke, withPointScales, type ShapeGeo } from '../core/shapes';
 import { toast } from './dom';
 import { editShapeNode, selectedShapeNode } from './nodes';
 
@@ -17,8 +17,8 @@ import { editShapeNode, selectedShapeNode } from './nodes';
 type Handle = 'move' | 'rx' | 'ry' | 'falloff' | 'a' | 'b' | 'line' | `p${number}` | `w${number}`;
 const TIP: Record<string, string> = {
   move: 'Drag to move', rx: 'Drag to resize and turn', ry: 'Drag to resize', falloff: 'Drag to widen or narrow the falloff',
-  a: 'Drag this end; click to set its own width and height', b: 'Drag this end; click to set its own width and height', line: 'Drag to bend the line here',
-  p: 'Drag to bend the line; click to set its own width and height; double-click to remove this point', w: 'Drag to make the line wider or narrower at this point',
+  a: 'Drag this end; click to set its own width and height or level', b: 'Drag this end; click to set its own width and height or level', line: 'Drag to bend the line here',
+  p: 'Drag to bend the line; click to set its own width and height or level; double-click to remove this point', w: 'Drag to make the line wider or narrower at this point',
   outline: 'Drag to add a point to the outline here', op: 'Drag to reshape the outline; double-click to remove this point',
 };
 
@@ -62,10 +62,10 @@ function grownOutline(path: number[], r: number): [number, number][] {
 /** Which point of a line a handle moves (0 = its start), or -1. */
 const pointOf = (h: string, s: ShapeGeo) => (h === 'a' ? 0 : h === 'b' ? linePoints(s) - 1 : /^p\d+$/.test(h) ? Number(h.slice(1)) + 1 : -1);
 /** Where point `i` of a line is, in metres. */
-const pointAt = (s: ShapeGeo, i: number): [number, number] => (i <= 0 ? [s.x, s.y] : i >= linePoints(s) - 1 ? [s.x2, s.y2] : [s.pts![2 * i - 2], s.pts![2 * i - 1]]);
+export const pointAt = (s: ShapeGeo, i: number): [number, number] => (i <= 0 ? [s.x, s.y] : i >= linePoints(s) - 1 ? [s.x2, s.y2] : [s.pts![2 * i - 2], s.pts![2 * i - 1]]);
 /** The width factor of a line where its path comes nearest to (x, y). */
 function widthNear(s: ShapeGeo, path: number[], x: number, y: number): number {
-  const sc = pathScales(s, path.length);
+  const sc = pathScales(s, path);
   return sc ? sc.w[pathNearest(path, x, y).seg] : 1;
 }
 
@@ -88,7 +88,7 @@ function curveOutline(path: number[], r0: number, w?: ArrayLike<number>): [numbe
     TX[k] = vx / L; TY[k] = vy / L; D[k] = Math.max(-1, Math.min(1, (R[b] - R[a]) / L));
   }
   // on the inside of a bend, and beside a much wider part, the offset lies inside the line: keep only what is on the real outline
-  const add = (x: number, y: number, r: number) => { if (w ? scaledFade(path, { w, h: w }, 0, r0, x, y).t >= 0.985 : pathNearest(path, x, y).d >= r * 0.985) pts.push([x, y]); };
+  const add = (x: number, y: number, r: number) => { if (w ? scaledFade(path, { w }, 0, r0, x, y).t >= 0.985 : pathNearest(path, x, y).d >= r * 0.985) pts.push([x, y]); };
   const side = (k: number, sign: number) => {
     const d = D[k], c = Math.sqrt(1 - d * d), r = R[k];
     if (c > 0.05) add(X[k] - TX[k] * r * d + TY[k] * r * c * sign, Y[k] - TY[k] * r * d - TX[k] * r * c * sign, r);
@@ -113,7 +113,7 @@ function outline(s: ShapeGeo, grow: number): [number, number][] {
   const [ax, ay] = axes(s), pts: [number, number][] = [];
   const at = (cx: number, cy: number, u: number, v: number) => pts.push([cx + ax[0] * u + ay[0] * v, cy + ax[1] * u + ay[1] * v]);
   if (s.kind === 'poly') return grownOutline(shapePath(s), grow);
-  if (s.kind === 'line') { const p = shapePath(s); return curveOutline(p, Math.abs(s.rx) + grow, pathScales(s, p.length)?.w); }
+  if (s.kind === 'line') { const p = shapePath(s); return curveOutline(p, Math.abs(s.rx) + grow, pathScales(s, p)?.w); }
   const rx = Math.abs(s.rx), ry = Math.abs(s.ry);
   if (s.kind === 'ellipse') {
     for (let k = 0; k < 56; k++) { const a = (2 * Math.PI * k) / 56; at(s.x, s.y, Math.cos(a) * (rx + grow), Math.sin(a) * (ry + grow)); }
@@ -151,7 +151,7 @@ function handles(s: ShapeGeo, sel = -1): [Handle, number, number][] {
       const j = Math.min(sp.length / 2 - 1, sel * (pts.length ? SPAN_STEPS : 1)), a = Math.max(0, j - 1), b = Math.min(sp.length / 2 - 1, j + 1);
       const vx = sp[2 * b] - sp[2 * a], vy = sp[2 * b + 1] - sp[2 * a + 1], L = Math.hypot(vx, vy) || 1, r = (rx + s.falloff) * pointScales(s).w[sel], [x, y] = pointAt(s, sel);
       // on the side where the outline really runs (in a bend the other side lies inside the line), and not on top of the falloff handle
-      const sc = pathScales(s, sp.length), free = (k: number) => !sc || scaledFade(sp, sc, 0, rx + s.falloff, x - (vy / L) * r * k, y + (vx / L) * r * k).t >= 0.985;
+      const sc = pathScales(s, sp), free = (k: number) => !sc || scaledFade(sp, sc, 0, rx + s.falloff, x - (vy / L) * r * k, y + (vx / L) * r * k).t >= 0.985;
       const taken = Math.hypot(x - (vy / L) * r - (m.x - nx * (rx + s.falloff) * wm), y + (vx / L) * r - (m.y - ny * (rx + s.falloff) * wm)) < r * 0.2;
       const side = (free(1) && !taken) || !free(-1) ? 1 : -1;
       out.push([`w${sel}`, x - (vy / L) * r * side, y + (vx / L) * r * side]);
@@ -190,14 +190,15 @@ function dragged(h: Handle, s0: ShapeGeo, gx: number, gy: number, mx: number, my
       const at = insertAt(s0, gx, gy);
       s.pts = [...(s0.pts ?? [])];
       s.pts.splice(at * 2, 0, mx, my);
-      if (!poly && (s0.pw || s0.ph)) {
+      if (!poly && (s0.pw || s0.ph || s0.pl)) {
         // the new point starts as wide and as high as the line was there
-        const sp = shapePath(s0), ps = pathScales(s0, sp.length)!, j = pathNearest(sp, gx, gy).seg, sc = pointScales(s0);
+        const sp = shapePath(s0), ps = pathScales(s0, sp)!, j = pathNearest(sp, gx, gy).seg, sc = pointScales(s0);
         const vx = sp[2 * j + 2] - sp[2 * j], vy = sp[2 * j + 3] - sp[2 * j + 1], L2 = vx * vx + vy * vy;
         const u = L2 > 0 ? Math.min(1, Math.max(0, ((gx - sp[2 * j]) * vx + (gy - sp[2 * j + 1]) * vy) / L2)) : 0;
         sc.w.splice(at + 1, 0, Math.round((ps.w[j] + (ps.w[j + 1] - ps.w[j]) * u) * 100) / 100);
         sc.h.splice(at + 1, 0, Math.round((ps.h[j] + (ps.h[j + 1] - ps.h[j]) * u) * 100) / 100);
-        return withPointScales(s, sc.w, sc.h);
+        sc.l.splice(at + 1, 0, Math.round((ps.l[j] + (ps.l[j + 1] - ps.l[j]) * u) * 10) / 10);
+        return withPointScales(s, sc);
       }
       return s;
     }
@@ -315,7 +316,7 @@ function drawStroke(app: App, tg: Target, e: PointerEvent) {
     const tol = Math.max(2 * t.cell, Math.hypot(xb - xa, yb - ya) * 0.015);
     const p = simplifyStroke(raw, tol), n = p.length;
     // a new path has new points: the widths and heights of the old ones do not carry over
-    if (before.kind === 'line') tg.edit({ ...withPointScales(before, [], []), x: p[0], y: p[1], x2: p[n - 2], y2: p[n - 1], pts: p.slice(2, n - 2) });
+    if (before.kind === 'line') tg.edit({ ...withPointScales(before, NO_SCALES), x: p[0], y: p[1], x2: p[n - 2], y2: p[n - 1], pts: p.slice(2, n - 2) });
     else {
       // a loop: where the stroke comes back to its start, the two ends are one point
       const pts = n > 6 && Math.hypot(p[n - 2] - p[0], p[n - 1] - p[1]) < tol * 4 ? p.slice(0, n - 2) : p;
@@ -396,8 +397,8 @@ export function bindGizmo(app: App) {
     if (next.kind === 'line') {
       // its width and height go with it
       const sc = pointScales(tg.geo);
-      sc.w.splice(i + 1, 1); sc.h.splice(i + 1, 1);
-      next = withPointScales(next, sc.w, sc.h);
+      sc.w.splice(i + 1, 1); sc.h.splice(i + 1, 1); sc.l.splice(i + 1, 1);
+      next = withPointScales(next, sc);
       picked = null;
     }
     tg.edit(next);

@@ -32,6 +32,12 @@ export interface ShapeGeo {
    */
   pw?: number[];
   ph?: number[];
+  /**
+   * A line that levels the ground only: how many metres above (or below) the line's level the
+   * ground is pulled to at each of its points. Absent = 0 everywhere: one level. In between the
+   * points the level runs smoothly from one to the next without overshooting, so a road can slope.
+   */
+  pl?: number[];
   /** Half size along its own axes. A line uses rx as its half width. */
   rx: number; ry: number;
   /** Rotation in degrees (ellipse, rectangle). */
@@ -165,8 +171,8 @@ export function geoOf(s: Shape): ShapeGeo {
 
 /** The geometry of a shape's area: without the heights along a line, which do not change where it is. */
 export function areaOf<T extends ShapeGeo>(s: T): T {
-  if (!s.ph) return s;
-  const { ph: _h, ...rest } = s;
+  if (!s.ph && !s.pl) return s;
+  const { ph: _h, pl: _l, ...rest } = s;
   return rest as T;
 }
 
@@ -176,29 +182,56 @@ export const PT_WIDTH: [number, number] = [0.1, 4], PT_HEIGHT: [number, number] 
 /** How many points a line has: its two ends and its bend points. */
 export const linePoints = (s: ShapeGeo) => (s.pts?.length ?? 0) / 2 + 2;
 
-/** The width and height factors of every point of a line, 1 where none is set. */
-export function pointScales(s: ShapeGeo): { w: number[]; h: number[] } {
-  const n = linePoints(s), get = (a: number[] | undefined, lim: [number, number]) =>
-    Array.from({ length: n }, (_v, i) => { const v = a?.[i]; return typeof v === 'number' && isFinite(v) ? Math.min(lim[1], Math.max(lim[0], v)) : 1; });
-  return { w: get(s.pw, PT_WIDTH), h: get(s.ph, PT_HEIGHT) };
+/** What every point of a line has of its own: width and height factors (1 where none is set) and a level offset in metres (0). */
+export interface PointScales { w: number[]; h: number[]; l: number[] }
+export function pointScales(s: ShapeGeo): PointScales {
+  const n = linePoints(s), get = (a: number[] | undefined, lo: number, hi: number, def: number) =>
+    Array.from({ length: n }, (_v, i) => { const v = a?.[i]; return typeof v === 'number' && isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def; });
+  return { w: get(s.pw, PT_WIDTH[0], PT_WIDTH[1], 1), h: get(s.ph, PT_HEIGHT[0], PT_HEIGHT[1], 1), l: get(s.pl, -Infinity, Infinity, 0) };
 }
 
-/** The line with these factors at its points; a list of all ones is not stored. */
-export function withPointScales<T extends ShapeGeo>(s: T, w: number[], h: number[]): T {
-  const { pw: _w, ph: _h, ...rest } = s, out = rest as T;
+/** The line with these values at its points; a list that changes nothing is not stored. Empty lists clear them. */
+export function withPointScales<T extends ShapeGeo>(s: T, sc: PointScales): T {
+  const { pw: _w, ph: _h, pl: _l, ...rest } = s, out = rest as T;
   if (s.kind !== 'line') return out;
-  if (w.some(v => v !== 1)) out.pw = w;
-  if (h.some(v => v !== 1)) out.ph = h;
+  if (sc.w.some(v => v !== 1)) out.pw = sc.w;
+  if (sc.h.some(v => v !== 1)) out.ph = sc.h;
+  if (sc.l.some(v => v !== 0)) out.pl = sc.l;
   return out;
 }
+/** A line with nothing of their own at its points. */
+export const NO_SCALES: PointScales = { w: [], h: [], l: [] };
 
-/** The line with one factor of one point changed. */
-export function setPointScale<T extends ShapeGeo>(s: T, which: 'w' | 'h', i: number, v: number): T {
+/** The line with one value of one point changed. */
+export function setPointScale<T extends ShapeGeo>(s: T, which: 'w' | 'h' | 'l', i: number, v: number): T {
   const sc = pointScales(s);
   if (i < 0 || i >= sc.w.length) return s;
-  const lim = which === 'w' ? PT_WIDTH : PT_HEIGHT;
+  const lim = which === 'w' ? PT_WIDTH : which === 'h' ? PT_HEIGHT : [-Infinity, Infinity];
   sc[which][i] = Math.min(lim[1], Math.max(lim[0], v));
-  return withPointScales(s, sc.w, sc.h);
+  return withPointScales(s, sc);
+}
+
+/**
+ * Values `ys` at positions `xs` (rising), read at `x`: a smooth curve through them that never
+ * goes above or below the values around it (a monotone cubic), so a road that only climbs from
+ * point to point only climbs in between too.
+ */
+function smoothThrough(xs: number[], ys: number[]): (x: number) => number {
+  const n = xs.length, d: number[] = [], m: number[] = new Array(n).fill(0);
+  for (let k = 0; k < n - 1; k++) d.push((ys[k + 1] - ys[k]) / Math.max(1e-9, xs[k + 1] - xs[k]));
+  m[0] = d[0]; m[n - 1] = d[n - 2];
+  for (let k = 1; k < n - 1; k++) m[k] = d[k - 1] * d[k] <= 0 ? 0 : (d[k - 1] + d[k]) / 2;
+  for (let k = 0; k < n - 1; k++) {
+    if (d[k] === 0) { m[k] = m[k + 1] = 0; continue; }
+    const a = m[k] / d[k], b = m[k + 1] / d[k], q = a * a + b * b;
+    if (q > 9) { const tau = 3 / Math.sqrt(q); m[k] = tau * a * d[k]; m[k + 1] = tau * b * d[k]; }
+  }
+  return x => {
+    let k = 0;
+    while (k < n - 2 && x > xs[k + 1]) k++;
+    const hx = Math.max(1e-9, xs[k + 1] - xs[k]), t = Math.min(1, Math.max(0, (x - xs[k]) / hx)), t2 = t * t, t3 = t2 * t;
+    return (2 * t3 - 3 * t2 + 1) * ys[k] + (t3 - 2 * t2 + t) * hx * m[k] + (-2 * t3 + 3 * t2) * ys[k + 1] + (t3 - t2) * hx * m[k + 1];
+  };
 }
 
 /**
@@ -206,33 +239,43 @@ export function setPointScale<T extends ShapeGeo>(s: T, which: 'w' | 'h', i: num
  * or null if the line is the same all along. From one of the line's points to the next they ease
  * (no kink at a point); a straight line with only its two ends tapers evenly.
  */
-export function pathScales(s: ShapeGeo, pathLen: number): { w: Float32Array; h: Float32Array; maxW: number } | null {
-  if (s.kind !== 'line' || (!s.pw && !s.ph)) return null;
-  const sc = pointScales(s), n = sc.w.length, m = pathLen / 2;
-  const w = new Float32Array(m), h = new Float32Array(m), per = n > 2 ? SPAN_STEPS : 1;
+export function pathScales(s: ShapeGeo, path: ArrayLike<number>): { w: Float32Array; h: Float32Array; l: Float32Array; maxW: number } | null {
+  if (s.kind !== 'line' || (!s.pw && !s.ph && !s.pl)) return null;
+  const sc = pointScales(s), n = sc.w.length, m = path.length / 2;
+  const w = new Float32Array(m), h = new Float32Array(m), l = new Float32Array(m), per = n > 2 ? SPAN_STEPS : 1;
   for (let j = 0; j < m; j++) {
     const i = Math.min(n - 2, Math.floor(j / per)), u = j / per - i, e = u * u * (3 - 2 * u);
     w[j] = sc.w[i] + (sc.w[i + 1] - sc.w[i]) * e;
     h[j] = sc.h[i] + (sc.h[i + 1] - sc.h[i]) * e;
   }
-  return { w, h, maxW: Math.max(...sc.w) };
+  if (s.pl) {
+    // the level follows the distance along the path, so the slope is even where the points are unevenly spaced
+    const run = new Float64Array(m);
+    for (let j = 1; j < m; j++) run[j] = run[j - 1] + Math.hypot(path[2 * j] - path[2 * j - 2], path[2 * j + 1] - path[2 * j - 1]);
+    const at = smoothThrough(sc.l.map((_v, i) => run[Math.min(m - 1, i * per)]), sc.l);
+    for (let j = 0; j < m; j++) l[j] = at(run[j]);
+  }
+  return { w, h, l, maxW: Math.max(...sc.w) };
 }
 
 /**
  * Where (px, py) lies across a line whose width changes along it: how far through the fade (0 or
- * less on the flat top, 1 at the end of the falloff), and the height factor there. Every piece
- * of the path is as wide as the factors at its two ends say; the piece that reaches furthest counts.
+ * less on the flat top, 1 at the end of the falloff), and on which piece of the path, how far
+ * along it (`seg`, `u`: for reading the height or level there with `along`). Every piece of the
+ * path is as wide as the factors at its two ends say; the piece that reaches furthest counts.
  */
-export function scaledFade(path: ArrayLike<number>, sc: { w: ArrayLike<number>; h: ArrayLike<number> }, r: number, F: number, px: number, py: number, only?: ArrayLike<number>, count = only ? only.length : path.length / 2 - 1): { t: number; h: number } {
-  let best = Infinity, bh = 1;
+export function scaledFade(path: ArrayLike<number>, sc: { w: ArrayLike<number> }, r: number, F: number, px: number, py: number, only?: ArrayLike<number>, count = only ? only.length : path.length / 2 - 1): { t: number; seg: number; u: number } {
+  let best = Infinity, bs = 0, bu = 0;
   for (let k = 0; k < count; k++) {
     const i = only ? only[k] : k, ax = path[2 * i], ay = path[2 * i + 1], vx = path[2 * i + 2] - ax, vy = path[2 * i + 3] - ay, L2 = vx * vx + vy * vy;
     const u = L2 > 0 ? Math.min(1, Math.max(0, ((px - ax) * vx + (py - ay) * vy) / L2)) : 0;
     const w = sc.w[i] + (sc.w[i + 1] - sc.w[i]) * u, t = (Math.hypot(px - ax - vx * u, py - ay - vy * u) - r * w) / (F * w);
-    if (t < best) { best = t; bh = sc.h[i] + (sc.h[i + 1] - sc.h[i]) * u; }
+    if (t < best) { best = t; bs = i; bu = u; }
   }
-  return { t: best, h: bh };
+  return { t: best, seg: bs, u: bu };
 }
+/** A value given per point of a path, read `u` of the way along piece `seg`. */
+export const along = (v: ArrayLike<number>, seg: number, u: number) => v[seg] + (v[seg + 1] - v[seg]) * u;
 
 /** The shape moved by (dx, dy) metres. */
 export function moveShape<T extends ShapeGeo>(s: T, dx: number, dy: number): T {
@@ -362,7 +405,7 @@ const PROFILE_FN: Record<Profile, (s: number) => number> = {
 export function fadeAt(s: ShapeGeo, px: number, py: number): number {
   const F = Math.max(1e-6, s.falloff);
   if (s.kind === 'line') {
-    const p = shapePath(s), sc = pathScales(s, p.length);
+    const p = shapePath(s), sc = pathScales(s, p);
     return sc ? scaledFade(p, sc, Math.abs(s.rx), F, px, py).t : (pathNearest(p, px, py).d - Math.abs(s.rx)) / F;
   }
   if (s.kind === 'poly') {
@@ -391,9 +434,11 @@ export function fadeAt(s: ShapeGeo, px: number, py: number): number {
 
 /**
  * Strength of the shape (0..1) over a window of the field. With `heights`, a line's strength is
- * also multiplied by its height factor along it (`ph`), so it can be more than 1.
+ * also multiplied by its height factor along it (`ph`), so it can be more than 1. With 'level',
+ * the field is instead how far above the line's level each texel it reaches is pulled to (`pl`),
+ * as a fraction of the height range.
  */
-export function shapeField(s: ShapeGeo, c: Ctx, heights = false): Float32Array {
+export function shapeField(s: ShapeGeo, c: Ctx, heights: boolean | 'level' = false): Float32Array {
   const out = new Float32Array(c.w * c.h), ox = c.ox ?? 0, oy = c.oy ?? 0, cell = c.cell;
   const b = shapeBounds(s, cell, c.fw ?? c.w, c.fh ?? c.h);
   if (!b) return out;
@@ -406,12 +451,13 @@ export function shapeField(s: ShapeGeo, c: Ctx, heights = false): Float32Array {
     if (rough > 0) t += (fractal(px / rs, py / rs, o) - 0.5) * 2 * rough;
     if (t < 1) out[y * c.w + x] = (t <= 0 ? 1 : prof(1 - t)) * gain;
   };
+  if (heights === 'level' && !(s.kind === 'line' && s.pl)) return out;
   if (s.kind === 'line' || s.kind === 'poly') {
     // a curve is many straight pieces: work in tiles, each looking only at the pieces that can reach it
     const closed = s.kind === 'poly', path = shapePath(s), segs = path.length / 2 - 1;
     if (segs < 1) return out;
     const near = new Int32Array(segs);
-    const sc = pathScales(s, path.length);
+    const sc = pathScales(s, path), level = heights === 'level', range = Math.max(1e-9, c.range);
     const F = Math.max(1e-6, s.falloff), r = closed ? 0 : Math.abs(s.rx), T = 16, reach = (r + F * (1 + rough)) * (sc ? Math.max(1, sc.maxW) : 1) + Math.SQRT1_2 * T * cell;
     // an outline: where it crosses each row of texels, so a texel knows whether it is inside by counting crossings to its left
     const rows: number[][] = [];
@@ -440,7 +486,12 @@ export function shapeField(s: ShapeGeo, c: Ctx, heights = false): Float32Array {
       }
       for (let y = ty; y <= ye; y++) for (let x = tx; x <= xe; x++) {
         const px = (x + ox) * cell, py = (y + oy) * cell;
-        if (sc) { const f = scaledFade(path, sc, r, F, px, py, near, n); put(x, y, px, py, f.t, heights ? f.h : 1); continue; }
+        if (sc) {
+          const f = scaledFade(path, sc, r, F, px, py, near, n);
+          // the level is wanted wherever the area can reach, however its rough edge falls
+          if (level) { if (f.t < 1 + rough) out[y * c.w + x] = along(sc.l, f.seg, f.u) / range; } else put(x, y, px, py, f.t, heights ? along(sc.h, f.seg, f.u) : 1);
+          continue;
+        }
         const d = pathNearest(path, px, py, near, n).d;
         put(x, y, px, py, (closed ? (inside(y, px) ? -d : d) : d - r) / F);
       }

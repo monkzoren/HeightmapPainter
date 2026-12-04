@@ -1,4 +1,4 @@
-Heightmap Painter 0.5.1
+Heightmap Painter 0.5.2
 
 ## Downloads
 - **Windows:** `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer. Uses the WebView2 runtime that ships with Windows 10/11.
@@ -8,7 +8,10 @@ Heightmap Painter 0.5.1
 
 Builds are not code-signed yet: on Windows choose **More info → Run anyway** at the SmartScreen prompt; on macOS right-click → Open.
 
-## New since 0.5.1
+## New in 0.5.2
+- **A ridge that changes along its length:** click a point of a ridge (or any line shape) and the layer's properties show that point's own **Height** and **Width**, as a share of the line's. The line runs smoothly from one point to the next, so a ridge can swell, pinch and run out to nothing; a ridge that drops from point to point drops evenly, without a step at each point. The selected point also gets a handle on the dashed outline to drag its width. The line's own Height and Width still scale all of it. No plugin change.
+- **Roads that slope:** on a line set to **Level**, a selected point has its own **Level** instead. The ground is pulled to a height that runs smoothly from point to point and never overshoots, level across the line. **To ground** gives a point the height of the terrain under it, **All to ground** does it for every point, so a road follows the land. The line's own Level moves all of it.
+- **A side panel that folds:** click **Layers** or **Surface** to fold that card down to its title, and the other one gets the height. Each workspace remembers its own. Inside the cards, **Shape**, **Biome and surface**, **Surfaces** and every surface section fold too and stay the way you left them. In the Surface workspace the surface list and the looks now scroll with the rest, and the card you select in gets the room: selecting a layer folds the Surface card, selecting a surface folds the layers, and a click on a card's title swaps them (**Settings → Side panel** turns that off).
 - **A full node editor:** the canvas pans (middle-drag or Space-drag) and zooms (wheel), with an overview map in the corner. A **library** on the left lists every node (search, click, or drag one onto the canvas); a **settings panel** on the right shows the selected node with number fields, what feeds each input, and what the graph is doing. **Right-click** anything for what can be done with it: the canvas (add, paste, tidy up), a node (duplicate, copy, disconnect, remove but keep the wiring, reset), a connection (insert a node on it, delete), a dot (add a node wired to it). Select several nodes with a drag or Shift-click and move, copy, paste (also into another graph), duplicate or delete them together. Drop a connection on the empty canvas to pick the node it should go to; drag a connected input's dot to move or remove its wire. **Tab** or a double-click searches for a node to add; **Tidy up** lays the graph out in columns; the editor can fill the window.
 - **Every node shows its result:** a small preview in each node (heights lit like the terrain, masks as black to white), and a larger one in the settings panel. They follow the sliders as you drag, also for nodes the result does not use yet. An erosion node shows its last result until the new one is ready. The image button in the editor's toolbar hides them. Nodes are taller for it: if an older graph now overlaps, press **Tidy up**.
 

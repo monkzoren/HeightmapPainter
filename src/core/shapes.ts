@@ -431,6 +431,39 @@ export function fadeAt(s: ShapeGeo, px: number, py: number): number {
   return (lo + hi) / 2;
 }
 
+const RIMS = new Map<string, number[]>();
+/**
+ * Points (x, y in metres, one after the other) along the end of a shape's falloff: its outer
+ * outline, without the roughness. Read off the fade on a coarse grid, so it works for every kind
+ * of shape; kept for the last shapes asked for.
+ */
+export function rimPoints(s: ShapeGeo): number[] {
+  const { ph: _h, pl: _l, rough: _r, roughScale: _rs, seed: _s, profile: _p, ...g } = s, key = JSON.stringify(g);
+  const had = RIMS.get(key);
+  if (had) return had;
+  const geo = { ...s, rough: 0 }, pts: number[] = [];
+  const wide = s.kind === 'line' && s.pw ? Math.max(1, ...pointScales(s).w) : 1;
+  const e = ((s.kind === 'poly' ? 0 : s.kind === 'line' ? Math.abs(s.rx) : Math.hypot(s.rx, s.ry)) + s.falloff) * wide;
+  let xa = s.x, xb = s.x, ya = s.y, yb = s.y;
+  if (s.kind === 'line' || s.kind === 'poly') {
+    const p = shapePath(s);
+    for (let i = 0; i < p.length; i += 2) { xa = Math.min(xa, p[i]); xb = Math.max(xb, p[i]); ya = Math.min(ya, p[i + 1]); yb = Math.max(yb, p[i + 1]); }
+  }
+  xa -= e; xb += e; ya -= e; yb += e;
+  const N = 64, step = Math.max(1e-6, Math.max(xb - xa, yb - ya) / N), nx = Math.ceil((xb - xa) / step) + 3, ny = Math.ceil((yb - ya) / step) + 3;
+  const inside = new Uint8Array(nx * ny);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) if (fadeAt(geo, xa + (i - 1) * step, ya + (j - 1) * step) < 1) inside[j * nx + i] = 1;
+  // the outermost grid points still inside
+  for (let j = 1; j < ny - 1; j++) for (let i = 1; i < nx - 1; i++) {
+    const k = j * nx + i;
+    if (inside[k] && !(inside[k - 1] && inside[k + 1] && inside[k - nx] && inside[k + nx])) pts.push(xa + (i - 1) * step, ya + (j - 1) * step);
+  }
+  if (!pts.length) pts.push(s.x, s.y);
+  if (RIMS.size >= 64) RIMS.delete(RIMS.keys().next().value!);
+  RIMS.set(key, pts);
+  return pts;
+}
+
 /**
  * Strength of the shape (0..1) over a window of the field. With `heights`, a line's strength is
  * also multiplied by its height factor along it (`ph`), so it can be more than 1. With 'level',

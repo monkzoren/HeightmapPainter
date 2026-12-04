@@ -10,7 +10,7 @@ import type { Blend } from './terrain';
 import { areaOf, biomeGeo, geoOf, newShape, shapeField, type Shape, type ShapeGeo } from './shapes';
 import { BELOW, liveNodes, type NodeGraph } from './nodegraph';
 
-export interface BlendP { mode: Blend; opacity: number; /** Multiplies the layer before blending (a shape's height). Default 1. */ gain?: number }
+export interface BlendP { mode: Blend; opacity: number; /** Multiplies the layer before blending (a shape's height). Default 1. */ gain?: number; /** Added to the layer after the gain (the ground a shape's height is measured from). Default 0. */ base?: number }
 
 /** A layer over what is below it. Inputs: below, layer. */
 const blend: OpDef<BlendP> = {
@@ -21,21 +21,28 @@ const blend: OpDef<BlendP> = {
 };
 
 function blendOver(below: Float32Array, d: Float32Array, p: BlendP, mask?: Float32Array): Float32Array {
-  const out = new Float32Array(below.length), a = p.opacity, g = p.gain ?? 1;
-  if (g !== 1) { const s = new Float32Array(d.length); for (let i = 0; i < s.length; i++) s[i] = d[i] * g; d = s; }
+  const out = new Float32Array(below.length), a = p.opacity, g = p.gain ?? 1, b = p.base ?? 0;
+  if (g !== 1 || b !== 0) { const s = new Float32Array(d.length); for (let i = 0; i < s.length; i++) s[i] = d[i] * g + b; d = s; }
   switch (p.mode) {
     case 'add': for (let i = 0; i < out.length; i++) out[i] = below[i] + d[i] * a; break;
     case 'normal': for (let i = 0; i < out.length; i++) out[i] = below[i] + (d[i] - below[i]) * a; break;
     case 'max': for (let i = 0; i < out.length; i++) { const c = below[i]; out[i] = d[i] > c ? c + (d[i] - c) * a : c; } break;
     case 'min': for (let i = 0; i < out.length; i++) { const c = below[i]; out[i] = d[i] < c ? c + (d[i] - c) * a : c; } break;
   }
-  if (mask) for (let i = 0; i < out.length; i++) { const m = mask[i]; if (!(m >= 1)) out[i] = m > 0 ? below[i] + (out[i] - below[i]) * m : below[i]; }
+  // the mask eases in over the outer part of the fade (1 - (1 - m)^4), so most of the slope keeps its own form
+  if (mask) for (let i = 0; i < out.length; i++) {
+    const m = mask[i];
+    if (m >= 1) continue;
+    if (!(m > 0)) { out[i] = below[i]; continue; }
+    const q = (1 - m) * (1 - m);
+    out[i] = below[i] + (out[i] - below[i]) * (1 - q * q);
+  }
   return out;
 }
 
 /**
- * A layer over what is below it, as strongly as the mask says (0..1): where the mask is 0 the
- * ground stays as it is. This is how a shape is blended with Replace, Max or Min, where "no
+ * A layer over what is below it, inside the mask (0..1): where the mask is 0 the ground stays
+ * as it is, and from there the layer eases in. This is how a shape is blended with Replace, Max or Min, where "no
  * shape" is not the same as "height 0"; fading with the mask keeps the edge free of a step.
  * Inputs: below, layer, mask.
  */
@@ -150,6 +157,13 @@ export function runWhole(id: string, inputs: Float32Array[], c: F.Ctx, params: a
   return op.run(inputs, c, params, prog);
 }
 
+/**
+ * Tells stackGraph the height (as stored, 0..1 of the range) a shape's own height is measured
+ * from when it is blended with Replace, Max or Min: the ground at its rim. `below` is the stack
+ * under the layer (null: nothing), `geo` the shape's area. Without it that height is 0.
+ */
+export type GroundAt = (layer: StackLayer, geo: ShapeGeo, below: Graph | null) => number;
+
 /** What stackGraph needs to know about a layer. */
 export interface StackLayer { id: string; blend: Blend; opacity: number; visible: boolean; shape?: Shape; graph?: NodeGraph; biome?: unknown }
 
@@ -159,7 +173,7 @@ export interface StackLayer { id: string; blend: Blend; opacity: number; visible
  * terrain's metres per texel and metres for height 1; shapes need them. Evaluating the graph
  * gives what Terrain.composite gives.
  */
-export function stackGraph(layers: StackLayer[], cell = 1, range = 1): Graph {
+export function stackGraph(layers: StackLayer[], cell = 1, range = 1, ground?: GroundAt): Graph {
   const nodes: Record<string, GNode> = {};
   let below: string | null = null;
   for (const l of layers) {
@@ -203,9 +217,11 @@ export function stackGraph(layers: StackLayer[], cell = 1, range = 1): Graph {
         nodes[out] = { id: out, op: 'levelby', params: { level: l.shape.amount / range, opacity: l.opacity }, in: [below, src, `v:${l.id}`] };
       } else if (l.shape.mode === 'set') nodes[out] = { id: out, op: 'level', params: { level: l.shape.amount / range, opacity: l.opacity }, in: [below, src] };
       else {
-        const params = { mode: l.blend, opacity: l.opacity, gain: l.shape.mode === 'fx' ? 0 : l.shape.amount / range };
+        const params: BlendP = { mode: l.blend, opacity: l.opacity, gain: l.shape.mode === 'fx' ? 0 : l.shape.amount / range };
         if (l.blend === 'add') nodes[out] = { id: out, op: 'blend', params, in: [below, src] };
         else {
+          // the shape's height counts from the ground at its rim, not from 0
+          if (ground && l.shape.mode === 'add') params.base = ground(l, areaOf(geo), below ? { nodes, out: below } : null);
           // Replace, Max, Min: only inside the shape, fading out across its falloff, or the 0 around it would count as a height
           let area = src;
           if (tall) { area = `a:${l.id}`; nodes[area] = { id: area, op: 'shape', params: { ...areaOf(geo), cell }, in: [] }; } // a line's height can be 0 where the line still is

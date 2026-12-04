@@ -263,7 +263,7 @@ export class App {
   regionChanged(r: Rect) {
     const t = this.t;
     if (!t) return;
-    t.composite(r);
+    r = t.composite(r); // may be more than asked for: a shape above that follows the ground
     this.pruneHeavy();
     this.r.updateRect(r);
     this.heightChanged();

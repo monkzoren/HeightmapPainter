@@ -1,6 +1,8 @@
 // Surface (sediment & albedo) settings: every slider of the original painter,
 // with metadata so the inspector can build its controls from this table.
 
+import { moveShape, shapeField, type ShapeGeo } from './shapes';
+
 export const DEFAULT_COLORS = ['#d0a286', '#b38b75', '#be8e7a', '#caaa8c', '#d3a98d']; // layer 0..4
 export const DEFAULT_TINTS = ['#bd7b6b', '#725a61']; // warm, cool
 
@@ -164,3 +166,124 @@ export const LOOKS: { id: string; label: string; patch: Partial<SurfaceSettings>
     },
   },
 ];
+
+// ---------------------------------------------------------------- surfaces
+// A terrain has one base surface (the settings above, covering everything) and any number of
+// surfaces over it. Each has a look of its own and a mask that says where it shows: the areas of
+// shape layers, what was painted, the whole terrain, optionally limited to a height or slope
+// range. They are laid over the base in order, like layers. The analysis (water, wind) is one
+// and the same for all of them.
+
+/** The settings a surface has of its own: colours, colour model and everything that only changes how the analysis is coloured. */
+export const LOOK_KEYS: (keyof SurfaceSettings)[] = [
+  ...SURFACE_SECTIONS.flatMap(s => s.sliders).filter(s => s.kind === 'live').map(s => s.key), 'colors', 'tints', 'model',
+];
+export type SurfaceLook = Partial<SurfaceSettings>;
+
+/** A copy of the look in some settings (or of a patch: keys it does not have are left out). */
+export function lookOf(S: Partial<SurfaceSettings>): SurfaceLook {
+  const out: any = {};
+  for (const k of LOOK_KEYS) if (S[k] !== undefined) out[k] = Array.isArray(S[k]) ? (S[k] as string[]).slice() : S[k];
+  return out;
+}
+
+export interface SurfaceLayer {
+  id: string; name: string; visible: boolean; opacity: number;
+  /** 'areas': shows in the areas of the chosen shape layers and where it was painted. 'all': the whole terrain. */
+  cover: 'areas' | 'all';
+  /** Ids of the shape layers whose area it covers. */
+  areas: string[];
+  /** True once its mask was painted on. */
+  painted: boolean;
+  /** Only between these heights (metres) / slopes (degrees). null = no limit. */
+  height: [number, number] | null;
+  slope: [number, number] | null;
+  /** Width of the fade at those limits, 0..1. */
+  soft: number;
+  /** How much the limits are broken up so they do not follow a contour line, 0..1. */
+  rough: number;
+  look: SurfaceLook;
+}
+
+let surfSeq = 0;
+export function newSurface(name: string, from: Partial<SurfaceSettings>, o: Partial<SurfaceLayer> = {}): SurfaceLayer {
+  return {
+    id: `s${Date.now().toString(36)}${(surfSeq++).toString(36)}${Math.random().toString(36).slice(2, 6)}`, name, visible: true, opacity: 1,
+    cover: 'areas', areas: [], painted: false, height: null, slope: null, soft: 0.3, rough: 0.4, look: lookOf(from), ...o,
+  };
+}
+
+/** Longest side of a surface mask, in texels. Masks are soft, so they need no more. */
+export const MASK_MAX = 1024;
+export function maskSize(w: number, h: number): { W: number; H: number } {
+  const k = Math.min(1, MASK_MAX / Math.max(w, h));
+  return { W: Math.max(1, Math.round(w * k)), H: Math.max(1, Math.round(h * k)) };
+}
+
+// A mask is RGBA8: R the area of the surface's shapes (worked out, not stored by hand),
+// G painted in, B painted out. Where it shows = max(R, G) × (1 − B).
+
+/**
+ * Writes the shapes' area into a mask's R channel. The mask covers a terrain `tw` × `th` texels
+ * of `cell` metres; shapes are in metres. Every edge fades over at least two mask texels.
+ */
+export function maskAreas(M: Uint8Array, W: number, H: number, shapes: ShapeGeo[], tw: number, th: number, cell: number) {
+  for (let i = 0; i < W * H; i++) M[i * 4] = 0;
+  // mask texel j has its centre at terrain texel (j + 0.5) × tw / W − 0.5
+  const kx = tw / W, ky = th / H, mc = cell * kx, offX = (0.5 * kx - 0.5) * cell, offY = (0.5 * ky - 0.5) * cell;
+  for (const s of shapes) {
+    const g = { ...moveShape(s, -offX, -offY), falloff: Math.max(s.falloff, 2 * mc) };
+    const f = shapeField(g, { w: W, h: H, cell: mc, range: 1 });
+    for (let i = 0; i < W * H; i++) { const v = Math.round(f[i] * 255); if (v > M[i * 4]) M[i * 4] = v; }
+  }
+}
+
+/**
+ * One brush stamp on a mask: paints the surface in, or out with `erase`. `fall(d)` is the brush
+ * profile (1 in the middle, 0 at distance 1). Returns the texels it changed (inclusive), or null.
+ */
+export function stampMask(M: Uint8Array, W: number, H: number, cx: number, cy: number, r: number, amount: number, erase: boolean, fall: (d: number) => number) {
+  const x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(W - 1, Math.ceil(cx + r));
+  const y0 = Math.max(0, Math.floor(cy - r)), y1 = Math.min(H - 1, Math.ceil(cy + r));
+  if (x1 < x0 || y1 < y0) return null;
+  const [up, down] = erase ? [2, 1] : [1, 2];
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const a = fall(Math.hypot(x + 0.5 - cx, y + 0.5 - cy) / r) * amount;
+    if (a <= 0) continue;
+    const i = (y * W + x) * 4;
+    M[i + up] = Math.min(255, M[i + up] + Math.max(1, (255 - M[i + up]) * a));
+    M[i + down] = M[i + down] * (1 - a);
+  }
+  return { x0, y0, x1, y1 };
+}
+
+/** How much of the surface shows at a mask texel (0..1), before limits and opacity. */
+export function maskAt(M: Uint8Array, i: number, all = false): number {
+  return (Math.max(M[i * 4], M[i * 4 + 1], all ? 255 : 0) / 255) * (1 - M[i * 4 + 2] / 255);
+}
+
+/** A mask at another size (the terrain was resized). */
+export function resizeMask(M: Uint8Array, W: number, H: number, W2: number, H2: number): Uint8Array {
+  if (W === W2 && H === H2) return M;
+  const out = new Uint8Array(W2 * H2 * 4);
+  for (let y = 0; y < H2; y++) {
+    const fy = Math.min(H - 1, Math.max(0, ((y + 0.5) * H) / H2 - 0.5)), y0 = Math.floor(fy), y1 = Math.min(H - 1, y0 + 1), v = fy - y0;
+    for (let x = 0; x < W2; x++) {
+      const fx = Math.min(W - 1, Math.max(0, ((x + 0.5) * W) / W2 - 0.5)), x0 = Math.floor(fx), x1 = Math.min(W - 1, x0 + 1), u = fx - x0;
+      for (let c = 0; c < 4; c++) {
+        const a = M[(y0 * W + x0) * 4 + c], b = M[(y0 * W + x1) * 4 + c], d = M[(y1 * W + x0) * 4 + c], e = M[(y1 * W + x1) * 4 + c];
+        out[(y * W2 + x) * 4 + c] = Math.round(a + (b - a) * u + (d - a) * v + (a - b - d + e) * u * v);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * A height or slope limit as the shader takes it: from, to, half the fade, on. `max` is the top
+ * of the scale; a limit at either end of the scale is open on that side.
+ */
+export function limitUniform(lim: [number, number] | null, max: number, fade: number): [number, number, number, number] {
+  if (!lim || (lim[0] <= 0 && lim[1] >= max)) return [-1, 2, 0, 0];
+  return [lim[0] <= 0 ? -1 : lim[0] / max, lim[1] >= max ? 2 : lim[1] / max, fade, 1];
+}

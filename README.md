@@ -61,6 +61,7 @@ Get the [latest release](https://github.com/monkzoren/HeightmapPainter/releases/
 | **Surface** | Droplet erosion, basin fill, flow accumulation and wind transport, all measured on your terrain, drive the albedo, splat, weightmaps and a layer index. Five layer colours and two mineral tints, looks you can save and load, paint-over brushes (silt, debris, flow, bare rock, erase). The *Desert* colour model is calibrated on Sentinel-2 imagery over the Copernicus DEM ([how](docs/colour-from-data.md)). **Calibrate** fits the colours to your own reference photo of the same area; **Match** takes them from any photo. |
 | **View** | 2D or 3D (orbit, pan, zoom). Display as shaded relief, raw height, elevation colours, slope, satellite or the surface maps; wipe-compare against a reference. Overlays: contour lines, water plane, clipped-height warning. Sun direction and height, 3D height exaggeration. Live readout of position, height in metres and slope. |
 | **Shapes** | Non-destructive hills, plateaus, pits, ridges and levelled areas (Layers → the circle button). Each is a layer described by a footprint (ellipse, rectangle, line or a drawn outline) and a falloff: drag its handles on the terrain in 2D or 3D to move, size and turn it, bend a ridge along a curve by dragging its line or draw its path freehand (**Draw path**), give a plateau, pit or levelled area any outline by drawing a loop (**Draw outline**), and set height, profile and edge roughness in the layer's properties. A shape can raise or lower the ground, level it to a height, or apply a process (noise, terraces, smoothing, levels) inside itself only. **Rasterise** turns it into a sculpt layer. |
+| **Surfaces** | The surface is a stack, like the layers. Over the **Base** (the whole terrain) you add surfaces (Surface workspace → **Surfaces** → +), each with a look of its own: colours, colour model, masks and richness. Each has a mask that says where it shows: the area of one or more **shapes or biomes** (it follows the shape when it moves), what you **paint** with the Surface mask brush (M; Alt paints it out), or the whole terrain, optionally limited to a **height or slope range** (plateau tops, basin floors, cliffs). From a shape, **Surface → New surface…** in its layer settings does it in one step. The albedo, satellite view, splat, weights and index map all come out blended across the surfaces. The simulation and the wind direction are shared by all of them. |
 | **Biomes** | Tick **Biome** on a shape: its area can then colour the surface (as silt, debris, water, rock or its own colour) and be sent to Unreal as a paint layer. Neighbouring biomes cross-fade over a blend band instead of meeting in a line. With the live link, actors tagged `Biome:Name` in Unreal become biome layers that follow the actor. |
 | **Node graphs** | A node graph layer (Layers → the circle button → Node graph) makes its result from the terrain below it through nodes you wire up: generator, noise, terraces, smooth, levels, edge falloff, thermal and hydraulic erosion, normalise, invert, slope, height and shape masks, mix by mask, blend. A shape node is placed on the terrain with the same handles as a shape layer: select it in the editor. Erosion is worked out in a background worker: the terrain keeps showing the node's previous result until the new one is ready. Drag from a node's output to an input to connect; the node marked **Result** is what the layer becomes. Every change is an undo step, and only the nodes downstream of a change are recomputed. |
 | **Export** | Presets for **Unreal** (16-bit PNG or R16 + the exact X/Y/Z scale to type in), **Unity** (RAW, Windows or Mac byte order, 2ⁿ+1 sizes), **Houdini** (zip with 16-bit masks, simulation layers and a loader script), **Blender / generic** (PNG, OBJ mesh, normal map). Also R32 float in metres, slope mask, albedo, satellite image, splat, weightmaps, index. Resample on export; pick a folder once and exports overwrite in place. <kbd>Ctrl+Shift+E</kbd> repeats the last export. |
@@ -86,7 +87,7 @@ Get the [latest release](https://github.com/monkzoren/HeightmapPainter/releases/
 | Ctrl+E / Ctrl+Shift+E | Export / repeat last export | Ctrl+S | Save now (it autosaves anyway) |
 | Ctrl+Shift+N | New layer | Ctrl+J | Duplicate layer |
 
-Surface workspace: S silt, D debris, W flow, K bare rock, E erase. On macOS, use ⌘ for Ctrl.
+Surface workspace: S silt, D debris, W flow, K bare rock, E erase, M surface mask (Alt paints it out). On macOS, use ⌘ for Ctrl.
 
 </details>
 
@@ -115,7 +116,7 @@ Every push builds Windows, macOS and Linux packages in GitHub Actions (**Actions
 
 - **Heights are floats.** Every layer is a `Float32Array` (0 = bottom, 1 = top of the height range), so sculpting and erosion never band. 16-bit is only the export format.
 - **Layers composite on the CPU, only where something changed.** A brush stroke recomposites its own rectangle and uploads just that region to an `R32F` texture.
-- **One WebGL2 renderer** draws the 2D map (per-pixel bilinear height, hillshade, overlays) and the 3D mesh (vertex shader displacement from the same texture, per-pixel normals). The surface look renders per pixel in 2D, is baked once for 3D, and renders in strips at full resolution for export.
+- **One WebGL2 renderer** draws the 2D map (per-pixel bilinear height, hillshade, overlays) and the 3D mesh (vertex shader displacement from the same texture, per-pixel normals). The surface look renders per pixel in 2D, is baked once for 3D, and renders in strips at full resolution for export. Each surface over the base is one more pass with its own settings, laid over the result through its mask.
 - **Undo is tile-based.** Before a stroke first touches a 64 × 64 tile of a layer, that tile is copied; undo and redo swap tiles back. A stroke on a 4k map costs only what it touched.
 - **Heavy work runs in workers:** generators and processes in one, the surface simulation (which keeps its cache so wind re-runs instantly) in another. Long jobs show progress and can be cancelled.
 - **Erosion works on real slopes:** heights are converted to metres per texel first, so the result doesn't depend on resolution or height range.
@@ -132,7 +133,7 @@ src/                     front end (TypeScript)
   core/ops.ts            the operators (blend, processes, generator); the layer stack as a graph
   core/shapes.ts         shape layers: ellipse, rectangle and line footprints with a falloff
   core/nodegraph.ts      node graph layers: the editable graph and its edits
-  core/surface.ts        surface (sediment & albedo) settings
+  core/surface.ts        surface (sediment & albedo) settings, surfaces over the base and their masks
   core/calibrate.ts      colour calibration from a reference photo
   workers/               terrain jobs, surface simulation
   render/                WebGL2 renderer and shaders
@@ -158,6 +159,7 @@ Library layout:
 <library>/projects/<id>/project.json         layers, scale, surface look, view
 <library>/projects/<id>/layer-<id>.f32.gz    one gzip'd float grid per layer
 <library>/projects/<id>/paint.u8.gz          surface paint
+<library>/projects/<id>/surface-<id>.u8.gz   mask of a surface over the base
 <library>/projects/<id>/thumb.jpg            thumbnail
 ```
 

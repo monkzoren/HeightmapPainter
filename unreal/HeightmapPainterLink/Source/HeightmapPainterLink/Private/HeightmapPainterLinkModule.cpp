@@ -17,6 +17,8 @@
 #include "UObject/UObjectGlobals.h"
 #include "UObject/Package.h"
 #include "EngineUtils.h"
+#include "GameFramework/Actor.h"
+#include "Components/PrimitiveComponent.h"
 #include "Editor.h"
 #include "ScopedTransaction.h"
 #include "Engine/Texture2D.h"
@@ -177,6 +179,28 @@ namespace HeightmapPainterLink
 		}
 		FLandscapeEditDataInterface Edit(Info);
 		Edit.GetHeightDataFast(X1, Y1, X2, Y2, Out, 0);
+	}
+
+	/**
+	 * An actor's bounding box in its own space (before its location, rotation and scale), from all
+	 * its registered primitive components, colliding or not. Worked out here because
+	 * AActor::CalcComponentsBoundingBoxInLocalSpace is not in every 5.2 engine build.
+	 */
+	static FBox LocalBounds(const AActor* Actor)
+	{
+		FBox Box(ForceInit);
+		const FTransform ActorToWorld = Actor->GetActorTransform();
+		TInlineComponentArray<UPrimitiveComponent*> Components;
+		Actor->GetComponents(Components);
+		for (const UPrimitiveComponent* Component : Components)
+		{
+			if (Component && Component->IsRegistered())
+			{
+				const FTransform ComponentToActor = Component->GetComponentTransform().GetRelativeTransform(ActorToWorld);
+				Box += Component->CalcBounds(ComponentToActor).GetBox();
+			}
+		}
+		return Box;
 	}
 
 	/** The app's own edit layer, if the landscape has one. */
@@ -644,7 +668,7 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 			{
 				continue;
 			}
-			const FBox Local = Actor->CalcComponentsBoundingBoxInLocalSpace(/*bNonColliding*/ true);
+			const FBox Local = LocalBounds(Actor);
 			if (!Local.IsValid)
 			{
 				continue;

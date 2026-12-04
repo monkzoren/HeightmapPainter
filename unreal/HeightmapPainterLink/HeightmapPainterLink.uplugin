@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
 	"Version": 4,
-	"VersionName": "0.4.0",
+	"VersionName": "0.4.2",
 	"FriendlyName": "Heightmap Painter Link",
 	"Description": "Live link with the Heightmap Painter desktop app: it reads landscape heights and writes paint-layer weights and textures back.",
 	"Category": "Editor",

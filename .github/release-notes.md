@@ -1,4 +1,4 @@
-Heightmap Painter 0.4.3
+Heightmap Painter 0.4.4
 
 ## Downloads
 - **Windows:** `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer. Uses the WebView2 runtime that ships with Windows 10/11.
@@ -8,8 +8,11 @@ Heightmap Painter 0.4.3
 
 Builds are not code-signed yet: on Windows choose **More info → Run anyway** at the SmartScreen prompt; on macOS right-click → Open.
 
-## New in 0.4.3
+## New in 0.4.4
 - **Curved ridges:** a ridge (or any line shape) can follow a curve. Drag the line on the terrain to bend it through a new point, drag the points to reshape it, double-click a point to remove it. **Draw path** in the layer's properties lets you draw the whole path freehand in one stroke; it becomes a smooth curve through a few points you can still edit. Works in 2D and 3D, and for line shapes in node graphs.
+
+## New in 0.4.3
+- **Send the final colour to paint layers:** under **Send paint layers**, a row's source can now be **Final colour · Red / Green / Blue** (the Albedo view) or **Lit colour · Red / Green / Blue** (the Satellite view). Map the three to three paint layers and a material can put them back together as RGB. Values are sent linear, ready for Base Color. Layers named like `Mask_R`, `Mask_G`, `Mask_B` start out mapped this way. No plugin change.
 
 ## Fixed in 0.4.2
 - **Unreal plugin: build error** `'CalcComponentsBoundingBoxInLocalSpace': is not a member of 'AActor'`. The plugin now works out a biome actor's bounds itself. Replace the plugin with the one from this release.

@@ -10,7 +10,7 @@ import { isTauri } from '../platform';
 import { toast } from '../ui/dom';
 import {
   CHUNK, DEFAULT_PORT, heightsFromUnreal, normaliseWeights, query, rowsPerRequest, texturePath,
-  heightsToUnreal, APP_EDIT_LAYER, defaultMap, fitMap, indexMask, mapProblem, sources, composeRead, DEFAULT_RULE,
+  heightsToUnreal, APP_EDIT_LAYER, defaultMap, fitMap, indexMask, isColourGroup, mapProblem, sources, srgbToLinear8, composeRead, DEFAULT_RULE,
   type MapRow, type ReadRule, type UeLandscape, type UeStatus, type UeVolume,
 } from './protocol';
 
@@ -420,6 +420,12 @@ export class UnrealLink {
         if (want.some(s => s.group === 'Weights')) (await weights()).forEach((m, k) => data.set(`w${k}`, m));
         const masks = [...new Set(want.filter(s => s.group === 'Masks').map(s => s.ch))];
         if (masks.length) (await this.render(6, masks)).forEach((m, k) => data.set(`m${masks[k]}`, m));
+        // colour channels: one render per view, converted from the display's sRGB to linear weights
+        for (const sel of new Set(want.filter(s => isColourGroup(s.group)).map(s => s.sel))) {
+          const chans = [...new Set(want.filter(s => s.sel === sel && isColourGroup(s.group)).map(s => s.ch))];
+          const maps = await this.render(sel, chans);
+          for (const s of want) if (s.sel === sel && isColourGroup(s.group)) data.set(s.id, srgbToLinear8(maps[chans.indexOf(s.ch)]));
+        }
         if (want.some(s => s.index !== undefined)) {
           const [idx] = await this.render(9, [0]);
           for (const s of want) if (s.index !== undefined && !data.has(s.id)) data.set(s.id, indexMask(idx, s.index));

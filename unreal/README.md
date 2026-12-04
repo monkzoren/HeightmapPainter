@@ -44,6 +44,7 @@ The link starts with the editor on `127.0.0.1:30090`. You can change the port or
    - **Weights:** the three blended weights. They add up to 1.
    - **Masks:** single masks such as Flow (runoff channels), or dune sand and wadi floors in the desert model. They overlap the weights, so use them for layers without weight blending.
    - **Colour layers:** the five colour slots of the index map, each as a hard-edged mask. The five add up to 1.
+   - **Final colour** and **Lit colour:** the red, green and blue of the Albedo view, or of the Satellite view with sun and shadows. Send the three to three paint layers **without weight blending** and combine them in the landscape material (three Landscape Layer Sample nodes into an Append) to get the colour back. Values are linear.
    - Tick **Set the other paint layers to 0** so all layers add up to 1.
    - Tick the textures you want.
 8. Optional: **biomes from volumes.** In Unreal, give any actor (a box, a trigger volume) the tag `Biome:Name`, for example `Biome:Dunes`. Press **Read biome volumes** in the app.

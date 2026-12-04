@@ -1,7 +1,7 @@
 // Surface (sediment & albedo) settings: every slider of the original painter,
 // with metadata so the inspector can build its controls from this table.
 
-import { shapeField, type ShapeGeo } from './shapes';
+import { moveShape, shapeField, type ShapeGeo } from './shapes';
 
 export const DEFAULT_COLORS = ['#d0a286', '#b38b75', '#be8e7a', '#caaa8c', '#d3a98d']; // layer 0..4
 export const DEFAULT_TINTS = ['#bd7b6b', '#725a61']; // warm, cool
@@ -232,7 +232,7 @@ export function maskAreas(M: Uint8Array, W: number, H: number, shapes: ShapeGeo[
   // mask texel j has its centre at terrain texel (j + 0.5) × tw / W − 0.5
   const kx = tw / W, ky = th / H, mc = cell * kx, offX = (0.5 * kx - 0.5) * cell, offY = (0.5 * ky - 0.5) * cell;
   for (const s of shapes) {
-    const g = { ...s, x: s.x - offX, y: s.y - offY, x2: s.x2 - offX, y2: s.y2 - offY, falloff: Math.max(s.falloff, 2 * mc) };
+    const g = { ...moveShape(s, -offX, -offY), falloff: Math.max(s.falloff, 2 * mc) };
     const f = shapeField(g, { w: W, h: H, cell: mc, range: 1 });
     for (let i = 0; i < W * H; i++) { const v = Math.round(f[i] * 255); if (v > M[i * 4]) M[i * 4] = v; }
   }

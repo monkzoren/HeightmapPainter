@@ -1238,6 +1238,9 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 		const FString PackageName = Body->GetStringField(TEXT("path"));
 		const int32 W = int32(Body->GetNumberField(TEXT("width"))), H = int32(Body->GetNumberField(TEXT("height")));
 		const bool bSRGB = Body->GetBoolField(TEXT("srgb"));
+		// an index map: its values must arrive in the material as they are
+		bool bExact = false;
+		Body->TryGetBoolField(TEXT("exact"), bExact);
 		const FString BlobId = Body->GetStringField(TEXT("blob"));
 		if (!PackageName.StartsWith(TEXT("/Game/HeightmapPainter/")) || !FPackageName::IsValidLongPackageName(PackageName))
 		{
@@ -1274,12 +1277,13 @@ void FHeightmapPainterLinkModule::Start(int32 InPort)
 		}
 		Texture->Source.Init(W, H, 1, 1, TSF_BGRA8, Bgra.GetData());
 		Texture->SRGB = bSRGB;
-		Texture->CompressionSettings = bSRGB ? TC_Default : TC_Masks;
+		Texture->CompressionSettings = bExact ? TC_VectorDisplacementmap : bSRGB ? TC_Default : TC_Masks; // TC_VectorDisplacementmap: uncompressed 8-bit
+		Texture->Filter = bExact ? TF_Nearest : TF_Default;
 		Texture->AddressX = TA_Clamp;
 		Texture->AddressY = TA_Clamp;
 		// landscape-sized textures (2^n·k + 1) are not powers of two and cannot have mips
 		const bool bPow2 = FMath::IsPowerOfTwo(W) && FMath::IsPowerOfTwo(H);
-		Texture->MipGenSettings = bPow2 ? TMGS_FromTextureGroup : TMGS_NoMipmaps;
+		Texture->MipGenSettings = bPow2 && !bExact ? TMGS_FromTextureGroup : TMGS_NoMipmaps; // a mip would average indices
 		Texture->PostEditChange();
 		if (bNew)
 		{

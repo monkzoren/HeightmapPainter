@@ -528,7 +528,7 @@ export function openResize(app: App) {
     for (const l of t.layers) { if (!isProcedural(l)) l.data = resample(l.data, t.w, t.h, W, H); l.version++; } // shapes are in metres and node graphs have no heights: nothing to resample
     t.w = W; t.h = H; t.comp = new Float32Array(W * H);
     t.composite();
-    app.setTerrain(t, { surface: app.S });
+    app.setTerrain(t, { surface: app.S, surfaces: app.surfaceState() });
     app.scheduleSave();
     toast(`Resized to ${W} × ${H}`);
   });
@@ -719,6 +719,7 @@ export function openShortcuts() {
     [`${MOD}+E`, 'Export'], [`${MOD}+Shift+E`, 'Repeat last export'], [`${MOD}+S`, 'Save now (autosaves anyway)'],
     [`${MOD}+Shift+N`, 'New layer'], [`${MOD}+J`, 'Duplicate layer'], [`${MOD}+H`, 'Projects'],
     ['Surface: S D W K E', 'Silt, debris, flow, bare rock, erase'],
+    ['Surface: M', 'Paint where the selected surface shows (Alt paints it out)'],
   ];
   modal(`<header><h2>Keyboard shortcuts</h2><button class="icon-btn" data-act="close">${icon('close')}</button></header>
     <div class="keys">${rows.map(([k, v]) => `<div><kbd>${esc(k)}</kbd><span>${esc(v)}</span></div>`).join('')}</div>`);

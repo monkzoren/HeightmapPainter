@@ -3,16 +3,19 @@ import { History, layerSnapshot, type Entry } from './core/history';
 import { Stroke, applyRamp, DEFAULT_BRUSH, falloff, type BrushSettings, type SculptTool } from './core/brush';
 import { TileRecorder } from './core/history';
 import { JobRunner, isCancel } from './core/jobs';
-import { MIN_BIOME_BLEND, SHAPE_PRESETS, biomeShares, newShape, shapeBounds, type Biome, type Shape } from './core/shapes';
+import { MIN_BIOME_BLEND, SHAPE_PRESETS, biomeGeo, biomeShares, geoOf, newBiome, newShape, shapeBounds, type Biome, type Shape } from './core/shapes';
 import { bindGizmo, updateGizmo } from './ui/gizmo';
 import { openNodeEditor, syncNodeEditor } from './ui/nodes';
 import { starterGraph, type NodeGraph } from './core/nodegraph';
 import { OPS } from './core/ops';
 import type { HeavyJob } from './core/graph';
 
+/** True for a shape that changes no heights: it only marks an area. */
+const flat = (s: Shape) => s.mode === 'add' && s.amount === 0;
+
 /** A heavy job on its way to the worker, with the terrain it is for. */
 interface HeavyWork { t: Terrain; job: HeavyJob & { token: number } }
-import { DEFAULT_SURFACE, previewSim, type SurfaceData, type SurfaceSettings } from './core/surface';
+import { DEFAULT_SURFACE, maskAreas, maskSize, newSurface, previewSim, resizeMask, stampMask, type SurfaceData, type SurfaceLayer, type SurfaceSettings } from './core/surface';
 import { smoothstep } from './core/noise';
 import { zoneStats, initialSlots, correctSlots, zoneError, MAIN_ZONES, type ZoneStats } from './core/calibrate';
 import { Renderer, DISPLAYS, type Display } from './render/renderer';
@@ -29,7 +32,7 @@ import { openUnreal } from './ui/unreal';
 import { openNewTerrain, openImport, openExport, openProcess, openSettings, openResize, openShortcuts, quickExport, processOpen, cancelProcess } from './ui/dialogs';
 
 export type Workspace = 'sculpt' | 'surface';
-export type SurfaceTool = 'hand' | 'silt' | 'debris' | 'flow' | 'bare' | 'erase';
+export type SurfaceTool = 'hand' | 'silt' | 'debris' | 'flow' | 'bare' | 'erase' | 'mask';
 export type Tool = 'hand' | SculptTool | SurfaceTool;
 
 interface ToolDef { id: Tool; key: string; label: string; icon: string; tip: string }
@@ -52,10 +55,11 @@ export const SURFACE_TOOLS: ToolDef[] = [
   { id: 'flow', key: 'W', label: 'Flow', icon: 'flow', tip: 'Paint runoff channels' },
   { id: 'bare', key: 'K', label: 'Bare rock', icon: 'bare', tip: 'Suppress the procedural layers' },
   { id: 'erase', key: 'E', label: 'Erase paint', icon: 'eraser', tip: 'Remove painted surface' },
+  { id: 'mask', key: 'M', label: 'Surface mask', icon: 'mask', tip: 'Paint where the selected surface shows · Alt paints it out' },
 ];
 const TOOL_GROUPS: Record<Workspace, Tool[][]> = {
   sculpt: [['hand'], ['raise', 'smooth', 'flatten', 'terrace'], ['noise', 'erode', 'ramp'], ['pick']],
-  surface: [['hand'], ['silt', 'debris', 'flow', 'bare'], ['erase']],
+  surface: [['hand'], ['silt', 'debris', 'flow', 'bare'], ['erase'], ['mask']],
 };
 
 export const isMac = /Mac/.test(navigator.platform);
@@ -73,6 +77,8 @@ export function load<T>(k: string, d: T): T {
 export function store(k: string, v: unknown) { try { localStorage.setItem(`hmp.${k}`, JSON.stringify(v)); } catch { /* storage unavailable */ } }
 
 export interface PaintBrush { size: number; hardness: number; flow: number }
+/** The mask of a surface (RGBA8, see core/surface.ts) and its size. */
+export interface SurfaceMask { M: Uint8Array; W: number; H: number }
 
 export class App {
   t: Terrain | null = null;
@@ -112,7 +118,8 @@ export class App {
   private dirty = false;
   private saving: Promise<void> | null = null;
   private stroke: Stroke | null = null;
-  private paintStroke: { last: [number, number]; before: Uint8ClampedArray; dirty: Rect | null } | null = null;
+  /** A stroke of surface paint, or with `mask` on the mask of a surface. `k`: target texels per terrain texel; `r`: brush radius in target texels. */
+  private paintStroke: { last: [number, number]; before: Uint8ClampedArray | Uint8Array; dirty: Rect | null; k: number; r: number; mask?: { s: SurfaceLayer; M: Uint8Array; W: number; H: number; erase: boolean } } | null = null;
   private rampStart: [number, number] | null = null;
   private drag: { kind: 'pan' | 'orbit'; x: number; y: number } | null = null;
   private spaceDown = false;
@@ -163,7 +170,7 @@ export class App {
 
   // ================================================================== document
   /** Replaces the current document. */
-  setTerrain(t: Terrain, opts: { surface?: SurfaceSettings; paint?: { P: Uint8ClampedArray; W: number; H: number } | null; view?: SavedView } = {}) {
+  setTerrain(t: Terrain, opts: { surface?: SurfaceSettings; paint?: { P: Uint8ClampedArray; W: number; H: number } | null; view?: SavedView; surfaces?: { list: SurfaceLayer[]; masks: Map<string, SurfaceMask> } } = {}) {
     this.t = t;
     // erosion nodes go to a worker; a terrain that was composited before (on load) starts over so they do
     t.onHeavy = job => this.queueHeavy(t, job);
@@ -171,6 +178,7 @@ export class App {
     this.pruneHeavy();
     this.hist.clear();
     if (opts.surface) { this.S = opts.surface; this.r.surface = this.S; }
+    this.resetSurfaces(opts.surfaces);
     this.surf.data = null; this.surf.stale = false; this.surf.preview = false;
     this.heightVersion++;
     this.link.dropRead();
@@ -186,6 +194,7 @@ export class App {
     store('lastProject', t.id);
     this.biomeColours = false;
     this.refreshBiomeColours();
+    this.syncSurfaces();
     this.refreshAll();
     if (this.ws === 'surface' || DISPLAYS.find(d => d.id === this.r.display)?.surface) void this.analyzeSurface();
   }
@@ -204,7 +213,7 @@ export class App {
     try {
       const r = await loadProject(this.p, id, f => this.progress('Opening', f));
       if (!r) { toast('Project not found', 'err'); return; }
-      this.setTerrain(r.t, { surface: r.surface, paint: r.paint, view: r.view });
+      this.setTerrain(r.t, { surface: r.surface, paint: r.paint, view: r.view, surfaces: r.surfaces });
     } catch (e: any) {
       toast(`Could not open: ${e.message ?? e}`, 'err');
     } finally { this.setBusy(false); }
@@ -223,16 +232,16 @@ export class App {
 
   // ================================================================== change propagation
   /** Full recomposite (layer list or properties changed). */
-  layersChanged(save = true) {
+  layersChanged(save = true, heights = true) {
     const t = this.t;
     if (!t) return;
     t.composite();
     this.pruneHeavy();
     [this.r.minH, this.r.maxH] = t.range();
     this.r.updateAll();
-    this.heightChanged();
-    this.scheduleLight();
+    if (heights) { this.heightChanged(); this.scheduleLight(); }
     this.refreshBiomeColours();
+    this.syncSurfaces();
     this.refreshPanels();
     if (save) this.scheduleSave();
   }
@@ -284,7 +293,8 @@ export class App {
     this.layersChanged();
   }
 
-  addLayer(o: Partial<Layer> & { name: string }, index?: number, label = 'New layer'): Layer | null {
+  /** `heights` false: the layer changes no heights (an area for a surface), so the surface analysis stays valid. */
+  addLayer(o: Partial<Layer> & { name: string }, index?: number, label = 'New layer', heights = true): Layer | null {
     const t = this.t;
     if (!t) return null;
     const idx = index ?? Math.min(t.layers.length, t.layers.findIndex(l => l.id === t.activeId) + 1 || t.layers.length);
@@ -295,7 +305,7 @@ export class App {
       () => { t.layers.splice(t.layers.indexOf(l), 1); t.activeId = prevActive; },
       () => { t.layers.splice(idx, 0, l); t.activeId = l.id; },
       l.data.byteLength);
-    this.layersChanged();
+    this.layersChanged(true, heights);
     return l;
   }
 
@@ -485,11 +495,14 @@ export class App {
   editShape(l: Layer, next: Shape) {
     const t = this.t;
     if (!t || !l.shape) return;
-    const a = shapeBounds(l.shape, t.cell, t.w, t.h), b = shapeBounds(next, t.cell, t.w, t.h);
+    const a = shapeBounds(l.shape, t.cell, t.w, t.h), b = shapeBounds(next, t.cell, t.w, t.h), was = l.shape;
     l.shape = next;
     l.version++;
     const r = a && b ? { x0: Math.min(a.x0, b.x0), y0: Math.min(a.y0, b.y0), x1: Math.max(a.x1, b.x1), y1: Math.max(a.y1, b.y1) } : a ?? b;
-    if (r && l.visible) this.regionChanged(r);
+    // a shape that changes no heights (the area of a surface) leaves the terrain and its analysis as they are
+    if (flat(was) && flat(next)) this.r.draw();
+    else if (r && l.visible) this.regionChanged(r);
+    if (this.surfaces.some(x => x.areas.includes(l.id))) this.syncSurfaces(); // surfaces follow the shape as it moves
   }
 
   /** Ends an edit started with editShape: one undo step back to `before`. */
@@ -497,7 +510,7 @@ export class App {
     const after = l.shape;
     if (!after || JSON.stringify(after) === JSON.stringify(before)) return;
     this.pushOp(label, () => { l.shape = before; l.version++; }, () => { l.shape = after; l.version++; });
-    this.layersChanged();
+    this.layersChanged(true, !(flat(before) && flat(after)));
   }
 
   /** Turns a shape or node graph layer into stored heights, so it can be sculpted and merged. The terrain looks the same. */
@@ -717,6 +730,187 @@ export class App {
     this.pumpWind();
   }
 
+  // ------------------------------------------------------------------ surfaces
+  // Over the base surface (this.S, the whole terrain) lie any number of surfaces, each with a look
+  // of its own and a mask: see core/surface.ts. The renderer draws them in order.
+  /** The surfaces over the base, bottom to top. */
+  surfaces: SurfaceLayer[] = [];
+  /** The surface whose look and mask are being edited; '' = the base. */
+  surfId = '';
+  private masks = new Map<string, SurfaceMask>();
+  maskDirty = new Set<string>();
+  /** What each mask's shape areas were last worked out from. */
+  private areaSig = new Map<string, string>();
+
+  get surfLayer(): SurfaceLayer | undefined { return this.surfaces.find(s => s.id === this.surfId); }
+  /** The look being edited: the selected surface's, or the base's. */
+  get look(): SurfaceSettings { return (this.surfLayer?.look ?? this.S) as SurfaceSettings; }
+  /** The shape layers, bottom to top: what a surface can take its area from. */
+  get shapeLayers(): Layer[] { return this.t?.layers.filter(l => l.shape) ?? []; }
+
+  private resetSurfaces(from?: { list: SurfaceLayer[]; masks: Map<string, SurfaceMask> }) {
+    for (const id of this.masks.keys()) this.r.setMask(id, null);
+    this.surfaces = from?.list ?? [];
+    this.masks = new Map(from?.masks ?? []);
+    this.maskDirty = new Set(from ? this.surfaces.map(s => s.id) : []); // kept ones may have been resized: write them again
+    this.areaSig.clear();
+    if (!this.surfLayer) this.surfId = '';
+  }
+
+  /** The surfaces and their masks, to carry over to a changed terrain (setTerrain). */
+  surfaceState() { return { list: this.surfaces, masks: new Map(this.masks) }; }
+
+  /** The mask of a surface at the size this terrain's masks have. */
+  maskOf(s: SurfaceLayer): SurfaceMask {
+    const { W, H } = maskSize(this.t!.w, this.t!.h);
+    let m = this.masks.get(s.id);
+    if (!m || m.W !== W || m.H !== H) {
+      m = { M: m ? resizeMask(m.M, m.W, m.H, W, H) : new Uint8Array(W * H * 4), W, H };
+      this.masks.set(s.id, m);
+      this.areaSig.delete(s.id);
+    }
+    return m;
+  }
+
+  /** Brings the renderer up to date with the surfaces: their looks, where they show and the areas of their shapes. */
+  syncSurfaces() {
+    const t = this.t;
+    if (!t) { this.r.passes = []; return; }
+    for (const s of this.surfaces) {
+      const geos = s.cover === 'areas' ? t.layers.filter(l => l.shape && l.visible && s.areas.includes(l.id)).map(l => (l.biome ? biomeGeo(l.shape!, t.cell) : geoOf(l.shape!))) : [];
+      const m = this.maskOf(s), sig = JSON.stringify([t.w, t.h, t.cell, geos]);
+      if (this.areaSig.get(s.id) === sig) continue;
+      this.areaSig.set(s.id, sig);
+      maskAreas(m.M, m.W, m.H, geos, t.w, t.h, t.cell);
+      this.r.setMask(s.id, m.M, m.W, m.H);
+    }
+    const painting = this.ws === 'surface' && this.surfTool === 'mask';
+    this.r.passes = this.surfaces.filter(s => s.visible && s.opacity > 0).map(s => ({
+      id: s.id, look: { ...this.S, ...s.look }, opacity: s.opacity, all: s.cover === 'all',
+      height: s.height && [s.height[0] / t.heightRange, s.height[1] / t.heightRange], slope: s.slope, soft: s.soft, rough: s.rough,
+      show: painting && s.id === this.surfId,
+    }));
+    this.r.surfaceChanged();
+  }
+
+  /** A surface was changed (not its look: that is surfaceSettingChanged). */
+  surfacesChanged() {
+    this.syncSurfaces();
+    this.refreshPanels();
+    this.scheduleSave();
+  }
+
+  private pushSurfaceOp(label: string, undo: () => void, redo: () => void) {
+    this.hist.push({ label, bytes: 0, undo: () => { undo(); this.surfacesChanged(); }, redo: () => { redo(); this.surfacesChanged(); } });
+  }
+
+  /** Adds a surface over the others, with a copy of the look being edited, and selects it. */
+  addSurface(o: Partial<SurfaceLayer> = {}): SurfaceLayer | null {
+    if (!this.t) return null;
+    const names = new Set(this.surfaces.map(s => s.name));
+    let n = this.surfaces.length + 1, name = o.name ?? `Surface ${n}`;
+    while (!o.name && names.has(name)) name = `Surface ${++n}`;
+    const s = newSurface(name, { ...this.S, ...this.look }, { ...o, name }), before = this.surfId;
+    const add = () => { this.surfaces.push(s); this.surfId = s.id; this.maskDirty.add(s.id); };
+    add();
+    this.pushSurfaceOp('Add surface', () => { this.surfaces.splice(this.surfaces.indexOf(s), 1); this.surfId = before; this.areaSig.delete(s.id); this.r.setMask(s.id, null); }, add);
+    this.surfacesChanged();
+    return s;
+  }
+
+  deleteSurface(s: SurfaceLayer) {
+    const i = this.surfaces.indexOf(s);
+    if (i < 0) return;
+    const del = () => { this.surfaces.splice(this.surfaces.indexOf(s), 1); if (this.surfId === s.id) this.surfId = ''; this.areaSig.delete(s.id); this.r.setMask(s.id, null); };
+    del();
+    this.pushSurfaceOp('Delete surface', () => { this.surfaces.splice(i, 0, s); this.surfId = s.id; this.maskDirty.add(s.id); }, del);
+    this.surfacesChanged();
+  }
+
+  moveSurface(s: SurfaceLayer, to: number) {
+    const from = this.surfaces.indexOf(s);
+    if (from < 0 || from === to) return;
+    const move = (a: number, b: number) => { this.surfaces.splice(a, 1); this.surfaces.splice(b, 0, s); };
+    move(from, to);
+    this.pushSurfaceOp('Reorder surfaces', () => move(to, from), () => move(from, to));
+    this.surfacesChanged();
+  }
+
+  /** Changes settings of a surface. With a label it is one undo step; without (a slider being dragged) it is not. */
+  setSurfaceProps(s: SurfaceLayer, patch: Partial<SurfaceLayer>, label?: string) {
+    const before: Partial<SurfaceLayer> = {};
+    for (const k of Object.keys(patch) as (keyof SurfaceLayer)[]) (before as any)[k] = s[k];
+    Object.assign(s, patch);
+    if (label) { this.pushSurfaceOp(label, () => Object.assign(s, before), () => Object.assign(s, patch)); this.surfacesChanged(); }
+    else { this.syncSurfaces(); this.scheduleSave(); }
+  }
+
+  selectSurface(id: string) {
+    this.surfId = this.surfaces.some(s => s.id === id) ? id : '';
+    this.syncSurfaces();
+    this.refreshPanels();
+  }
+
+  /** The surface that shows in a shape layer's area, if any. */
+  surfaceOfShape(l: Layer): SurfaceLayer | undefined { return this.surfaces.find(s => s.areas.includes(l.id)); }
+
+  /**
+   * Gives a shape layer's area to a surface: an existing one (its id), a new one ('@new', named
+   * after the layer and opened in the Surface workspace) or none ('').
+   */
+  setShapeSurface(l: Layer, id: string) {
+    const was = this.surfaces.filter(s => s.areas.includes(l.id)), before = was.map(s => s.areas);
+    if (id === '@new') {
+      // one undo step: the new surface. Taking the area from another surface comes back with it only in part, so do that first
+      for (const s of was) s.areas = s.areas.filter(x => x !== l.id);
+      this.addSurface({ name: l.name, areas: [l.id] });
+      this.setWorkspace('surface');
+      toast(`"${l.name}" has a surface of its own: pick a look or change its colours`);
+      return;
+    }
+    const to = this.surfaces.find(s => s.id === id), toBefore = to?.areas;
+    const set = () => { for (const s of was) s.areas = s.areas.filter(x => x !== l.id); if (to) to.areas = [...to.areas.filter(x => x !== l.id), l.id]; if (to && to.cover !== 'areas') to.cover = 'areas'; };
+    const coverBefore = to?.cover;
+    set();
+    this.pushSurfaceOp('Surface of a shape', () => { was.forEach((s, k) => (s.areas = before[k])); if (to) { to.areas = toBefore!; to.cover = coverBefore!; } }, set);
+    this.surfacesChanged();
+  }
+
+  /** Adds a shape that changes no heights, as an area for the selected surface, ready to be moved and sized. */
+  addSurfaceArea() {
+    const t = this.t, s = this.surfLayer;
+    if (!t || !s) return;
+    const shape: Shape = { ...newShape('hill', (t.w - 1) * t.cell, (t.h - 1) * t.cell), kind: 'ellipse', mode: 'add', amount: 0, rx: t.worldSize * 0.1, ry: t.worldSize * 0.1, falloff: t.worldSize * 0.04, rough: 0.3 };
+    const l = this.addLayer({ name: `${s.name} area`, kind: 'shape', blend: 'add', shape, biome: { ...newBiome(this.biomes.length), use: '' } }, undefined, 'Add surface area', false);
+    if (!l) return;
+    this.setSurfaceProps(s, { areas: [...s.areas, l.id] }, 'Surface area');
+    toast('Drag the handles on the terrain to move and size the area');
+  }
+
+  clearMask(s: SurfaceLayer) {
+    const m = this.maskOf(s), before = m.M.slice();
+    for (let i = 0; i < m.W * m.H; i++) { m.M[i * 4 + 1] = 0; m.M[i * 4 + 2] = 0; }
+    this.pushMaskUndo(s, before, 'Clear surface mask', s.painted);
+    s.painted = false;
+    this.r.setMask(s.id, m.M, m.W, m.H);
+    this.refreshPanels();
+  }
+
+  private pushMaskUndo(s: SurfaceLayer, before: Uint8Array, label: string, wasPainted: boolean) {
+    let other = before, flag = wasPainted;
+    const swap = () => {
+      const m = this.maskOf(s), cur = m.M.slice(), now = s.painted;
+      if (other.length === cur.length) m.M.set(other);
+      other = cur; s.painted = flag; flag = now;
+      this.areaSig.delete(s.id); // the shapes may have moved since: work their area out again
+      this.maskDirty.add(s.id);
+      this.surfacesChanged();
+    };
+    this.hist.push({ label, bytes: before.byteLength, undo: swap, redo: swap });
+    this.maskDirty.add(s.id);
+    this.scheduleSave();
+  }
+
   // ------------------------------------------------------------------ quick preview
   // While a Simulation or Wind slider is dragged, a second worker analyses the terrain at
   // PREVIEW_RES. A simulation preview replaces the whole surface until the next full analysis;
@@ -791,7 +985,7 @@ export class App {
     store('surface', this.S);
     if (kind === 'wind') { if (dragging) this.requestPreview('wind'); else this.requestWind(); }
     if (kind === 'sim') { this.surf.stale = true; this.refreshSurfacePill(); if (dragging) this.requestPreview('sim'); }
-    this.r.surfaceChanged();
+    this.syncSurfaces();
     this.scheduleSave();
   }
 
@@ -812,6 +1006,12 @@ export class App {
   }
 
   private paintStamp(cx: number, cy: number) {
+    const ps = this.paintStroke!, mk = ps.mask;
+    if (mk) {
+      const b = this.paintBrush, d = stampMask(mk.M, mk.W, mk.H, cx, cy, ps.r, b.flow * 0.6, mk.erase, x => falloff(x, b.hardness)), o = ps.dirty;
+      if (d) ps.dirty = o ? { x0: Math.min(o.x0, d.x0), y0: Math.min(o.y0, d.y0), x1: Math.max(o.x1, d.x1), y1: Math.max(o.y1, d.y1) } : d;
+      return;
+    }
     const { W, H, P, data } = this.surf;
     if (!P || !data) return;
     const A = data.A, b = this.paintBrush, tool = this.surfTool;
@@ -874,7 +1074,8 @@ export class App {
       try {
         const thumb = await canvasBlob(thumbnail(t));
         const paint = this.surf.P ? { P: this.surf.P, W: this.surf.W, H: this.surf.H, dirty: this.surf.paintDirty } : null;
-        await saveProject(this.p, t, this.S, this.viewState(), paint, thumb);
+        const masks = new Map(this.surfaces.map(s => [s.id, this.maskOf(s)]));
+        await saveProject(this.p, t, this.S, this.viewState(), paint, thumb, { list: this.surfaces, masks, dirty: this.maskDirty });
         if (paint) this.surf.paintDirty = paint.dirty;
         const meta = metaOf(t), i = this.projects.findIndex(x => x.id === t.id);
         if (i >= 0) this.projects[i] = meta; else this.projects.unshift(meta);
@@ -973,13 +1174,17 @@ export class App {
       case 'erode': return `Paint to erode with water · ${nav}`;
       case 'silt': case 'debris': case 'flow': case 'bare': case 'erase':
         return `Paint the surface · ${k('[')} ${k(']')} size · ${nav}`;
+      case 'mask':
+        return this.surfLayer ? `Paint where "${esc(this.surfLayer.name)}" shows · ${k('Alt')} paints it out · ${k('[')} ${k(']')} size · ${nav}` : `Select or add a surface (Surfaces, on the right) to paint where it shows · ${nav}`;
       default: return `${k('[')} ${k(']')} size · ${k('1')}–${k('0')} strength · ${nav}`;
     }
   }
 
   setTool(id: Tool) {
     if (this.ws === 'sculpt') this.sculptTool = id; else this.surfTool = id;
+    this.syncSurfaces(); // the mask tool tints the selected surface
     this.refreshTools();
+    if (this.ws === 'surface') this.refreshPanels();
   }
 
   setWorkspace(ws: Workspace, initial = false) {
@@ -990,6 +1195,7 @@ export class App {
       if (ws === 'surface' && !DISPLAYS.find(d => d.id === this.r.display)?.surface) this.setDisplay('albedo');
       if (ws === 'sculpt' && DISPLAYS.find(d => d.id === this.r.display)?.surface) this.setDisplay('shaded');
     }
+    if (this.r) this.syncSurfaces();
     this.refreshTools();
     this.refreshPanels();
     this.refreshSurfacePill();
@@ -1094,8 +1300,18 @@ export class App {
     if (!s) return;
     if (this.ws === 'surface') {
       if (!this.surf.data || !this.surf.P) { toast('Analyse the surface first'); return; }
+      if (this.surfTool === 'mask') {
+        const sl = this.surfLayer;
+        if (!sl) { toast(this.surfaces.length ? 'Select a surface in the Surfaces list to paint where it shows' : 'The base surface covers the whole terrain. Add a surface (+ in the Surfaces list) to paint where it shows.'); return; }
+        if (!sl.visible) { toast(`"${sl.name}" is hidden – show it to paint its mask`, 'err'); return; }
+        const m = this.maskOf(sl), km = m.W / t.w;
+        this.paintStroke = { last: [(s[0] + 0.5) * km, (s[1] + 0.5) * km], before: m.M.slice(), dirty: null, k: km, r: this.paintBrush.size * (m.W / this.surf.W), mask: { s: sl, ...m, erase: e.altKey } };
+        this.paintStamp(this.paintStroke.last[0], this.paintStroke.last[1]);
+        this.flushPaint();
+        return;
+      }
       const k = this.surf.W / t.w;
-      this.paintStroke = { last: [(s[0] + 0.5) * k, (s[1] + 0.5) * k], before: this.surf.P.slice(), dirty: null };
+      this.paintStroke = { last: [(s[0] + 0.5) * k, (s[1] + 0.5) * k], before: this.surf.P.slice(), dirty: null, k, r: this.paintBrush.size };
       this.paintStamp(this.paintStroke.last[0], this.paintStroke.last[1]);
       this.flushPaint();
       return;
@@ -1123,8 +1339,8 @@ export class App {
     if (!this.t) return;
     if (this.paintStroke) {
       if (!s) return;
-      const k = this.surf.W / this.t.w, p: [number, number] = [(s[0] + 0.5) * k, (s[1] + 0.5) * k];
-      const ps = this.paintStroke, dx = p[0] - ps.last[0], dy = p[1] - ps.last[1], dist = Math.hypot(dx, dy), sp = Math.max(1, this.paintBrush.size * 0.25);
+      const ps = this.paintStroke, p: [number, number] = [(s[0] + 0.5) * ps.k, (s[1] + 0.5) * ps.k];
+      const dx = p[0] - ps.last[0], dy = p[1] - ps.last[1], dist = Math.hypot(dx, dy), sp = Math.max(1, ps.r * 0.25);
       if (dist >= sp) {
         const n = Math.floor(dist / sp);
         for (let i = 1; i <= n; i++) this.paintStamp(ps.last[0] + (dx * i * sp) / dist, ps.last[1] + (dy * i * sp) / dist);
@@ -1145,7 +1361,8 @@ export class App {
   private flushPaint() {
     const ps = this.paintStroke;
     if (!ps?.dirty || !this.surf.P) return;
-    this.r.setPaint(this.surf.P, this.surf.W, this.surf.H, ps.dirty);
+    if (ps.mask) this.r.setMask(ps.mask.s.id, ps.mask.M, ps.mask.W, ps.mask.H, ps.dirty);
+    else this.r.setPaint(this.surf.P, this.surf.W, this.surf.H, ps.dirty);
     ps.dirty = null;
   }
 
@@ -1153,8 +1370,14 @@ export class App {
     const t = this.t;
     if (!t) return;
     if (this.paintStroke) {
-      this.pushPaintUndo(this.paintStroke.before, 'Surface paint');
+      const ps = this.paintStroke;
       this.paintStroke = null;
+      if (ps.mask) {
+        const was = ps.mask.s.painted;
+        ps.mask.s.painted = true;
+        this.pushMaskUndo(ps.mask.s, ps.before as Uint8Array, 'Surface mask', was);
+        if (!was) this.refreshPanels();
+      } else this.pushPaintUndo(ps.before as Uint8ClampedArray, 'Surface paint');
       return;
     }
     if (this.rampStart) {

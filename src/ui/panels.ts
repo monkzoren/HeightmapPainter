@@ -1,7 +1,7 @@
 import type { App } from '../app';
 import { BLENDS, type Layer, type LayerKind, type Terrain } from '../core/terrain';
 import { MIN_BIOME_BLEND, PROFILES, SHAPE_FX, SHAPE_PRESETS, newBiome, type Biome, type Shape } from '../core/shapes';
-import { DEFAULT_SURFACE, LAYER_NAMES, DESERT_NAMES, TINT_NAMES, LOOKS, SURFACE_SECTIONS, matchColours, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceSettings } from '../core/surface';
+import { DEFAULT_SURFACE, LAYER_NAMES, DESERT_NAMES, TINT_NAMES, LOOKS, LOOK_KEYS, SURFACE_SECTIONS, lookOf, matchColours, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceLayer, type SurfaceSettings } from '../core/surface';
 import { icon } from './icons';
 import { openResize, PROCESSES } from './dialogs';
 import { $, esc, popup, toast } from './dom';
@@ -37,7 +37,7 @@ export function renderLayers(list: HTMLElement, app: App) {
       ${BLENDS.map(b => `<button data-blend="${b.id}" class="${a.blend === b.id ? 'on' : ''}" title="${b.tip}">${b.label}</button>`).join('')}
     </div>`}
     <label class="slider"><span>Opacity</span><input type="range" min="0" max="1" step="0.01" value="${a.opacity}" data-k="opacity"><output>${pct(a.opacity)}</output></label>
-    ${s ? shapeProps(s, t, a) : ''}
+    ${s ? shapeProps(s, t, a, app) : ''}
     ${a.graph ? `<div class="shape-props"><div class="row"><button class="pill-btn primary" data-act="nodes">${icon('merge', 13)} Edit nodes…</button>
       <button class="pill-btn" data-act="rasterise" title="Turns the result into stored heights you can sculpt on and merge. The nodes are gone after that.">Rasterise</button></div>
       <p class="muted small">This layer is made from the terrain below it by a node graph: ${a.graph.nodes.length} node${a.graph.nodes.length === 1 ? '' : 's'}.</p></div>` : ''}`;
@@ -70,7 +70,8 @@ function biomeProps(l: Layer): string {
         <label class="slider grow" title="How much of the ground colour it covers"><span>Cover</span><input type="range" min="0" max="1" step="0.01" value="${b.opacity}" data-bk="opacity"><output>${pct(b.opacity)}</output></label></div>` : ''}` : ''}`;
 }
 
-function shapeProps(s: Shape, t: Terrain, a: Layer): string {
+function shapeProps(s: Shape, t: Terrain, a: Layer, app: App): string {
+  const own = app.surfaceOfShape(a);
   return `<div class="shape-props">
     <div class="seg" title="What the shape does to the ground">
       <button data-smode="add" class="${s.mode === 'add' ? 'on' : ''}" title="Adds its height to the ground (negative lowers it)">Raise</button>
@@ -87,6 +88,8 @@ function shapeProps(s: Shape, t: Terrain, a: Layer): string {
       ${PROFILES.map(p => `<button data-sprofile="${p.id}" class="${s.profile === p.id ? 'on' : ''}" title="${p.tip}">${p.label}</button>`).join('')}
     </div>
     ${biomeProps(a)}
+    <label class="slider" title="Give this shape's area a surface of its own: other colours and materials than the ground around it. Edit it in the Surface workspace."><span>Surface</span><select data-ssurf>
+      <option value="">Same as around it</option>${app.surfaces.map(x => `<option value="${x.id}" ${own === x ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="@new">New surface…</option></select></label>
     <div class="row"><button class="pill-btn" data-act="rasterise" title="Turns the shape into stored heights you can sculpt on and merge. It can no longer be moved.">Rasterise</button>
       <span class="muted small">Drag the handles on the terrain to move and size it.</span></div>
   </div>`;
@@ -214,7 +217,8 @@ export function bindLayers(list: HTMLElement, app: App) {
     const el = e.target as HTMLInputElement, a = app.t?.active;
     if (!a?.shape) return;
     const redo = () => { props.dataset.id = ''; app.refreshPanels(); };
-    if (el.dataset.biome !== undefined) { app.setBiome(a, el.checked ? newBiome(app.biomes.length) : undefined, el.checked ? 'Make biome' : 'Remove biome'); redo(); }
+    if (el.dataset.ssurf !== undefined) { app.setShapeSurface(a, el.value); redo(); }
+    else if (el.dataset.biome !== undefined) { app.setBiome(a, el.checked ? newBiome(app.biomes.length) : undefined, el.checked ? 'Make biome' : 'Remove biome'); redo(); }
     else if (a.biome && el.dataset.buse !== undefined) { app.setBiome(a, { ...a.biome, use: el.value as Biome['use'] }, 'Biome colour'); redo(); }
     else if (a.biome && el.dataset.bk) app.setBiome(a, { ...a.biome, [el.dataset.bk]: el.dataset.bk === 'opacity' ? Number(el.value) : el.value }, 'Biome colour');
   });
@@ -317,7 +321,7 @@ function enableReorder(list: HTMLElement, onMove: (dragId: string, targetId: str
 // ---------------------------------------------------------------- Inspector
 export function renderInspector(el: HTMLElement, app: App) {
   const a = document.activeElement as HTMLInputElement | null;
-  if (a && el.contains(a) && el.dataset.ws === app.ws && (a.type === 'range' || a.type === 'color' || a.type === 'number')) return;
+  if (a && el.contains(a) && el.dataset.ws === app.ws && (a.type === 'range' || a.type === 'color' || a.type === 'number' || a.type === 'text')) return;
   el.dataset.ws = app.ws;
   const t = app.t;
   if (!t) { el.innerHTML = ''; el.hidden = true; return; }
@@ -341,23 +345,27 @@ export function renderInspector(el: HTMLElement, app: App) {
     return;
   }
   // surface
-  const S = app.S, sd = app.surf;
+  // L: the look being edited (the selected surface's, or the base's). The simulation and the wind direction are S, shared by all
+  const S = app.S, sd = app.surf, L = app.look, sl = app.surfLayer;
   const status = surfaceStatus(app);
   const sections = SURFACE_SECTIONS.map((sec, i) => `
     <details class="sec" ${i === 2 || i === 3 ? '' : 'open'}><summary>${sec.title}</summary>
       ${sec.title === 'Simulation' ? `<label class="srow"><span>Resolution</span><select data-k="res">${[512, 1024, 2048, 4096].map(r => `<option value="${r}" ${S.res === r ? 'selected' : ''}>${r} px${r === 4096 ? ' (slow)' : ''}</option>`).join('')}</select></label>` : ''}
-      ${sec.sliders.map(s => `<label class="srow" title="${esc(s.tip ?? s.label)}"><span>${s.label}</span><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${S[s.key]}" data-k="${s.key}" data-kind="${s.kind}"><output>${(s.fmt ?? String)(S[s.key] as number)}</output></label>`).join('')}
+      ${sec.sliders.map(s => `<label class="srow" title="${esc(s.tip ?? s.label)}"><span>${s.label}</span><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${(s.kind === 'live' ? L : S)[s.key]}" data-k="${s.key}" data-kind="${s.kind}"><output>${(s.fmt ?? String)((s.kind === 'live' ? L : S)[s.key] as number)}</output></label>`).join('')}
       ${sec.note ? `<p class="note">${sec.note}</p>` : ''}
+      ${sl && (sec.title === 'Simulation' || sec.title === 'Wind') ? `<p class="note">${sec.title === 'Wind' ? 'Strength is this surface\'s own; the rest of the wind' : 'The simulation'} is shared by all surfaces.</p>` : ''}
     </details>`).join('');
   el.innerHTML = `
     <header><h3>${icon('silt', 15)} Surface</h3><button class="pill-btn primary" data-act="analyse" ${sd.running ? 'disabled' : ''}>${icon('play', 13)} ${sd.data ? 'Re-run' : 'Analyse'}</button></header>
     <p class="status" id="surface-status">${status}</p>
+    ${surfaceList(app)}
     <div class="looks">${LOOKS.map(l => `<button class="chip" data-look="${l.id}" title="Apply the ${esc(l.label)} look">${esc(l.label)}</button>`).join('')}</div>
     <div class="insp-scroll">
-      <details class="sec" open><summary>Layer colours</summary>
-        <div class="srow"><span>Colour model</span><div class="seg" id="model-seg">${(['desert', 'sediment'] as const).map(m => `<button data-model="${m}" class="${S.model === m ? 'on' : ''}" title="${m === 'desert' ? 'Rock and sand: varnished walls, two-tone sand, scree, wadis' : 'The original sediment & albedo painter'}">${m === 'desert' ? 'Desert' : 'Sediment'}</button>`).join('')}</div></div>
-        <div class="swatch-grid">${(S.model === 'desert' ? DESERT_NAMES : LAYER_NAMES).map((n, i) => `<label><input type="color" value="${S.colors[i]}" data-color="${i}"><span>${i} ${n}</span></label>`).join('')}</div>
-        <div class="swatch-grid two">${TINT_NAMES[S.model].map((n, i) => `<label><input type="color" value="${S.tints[i]}" data-tint="${i}"><span>${n}</span></label>`).join('')}</div>
+      ${sl ? surfaceProps(app, sl) : ''}
+      <details class="sec" open><summary>Layer colours${app.surfaces.length ? ` <span class="muted small">· ${sl ? esc(sl.name) : 'Base'}</span>` : ''}</summary>
+        <div class="srow"><span>Colour model</span><div class="seg" id="model-seg">${(['desert', 'sediment'] as const).map(m => `<button data-model="${m}" class="${L.model === m ? 'on' : ''}" title="${m === 'desert' ? 'Rock and sand: varnished walls, two-tone sand, scree, wadis' : 'The original sediment & albedo painter'}">${m === 'desert' ? 'Desert' : 'Sediment'}</button>`).join('')}</div></div>
+        <div class="swatch-grid">${(L.model === 'desert' ? DESERT_NAMES : LAYER_NAMES).map((n, i) => `<label><input type="color" value="${L.colors[i]}" data-color="${i}"><span>${i} ${n}</span></label>`).join('')}</div>
+        <div class="swatch-grid two">${TINT_NAMES[L.model].map((n, i) => `<label><input type="color" value="${L.tints[i]}" data-tint="${i}"><span>${n}</span></label>`).join('')}</div>
         <div class="row">
           <button class="pill-btn" data-act="ref">${icon('image', 14)} ${app.r.hasRef ? 'Change reference' : 'Reference image…'}</button>
           <button class="pill-btn" data-act="calibrate" ${sd.refBitmap && sd.data?.F && !sd.calibrating ? '' : 'disabled'} title="Desert model: measure rock, sand ramps and open sand in a reference photo of this same area (north up, same extent) and fit the colours so the Satellite view matches it. Set the sun to the photo's sun first.">${sd.calibrating ? 'Calibrating…' : 'Calibrate'}</button>
@@ -380,6 +388,63 @@ export function renderInspector(el: HTMLElement, app: App) {
     </div>`;
 }
 
+/** Where a surface shows, in a few words. */
+function whereText(app: App, s: SurfaceLayer): string {
+  if (s.cover === 'all') return s.height || s.slope ? 'by height / slope' : 'everywhere';
+  const names = app.shapeLayers.filter(l => s.areas.includes(l.id)).map(l => l.name);
+  if (s.painted) names.push('painted');
+  return names.length ? names.join(', ') : 'nowhere yet';
+}
+
+/** The surfaces as a list, top first like the layers, with the base at the bottom. */
+function surfaceList(app: App): string {
+  const row = (s: SurfaceLayer) => `
+    <li class="layer${s.id === app.surfId ? ' sel' : ''}${s.visible ? '' : ' hidden'}" data-id="${s.id}" data-surf="${s.id}" title="Select to edit its look and where it shows · drag to reorder">
+      <span class="licon">${icon('layers', 16)}</span>
+      <span class="lname">${esc(s.name)}</span>
+      <span class="lmeta">${esc(whereText(app, s))}${s.opacity < 1 ? ' ' + pct(s.opacity) : ''}</span>
+      <button class="mini danger off" data-act="del" title="Delete surface">${icon('trash', 15)}</button>
+      <button class="mini${s.visible ? '' : ' off'}" data-act="vis" title="${s.visible ? 'Hide' : 'Show'}">${icon(s.visible ? 'eye' : 'eyeOff', 15)}</button>
+    </li>`;
+  return `<div class="surf-head"><h4>Surfaces</h4><button class="mini" data-act="surfAdd" title="Add a surface: a look of its own (colours, materials) that shows where you choose – in a shape's or biome's area, where you paint it, or by height and slope">${icon('plus', 15)}</button></div>
+    <ul class="layer-list surf-list">${[...app.surfaces].reverse().map(row).join('')}
+      <li class="layer${app.surfId === '' ? ' sel' : ''}" data-surf="" title="The surface of the whole terrain, under the others"><span class="licon">${icon('mountain', 16)}</span><span class="lname">Base</span><span class="lmeta">whole terrain</span></li>
+    </ul>`;
+}
+
+/** Where the selected surface shows: its areas, its painted mask, its limits. */
+function surfaceProps(app: App, s: SurfaceLayer): string {
+  const t = app.t!, hmax = t.heightRange, h = s.height ?? [0, hmax], sp = s.slope ?? [0, 90];
+  const shapes = app.shapeLayers, masking = app.surfTool === 'mask';
+  const nowhere = s.cover === 'areas' && !s.painted && !shapes.some(l => s.areas.includes(l.id));
+  const lim = (id: string, label: string, max: number, step: number, v: number, unit: string, tip: string) =>
+    `<label class="srow" title="${tip}"><span>${label}</span><input type="range" min="0" max="${max}" step="${step}" value="${v}" data-lim="${id}"><output>${limText(v, unit)}</output></label>`;
+  return `<details class="sec" open><summary>Where it shows <span class="muted small">· ${esc(s.name)}</span></summary>
+      <label class="srow"><span>Name</span><input type="text" data-sp="name" value="${esc(s.name)}" maxlength="40"></label>
+      <div class="srow"><span>Shows</span><div class="seg">
+        <button data-cover="areas" class="${s.cover === 'areas' ? 'on' : ''}" title="Only in the areas you choose and where you paint it">Areas</button>
+        <button data-cover="all" class="${s.cover === 'all' ? 'on' : ''}" title="Over the whole terrain. Limit it by height or slope below, or paint parts of it out.">Everywhere</button></div></div>
+      ${s.cover === 'areas' ? `<div class="looks">${shapes.map(l => `<button class="chip${s.areas.includes(l.id) ? ' on' : ''}" data-area="${l.id}" title="Show this surface in the area of the shape layer &quot;${esc(l.name)}&quot;. It follows the shape when it moves.">${esc(l.name)}</button>`).join('')}
+        <button class="chip" data-act="surfNewArea" title="Adds a shape that changes no heights, to move and size on the terrain">+ New area</button></div>` : ''}
+      <div class="row">
+        <button class="pill-btn${masking ? ' on' : ''}" data-act="maskTool" title="Paint on the terrain where this surface shows (M). Hold Alt to paint it out.">${icon('mask', 14)} Paint mask</button>
+        <button class="pill-btn" data-act="maskClear" ${s.painted ? '' : 'disabled'}>Clear painted</button>
+      </div>
+      ${nowhere ? `<p class="note"><b class="warn-t">Shows nowhere yet.</b> Choose a shape's area above, or press Paint mask and paint it on the terrain.</p>` : ''}
+      <label class="srow"><span>Opacity</span><input type="range" min="0" max="1" step="0.01" value="${s.opacity}" data-sp="opacity"><output>${pct(s.opacity)}</output></label>
+    </details>
+    <details class="sec" ${s.height || s.slope ? 'open' : ''}><summary>Limit by height and slope</summary>
+      ${lim('h0', 'Height from', hmax, 0.5, h[0], 'm', 'Shows only above this height')}
+      ${lim('h1', 'Height to', hmax, 0.5, h[1], 'm', 'Shows only below this height')}
+      ${lim('s0', 'Slope from', 90, 0.5, sp[0], '°', 'Shows only on ground steeper than this')}
+      ${lim('s1', 'Slope to', 90, 0.5, sp[1], '°', 'Shows only on ground flatter than this')}
+      <label class="srow" title="How gradually the surface fades in at the limits"><span>Soft edge</span><input type="range" min="0" max="1" step="0.01" value="${s.soft}" data-sp="soft"><output>${pct(s.soft)}</output></label>
+      <label class="srow" title="Breaks the limits up, so the edge does not follow a contour line"><span>Break up</span><input type="range" min="0" max="1" step="0.01" value="${s.rough}" data-sp="rough"><output>${pct(s.rough)}</output></label>
+      <p class="note">Keeps the surface to a range of heights or slopes: plateau tops, basin floors, cliffs. Works on top of the areas and the painted mask.</p>
+    </details>`;
+}
+const limText = (v: number, unit: string) => (unit === 'm' ? metres(v) : `${v.toFixed(1)}°`);
+
 export function bindInspector(el: HTMLElement, app: App) {
   el.addEventListener('change', e => {
     const inp = e.target as HTMLInputElement, t = app.t;
@@ -400,13 +465,41 @@ export function bindInspector(el: HTMLElement, app: App) {
     if (k === 'res') { app.S.res = Number(inp.value); app.surfaceSettingChanged('sim'); app.refreshPanels(); return; }
     if (k === 'slopeAware') { app.S.slopeAware = inp.checked; app.surfaceSettingChanged('live'); return; }
   });
+  // the selected surface: where it shows
+  el.addEventListener('input', e => {
+    const inp = e.target as HTMLInputElement, s = app.surfLayer, t = app.t;
+    if (!s || !t || inp.type !== 'range') return;
+    const out = inp.parentElement!.querySelector('output')!, v = Number(inp.value);
+    if (inp.dataset.sp) { app.setSurfaceProps(s, { [inp.dataset.sp]: v }); out.textContent = pct(v); }
+    const lim = inp.dataset.lim;
+    if (lim) {
+      const isH = lim[0] === 'h', max = isH ? t.heightRange : 90, cur = ((isH ? s.height : s.slope) ?? [0, max]).slice() as [number, number];
+      cur[lim[1] === '0' ? 0 : 1] = v;
+      // the two ends never cross: the one being dragged pushes the other
+      if (cur[0] > cur[1]) cur[lim[1] === '0' ? 1 : 0] = v;
+      app.setSurfaceProps(s, { [isH ? 'height' : 'slope']: cur[0] <= 0 && cur[1] >= max ? null : cur });
+      out.textContent = limText(v, isH ? 'm' : '°');
+    }
+  });
+  el.addEventListener('change', e => {
+    const inp = e.target as HTMLInputElement, s = app.surfLayer;
+    if (s && inp.dataset.sp === 'name') { const v = inp.value.trim(); if (v && v !== s.name) app.setSurfaceProps(s, { name: v }, 'Rename surface'); else app.refreshPanels(); }
+    if (s && inp.dataset.lim) app.refreshPanels(); // the other end may have been pushed along
+  });
+  enableReorder(el, (dragId, targetId, above) => {
+    const s = app.surfaces.find(x => x.id === dragId), target = app.surfaces.find(x => x.id === targetId);
+    if (!s || !target) return;
+    const without = app.surfaces.filter(x => x !== s);
+    app.moveSurface(s, Math.max(0, Math.min(without.length, without.indexOf(target) + (above ? 1 : 0))));
+  });
   el.addEventListener('input', e => {
     const inp = e.target as HTMLInputElement;
-    if (inp.dataset.color) { app.S.colors[Number(inp.dataset.color)] = inp.value; app.surfaceSettingChanged('live'); return; }
-    if (inp.dataset.tint) { app.S.tints[Number(inp.dataset.tint)] = inp.value; app.surfaceSettingChanged('live'); return; }
+    if (inp.dataset.color) { app.look.colors[Number(inp.dataset.color)] = inp.value; app.surfaceSettingChanged('live'); return; }
+    if (inp.dataset.tint) { app.look.tints[Number(inp.dataset.tint)] = inp.value; app.surfaceSettingChanged('live'); return; }
     const k = inp.dataset.k as keyof SurfaceSettings | undefined, kind = inp.dataset.kind as 'sim' | 'wind' | 'live' | undefined;
     if (!k || !kind || inp.type !== 'range') return;
-    (app.S as any)[k] = Number(inp.value);
+    // a surface has its own look; the simulation, the wind direction and the compare wipe are shared
+    ((LOOK_KEYS.includes(k) ? app.look : app.S) as any)[k] = Number(inp.value);
     const def = SURFACE_SECTIONS.flatMap(s => s.sliders).find(s => s.key === k);
     const out = inp.parentElement!.querySelector('output');
     if (out) out.textContent = k === 'wipe' ? pct(app.S.wipe) : (def?.fmt ?? String)(Number(inp.value));
@@ -418,12 +511,26 @@ export function bindInspector(el: HTMLElement, app: App) {
     if (inp.type === 'range' && kind === 'wind') app.surfaceSettingChanged('wind');
   });
   el.addEventListener('click', async e => {
+    const tg = e.target as HTMLElement, sl = app.surfLayer;
+    const srow = tg.closest('[data-surf]') as HTMLElement | null;
+    if (srow) {
+      const s = app.surfaces.find(x => x.id === srow.dataset.surf), act = (tg.closest('[data-act]') as HTMLElement | null)?.dataset.act;
+      if (s && act === 'vis') app.setSurfaceProps(s, { visible: !s.visible }, s.visible ? 'Hide surface' : 'Show surface');
+      else if (s && act === 'del') app.deleteSurface(s);
+      else app.selectSurface(srow.dataset.surf!);
+      return;
+    }
+    const cover = (tg.closest('[data-cover]') as HTMLElement | null)?.dataset.cover as SurfaceLayer['cover'] | undefined;
+    if (cover && sl) { if (sl.cover !== cover) app.setSurfaceProps(sl, { cover }, 'Where the surface shows'); return; }
+    const area = (tg.closest('[data-area]') as HTMLElement | null)?.dataset.area;
+    if (area && sl) { app.setSurfaceProps(sl, { areas: sl.areas.includes(area) ? sl.areas.filter(x => x !== area) : [...sl.areas, area] }, 'Surface area'); return; }
     const mdl = (e.target as HTMLElement).closest('[data-model]') as HTMLElement | null;
-    if (mdl) { app.S.model = mdl.dataset.model as 'desert' | 'sediment'; app.surfaceSettingChanged('live'); app.refreshPanels(); return; }
+    if (mdl) { app.look.model = mdl.dataset.model as 'desert' | 'sediment'; app.surfaceSettingChanged('live'); app.refreshPanels(); return; }
     const look = (e.target as HTMLElement).closest('[data-look]') as HTMLElement | null;
     if (look) {
       const l = LOOKS.find(x => x.id === look.dataset.look)!;
-      Object.assign(app.S, JSON.parse(JSON.stringify(l.patch)));
+      // a surface over the base takes the look only; the wind direction stays the terrain's
+      if (sl) Object.assign(sl.look, lookOf(l.patch)); else Object.assign(app.S, JSON.parse(JSON.stringify(l.patch)));
       app.surfaceSettingChanged('live');
       app.refreshPanels();
       toast(`${l.label} look`);
@@ -433,6 +540,14 @@ export function bindInspector(el: HTMLElement, app: App) {
     if (!b) return;
     switch (b.dataset.act) {
       case 'resize': openResize(app); break;
+      case 'surfAdd': {
+        const s = app.addSurface();
+        if (s) { app.setTool('mask'); toast(`${s.name} added: choose an area for it, or paint it on the terrain`); }
+        break;
+      }
+      case 'surfNewArea': app.addSurfaceArea(); break;
+      case 'maskTool': app.setTool(app.surfTool === 'mask' ? 'hand' : 'mask'); break;
+      case 'maskClear': if (sl) app.clearMask(sl); break;
       case 'analyse': void app.analyzeSurface(); break;
       case 'clearPaint': app.clearPaint(); break;
       case 'ref': {
@@ -457,25 +572,26 @@ export function bindInspector(el: HTMLElement, app: App) {
       case 'match': {
         if (!app.surf.refPixels) return;
         const m = matchColours(app.surf.refPixels);
-        app.S.colors = m.colors; app.S.tints = m.tints;
+        app.look.colors = m.colors; app.look.tints = m.tints;
         app.surfaceSettingChanged('live');
         app.refreshPanels();
         toast('Colours matched to the reference image');
         break;
       }
       case 'resetColours':
-        app.S.colors = DEFAULT_COLORS.slice(); app.S.tints = DEFAULT_TINTS.slice();
+        app.look.colors = DEFAULT_COLORS.slice(); app.look.tints = DEFAULT_TINTS.slice();
         app.surfaceSettingChanged('live'); app.refreshPanels();
         break;
       case 'resetLook': {
+        if (sl) { Object.assign(sl.look, lookOf(DEFAULT_SURFACE)); app.surfaceSettingChanged('live'); app.refreshPanels(); break; }
         const keepRes = app.S.res;
         Object.assign(app.S, JSON.parse(JSON.stringify(DEFAULT_SURFACE)), { res: keepRes });
         app.surfaceSettingChanged('sim'); app.requestWind(); app.refreshPanels();
         break;
       }
       case 'saveLook': {
-        const json = JSON.stringify({ app: 'heightmap-painter', kind: 'surface-look', version: 1, settings: app.S }, null, 2);
-        const where = await app.p.saveFile(`${app.t?.title ?? 'surface'}_look.json`, [{ name: 'Surface look', extensions: ['json'] }], new Blob([json], { type: 'application/json' }));
+        const json = JSON.stringify({ app: 'heightmap-painter', kind: 'surface-look', version: 1, settings: { ...app.S, ...app.look } }, null, 2);
+        const where = await app.p.saveFile(`${sl?.name ?? app.t?.title ?? 'surface'}_look.json`, [{ name: 'Surface look', extensions: ['json'] }], new Blob([json], { type: 'application/json' }));
         if (where) toast(`Saved ${where}`);
         break;
       }
@@ -486,10 +602,12 @@ export function bindInspector(el: HTMLElement, app: App) {
           const j = JSON.parse(new TextDecoder().decode(f.bytes));
           const src = j.settings || j.params || j; // also reads Sediment Painter settings files
           const before = JSON.stringify([app.S.res, app.S.smooth, app.S.droplets, app.S.capacity, app.S.lifetime, app.S.seed, app.S.convergence]);
-          for (const k of Object.keys(DEFAULT_SURFACE) as (keyof SurfaceSettings)[]) {
+          // into a surface over the base: its look only
+          const into = sl ? sl.look : app.S;
+          for (const k of (sl ? LOOK_KEYS : Object.keys(DEFAULT_SURFACE)) as (keyof SurfaceSettings)[]) {
             const v = src[k], d = DEFAULT_SURFACE[k];
-            if (Array.isArray(d)) { if (Array.isArray(v) && v.length === d.length && v.every((c: string) => /^#[0-9a-f]{6}$/i.test(c))) (app.S as any)[k] = v.slice(); }
-            else if (typeof v === typeof d && (typeof v !== 'number' || isFinite(v))) (app.S as any)[k] = v;
+            if (Array.isArray(d)) { if (Array.isArray(v) && v.length === d.length && v.every((c: string) => /^#[0-9a-f]{6}$/i.test(c))) (into as any)[k] = v.slice(); }
+            else if (typeof v === typeof d && (typeof v !== 'number' || isFinite(v))) (into as any)[k] = v;
           }
           const after = JSON.stringify([app.S.res, app.S.smooth, app.S.droplets, app.S.capacity, app.S.lifetime, app.S.seed, app.S.convergence]);
           app.surfaceSettingChanged(before !== after ? 'sim' : 'live');

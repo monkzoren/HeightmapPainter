@@ -2,7 +2,7 @@
 // one height texture. Redraws only on demand.
 
 import { Terrain, type Rect } from '../core/terrain';
-import { hexLin, type SurfaceData, type SurfaceSettings } from '../core/surface';
+import { hexLin, limitUniform, type SurfaceData, type SurfaceSettings } from '../core/surface';
 import { FS_2D, FS_3D, FS_BAKE, FS_SKY, FS_WATER, SKY_HORIZON_SRGB, VS_3D, VS_FULL, VS_WATER } from './shaders';
 import { invert, lookAt, mul, perspective, transform } from './math';
 
@@ -24,6 +24,19 @@ const BAKE_SEL: Partial<Record<Display, number>> = { satellite: 1, albedo: 1, sp
 
 interface Prog { p: WebGLProgram; u: Record<string, WebGLUniformLocation> }
 
+/**
+ * A surface over the base, as it is drawn: its whole look, and where it shows. Its mask is given
+ * with setMask under the same id. Height limits are 0..1 of the height range, slope in degrees.
+ */
+export interface SurfacePass {
+  id: string; look: SurfaceSettings; opacity: number; all: boolean;
+  height: [number, number] | null; slope: [number, number] | null; soft: number; rough: number;
+  /** Tint where it shows (while its mask is being painted). Not in exports. */
+  show: boolean;
+}
+/** Surface renders that are the same for every surface: the raw simulation layers and the wind view. */
+const SHARED_SEL = new Set([7, 8, 10]);
+
 export interface Overlays { contours: number; clip: boolean; water: boolean; waterLevel: number }
 
 export class Renderer {
@@ -41,13 +54,16 @@ export class Renderer {
   brush = { x: 0, y: 0, r: 0, on: false };
   ramp: [number, number, number, number] | null = null;
   surface: SurfaceSettings | null = null;
+  /** The surfaces over the base, bottom to top. Call surfaceChanged after changing them. */
+  passes: SurfacePass[] = [];
+  private masks = new Map<string, WebGLTexture>();
   hasSurface = false;
   hasRef = false;
   onDraw: () => void = () => {};
 
   private p2d!: Prog; private p3d!: Prog; private pBake!: Prog; private pWater!: Prog; private pSky!: Prog;
   private texH!: WebGLTexture;
-  private tex: Record<'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'P' | 'Q' | 'O' | 'Ref' | 'Alb' | 'Light', WebGLTexture> = {} as any;
+  private tex: Record<'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'P' | 'Q' | 'O' | 'Ref' | 'Alb' | 'Light' | 'Zero', WebGLTexture> = {} as any;
   hasLight = false;
   private vao2d!: WebGLVertexArrayObject;
   private vao3d!: WebGLVertexArrayObject;
@@ -126,7 +142,9 @@ export class Renderer {
     gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
 
     this.texH = this.mkTex(gl.NEAREST);
-    for (const k of ['A', 'B', 'C', 'D', 'E', 'F', 'P', 'Q', 'O', 'Ref', 'Alb', 'Light'] as const) this.tex[k] = this.mkTex(gl.LINEAR);
+    for (const k of ['A', 'B', 'C', 'D', 'E', 'F', 'P', 'Q', 'O', 'Ref', 'Alb', 'Light', 'Zero'] as const) this.tex[k] = this.mkTex(gl.LINEAR);
+    gl.bindTexture(gl.TEXTURE_2D, this.tex.Zero);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
   }
 
   private mkTex(filter: number) {
@@ -221,6 +239,30 @@ export class Renderer {
       gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, r.x0);
       gl.pixelStorei(gl.UNPACK_SKIP_ROWS, r.y0);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x0, r.y0, r.x1 - r.x0 + 1, r.y1 - r.y0 + 1, gl.RGBA, gl.UNSIGNED_BYTE, P);
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+    }
+    this.surfaceChanged();
+  }
+
+  /**
+   * The mask of a surface over the base (RGBA8, see core/surface.ts), or null to drop it. With a
+   * rectangle only that part is sent.
+   */
+  setMask(id: string, M: Uint8Array | null, W = 1, H = 1, r?: Rect) {
+    const gl = this.gl;
+    let tx = this.masks.get(id);
+    if (!M) { if (tx) { gl.deleteTexture(tx); this.masks.delete(id); } return; }
+    const fresh = !tx;
+    if (!tx) { tx = this.mkTex(gl.LINEAR); this.masks.set(id, tx); }
+    gl.bindTexture(gl.TEXTURE_2D, tx);
+    if (!r || fresh) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, M);
+    else {
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, W);
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, r.x0);
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, r.y0);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, r.x0, r.y0, r.x1 - r.x0 + 1, r.y1 - r.y0 + 1, gl.RGBA, gl.UNSIGNED_BYTE, M);
       gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
       gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
       gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
@@ -426,8 +468,27 @@ export class Renderer {
     }
   }
 
-  private surfaceUniforms(p: Prog) {
-    const gl = this.gl, u = p.u, S = this.surface, t = this.t!;
+  /**
+   * The surface settings of a program: the base's, or with `pass` those of a surface over it and
+   * its mask. `prev` (exports): the texture holding the surfaces below.
+   */
+  private surfaceUniforms(p: Prog, pass?: SurfacePass, prev?: WebGLTexture | null, exporting = false) {
+    const gl = this.gl, u = p.u, S = pass?.look ?? this.surface, t = this.t!;
+    gl.activeTexture(gl.TEXTURE14);
+    gl.bindTexture(gl.TEXTURE_2D, (pass && this.masks.get(pass.id)) || this.tex.Zero);
+    if (u.uMk) gl.uniform1i(u.uMk, 14);
+    if (u.uPrev) {
+      // unit 9 never holds the texture being drawn into
+      gl.activeTexture(gl.TEXTURE9);
+      gl.bindTexture(gl.TEXTURE_2D, prev ?? this.tex.Zero);
+      gl.uniform1i(u.uPrev, 9);
+    }
+    gl.uniform1f(u.uLayer, pass ? 1 : 0);
+    if (pass) {
+      gl.uniform4f(u.uMkSet, pass.all ? 1 : 0, pass.opacity, pass.rough, pass.show && !exporting ? 1 : 0);
+      gl.uniform4fv(u.uMkH, limitUniform(pass.height, 1, pass.soft * 0.08));
+      gl.uniform4fv(u.uMkS, limitUniform(pass.slope && [pass.slope[0] / 90, pass.slope[1] / 90], 1, pass.soft * 0.12));
+    }
     const units: ['A' | 'B' | 'P' | 'Ref' | 'C' | 'D' | 'E' | 'F', string][] = [['A', 'uA'], ['B', 'uB'], ['P', 'uP'], ['Ref', 'uRef'], ['C', 'uC'], ['D', 'uD'], ['E', 'uE'], ['F', 'uF']];
     units.forEach(([k, name], i) => {
       gl.activeTexture(gl.TEXTURE1 + i);
@@ -502,7 +563,24 @@ export class Renderer {
     gl.uniform1f(u.uZoom, this.view.zoom);
     gl.uniform3fv(u.uBg, bg);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (this.hasSurface) this.drawPasses(p, BAKE_SEL[this.display] ?? 0);
     gl.bindVertexArray(null);
+  }
+
+  /**
+   * Lays the surfaces over the base that was just drawn with the same program, blended by their
+   * masks. `sel`: the surface render being shown (0 = none, nothing to do).
+   */
+  private drawPasses(p: Prog, sel: number) {
+    const gl = this.gl;
+    if (!sel || SHARED_SEL.has(sel) || !this.passes.length) return;
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+    for (const pass of this.passes) {
+      this.surfaceUniforms(p, pass);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    gl.disable(gl.BLEND);
   }
 
   private bakeAlbedo() {
@@ -529,6 +607,7 @@ export class Renderer {
     gl.uniform2f(p.u.uOut, bw, bh);
     gl.uniform1i(p.u.uSel, sel);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    this.drawPasses(p, sel);
     gl.bindVertexArray(null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.albedoDirty = false;
@@ -610,39 +689,54 @@ export class Renderer {
   async renderSurface(sel: number, onRows: (px: Uint8Array | Float32Array, y0: number, rows: number) => Promise<void>, float = false) {
     const gl = this.gl, t = this.t!, W = t.w, H = t.h, strip = Math.min(float ? 128 : 256, H);
     const canFloat = float && !!gl.getExtension('EXT_color_buffer_float');
-    const fbo = gl.createFramebuffer(), tex = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE9);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    if (canFloat) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, W, strip, 0, gl.RGBA, gl.FLOAT, null);
-    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, strip, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error(`Could not allocate an export buffer ${W} px wide`);
+    // the surfaces over the base are mixed in the shader, each reading the result so far: two targets, used in turn
+    const passes = SHARED_SEL.has(sel) ? [] : this.passes;
+    const mk = () => {
+      const fbo = gl.createFramebuffer()!, tex = gl.createTexture()!;
+      gl.activeTexture(gl.TEXTURE9);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      if (canFloat) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, W, strip, 0, gl.RGBA, gl.FLOAT, null);
+      else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, strip, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      return { fbo, tex, ok };
+    };
+    const tg = passes.length ? [mk(), mk()] : [mk()];
+    const free = () => { for (const x of tg) { gl.deleteFramebuffer(x.fbo); gl.deleteTexture(x.tex); } };
+    if (tg.some(x => !x.ok)) { gl.bindFramebuffer(gl.FRAMEBUFFER, null); free(); throw new Error(`Could not allocate an export buffer ${W} px wide`); }
     const px = canFloat ? new Float32Array(W * strip * 4) : new Uint8Array(W * strip * 4);
     const p = this.p2d;
     try {
       gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
       for (let y0 = 0; y0 < H; y0 += strip) {
         const rows = Math.min(strip, H - y0);
         gl.useProgram(p.p);
         gl.bindVertexArray(this.vao2d);
         this.common(p);
-        this.surfaceUniforms(p);
         gl.uniform1i(p.u.uExport, sel);
         gl.uniform1f(p.u.uRowOff, y0);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
         gl.viewport(0, 0, W, rows);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        let cur = 0;
+        for (let k = 0; k <= passes.length; k++) {
+          if (k) cur ^= 1;
+          this.surfaceUniforms(p, k ? passes[k - 1] : undefined, k ? tg[cur ^ 1].tex : null, true);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, tg[cur].fbo);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
         gl.readPixels(0, 0, W, rows, gl.RGBA, canFloat ? gl.FLOAT : gl.UNSIGNED_BYTE, px);
         await onRows(px, y0, rows);
         await new Promise(r => setTimeout(r, 0));
       }
     } finally {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.deleteFramebuffer(fbo);
-      gl.deleteTexture(tex);
+      gl.activeTexture(gl.TEXTURE9);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      free();
       gl.bindVertexArray(null);
       this.draw();
     }

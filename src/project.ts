@@ -3,12 +3,13 @@
 //   <library>/projects/<id>/project.json          layers (metadata), scale, surface look, view
 //   <library>/projects/<id>/layer-<layerId>.f32.gz one gzip'd Float32 grid per layer
 //   <library>/projects/<id>/paint.u8.gz           surface paint (RGBA8, analysis resolution)
+//   <library>/projects/<id>/surface-<id>.u8.gz    mask of a surface over the base (RGBA8, see core/surface.ts)
 //   <library>/projects/<id>/thumb.jpg             gallery thumbnail
 //
 // Only layers whose version changed since the last save are rewritten.
 
 import { Terrain, isProcedural, type Layer } from './core/terrain';
-import { DEFAULT_SURFACE, type SurfaceSettings } from './core/surface';
+import { DEFAULT_SURFACE, newSurface, type SurfaceLayer, type SurfaceSettings } from './core/surface';
 import { gunzip, gzip } from './io/formats';
 import type { Platform, ProjectMeta } from './platform';
 
@@ -35,7 +36,12 @@ export interface ProjectFile {
   surface: SurfaceSettings;
   view?: SavedView;
   paint?: { W: number; H: number };
+  /** The surfaces over the base, bottom to top, and the size of their masks. */
+  surfaces?: SurfaceLayer[];
+  surfaceMask?: { W: number; H: number };
 }
+
+type Mask = { M: Uint8Array; W: number; H: number };
 
 export const layerFile = (l: Layer) => `layer-${l.id}.f32.gz`;
 
@@ -44,7 +50,8 @@ export function metaOf(t: Terrain): ProjectMeta {
 }
 
 export async function saveProject(p: Platform, t: Terrain, surface: SurfaceSettings, view: SavedView,
-  paint: { P: Uint8ClampedArray; W: number; H: number; dirty: boolean } | null, thumb: Blob | null): Promise<void> {
+  paint: { P: Uint8ClampedArray; W: number; H: number; dirty: boolean } | null, thumb: Blob | null,
+  surfaces: { list: SurfaceLayer[]; masks: Map<string, Mask>; dirty: Set<string> } = { list: [], masks: new Map(), dirty: new Set() }): Promise<void> {
   for (const l of t.layers) {
     if (l.version === l.savedVersion) continue;
     const v = l.version;
@@ -55,18 +62,28 @@ export async function saveProject(p: Platform, t: Terrain, surface: SurfaceSetti
     await p.writeProjectFile(t.id, 'paint.u8.gz', await gzip(paint.P));
     paint.dirty = false;
   }
+  let size: { W: number; H: number } | undefined;
+  for (const s of surfaces.list) {
+    const m = surfaces.masks.get(s.id);
+    if (!m) continue;
+    size = { W: m.W, H: m.H };
+    if (!surfaces.dirty.has(s.id)) continue;
+    surfaces.dirty.delete(s.id);
+    await p.writeProjectFile(t.id, `surface-${s.id}.u8.gz`, await gzip(m.M));
+  }
   if (thumb) await p.writeProjectFile(t.id, 'thumb.jpg', new Uint8Array(await thumb.arrayBuffer()));
   const f: ProjectFile = {
     format: 'heightmap-painter', version: 1, id: t.id, title: t.title, created: t.created, updated: Date.now(),
     w: t.w, h: t.h, worldSize: t.worldSize, heightRange: t.heightRange, activeId: t.activeId,
     layers: t.layers.map(({ data: _d, version: _v, savedVersion: _s, ...rest }) => rest),
     surface, view, paint: paint ? { W: paint.W, H: paint.H } : undefined,
+    surfaces: surfaces.list.length ? surfaces.list : undefined, surfaceMask: size,
   };
   await p.saveProject(t.id, JSON.stringify(f), metaOf(t));
 }
 
 export async function loadProject(p: Platform, id: string, prog?: (f: number) => void):
-  Promise<{ t: Terrain; surface: SurfaceSettings; view?: SavedView; paint: { P: Uint8ClampedArray; W: number; H: number } | null } | null> {
+  Promise<{ t: Terrain; surface: SurfaceSettings; view?: SavedView; paint: { P: Uint8ClampedArray; W: number; H: number } | null; surfaces: { list: SurfaceLayer[]; masks: Map<string, Mask> } } | null> {
   const f = (await p.loadProject(id)) as ProjectFile | null;
   if (!f || f.format !== 'heightmap-painter') return null;
   const t = new Terrain(f.w, f.h);
@@ -93,7 +110,14 @@ export async function loadProject(p: Platform, id: string, prog?: (f: number) =>
       if (P.length === f.paint.W * f.paint.H * 4) paint = { P, W: f.paint.W, H: f.paint.H };
     }
   }
-  return { t, surface: { ...DEFAULT_SURFACE, ...f.surface }, view: f.view, paint };
+  // surfaces: settings a newer version added get their defaults; a missing or odd mask starts empty
+  const list = (f.surfaces ?? []).map(s => ({ ...newSurface(s.name, {}), ...s })), masks = new Map<string, Mask>();
+  if (f.surfaceMask) for (const s of list) {
+    const buf = await p.readProjectFile(id, `surface-${s.id}.u8.gz`);
+    const M = buf ? new Uint8Array(await gunzip(buf)) : null;
+    if (M && M.length === f.surfaceMask.W * f.surfaceMask.H * 4) masks.set(s.id, { M, ...f.surfaceMask });
+  }
+  return { t, surface: { ...DEFAULT_SURFACE, ...f.surface }, view: f.view, paint, surfaces: { list, masks } };
 }
 
 /** Small hillshaded thumbnail straight from the composite. */

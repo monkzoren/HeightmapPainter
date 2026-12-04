@@ -86,7 +86,8 @@ function dragged(h: Handle, s0: ShapeGeo, gx: number, gy: number, mx: number, my
 interface Target { geo: ShapeGeo; locked: boolean; edit(next: ShapeGeo): void; commit(label: string): void }
 function target(app: App): Target | null {
   const t = app.t;
-  if (!t || app.ws !== 'sculpt') return null;
+  // in the Surface workspace only the areas of the selected surface can be moved
+  if (!t || (app.ws !== 'sculpt' && !(t.active && app.surfLayer?.areas.includes(t.active.id)))) return null;
   const sn = selectedShapeNode();
   if (sn && t.layers.includes(sn.layer) && sn.layer.graph) {
     const { layer, node } = sn, before = layer.graph!;

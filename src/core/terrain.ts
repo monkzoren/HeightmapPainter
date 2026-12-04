@@ -46,9 +46,9 @@ export interface Rect { x0: number; y0: number; x1: number; y1: number } // incl
 
 export const BLENDS: { id: Blend; label: string; tip: string }[] = [
   { id: 'add', label: 'Add', tip: 'Adds this layer to everything below (sculpting, erosion)' },
-  { id: 'normal', label: 'Replace', tip: 'Covers what is below, faded by opacity' },
-  { id: 'max', label: 'Max', tip: 'Keeps the higher of this layer and what is below' },
-  { id: 'min', label: 'Min', tip: 'Keeps the lower of this layer and what is below' },
+  { id: 'normal', label: 'Replace', tip: 'Covers what is below, faded by opacity. A shape covers only its own area' },
+  { id: 'max', label: 'Max', tip: 'Keeps the higher of this layer and what is below. A shape does so only in its own area' },
+  { id: 'min', label: 'Min', tip: 'Keeps the lower of this layer and what is below. A shape does so only in its own area' },
 ];
 
 let seq = 0;

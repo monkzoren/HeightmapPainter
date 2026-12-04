@@ -50,7 +50,7 @@ The link starts with the editor on `127.0.0.1:30090`. You can change the port or
    - **Colour layers:** the five colour slots of the index map, each as a hard-edged mask. The five add up to 1.
    - **Final colour** and **Lit colour:** the red, green and blue of the Albedo view, or of the Satellite view with sun and shadows. Send the three to three paint layers **without weight blending** and combine them in the landscape material (three Landscape Layer Sample nodes into an Append) to get the colour back. Values are linear.
    - Tick **Set the other paint layers to 0** so all layers add up to 1.
-   - Tick the textures you want.
+   - Tick the textures you want. They are written to `/Game/HeightmapPainter/`: **Weights RGB**, **Index map** (the topmost colour layer per texel as index / 4, uncompressed and unfiltered; in a material `round(sample × 4)` is the layer), **Albedo** and **Satellite**.
 8. Optional: **biomes from volumes.** In Unreal, give any actor (a box, a trigger volume) the tag `Biome:Name`, for example `Biome:Dunes`. Press **Read biome volumes** in the app.
    - Each tagged actor becomes a biome layer whose area is the actor's box on the landscape. Add the tag `BiomeShape:Ellipse` for a round one.
    - Move, turn or scale the actor in Unreal and read again (or tick **Live**): the biome follows. Its falloff, effect and colour are set in the app and stay.

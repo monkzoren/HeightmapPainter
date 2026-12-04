@@ -17,17 +17,33 @@ const blend: OpDef<BlendP> = {
   id: 'blend', label: 'Blend', inputs: ['below', 'layer'], defaults: { mode: 'add', opacity: 1 },
   reach: () => 0,
   cache: false,
-  run([below, d], _c, p) {
-    const out = new Float32Array(below.length), a = p.opacity, g = p.gain ?? 1;
-    if (g !== 1) { const s = new Float32Array(d.length); for (let i = 0; i < s.length; i++) s[i] = d[i] * g; d = s; }
-    switch (p.mode) {
-      case 'add': for (let i = 0; i < out.length; i++) out[i] = below[i] + d[i] * a; break;
-      case 'normal': for (let i = 0; i < out.length; i++) out[i] = below[i] + (d[i] - below[i]) * a; break;
-      case 'max': for (let i = 0; i < out.length; i++) { const c = below[i]; out[i] = d[i] > c ? c + (d[i] - c) * a : c; } break;
-      case 'min': for (let i = 0; i < out.length; i++) { const c = below[i]; out[i] = d[i] < c ? c + (d[i] - c) * a : c; } break;
-    }
-    return out;
-  },
+  run: ([below, d], _c, p) => blendOver(below, d, p),
+};
+
+function blendOver(below: Float32Array, d: Float32Array, p: BlendP, mask?: Float32Array): Float32Array {
+  const out = new Float32Array(below.length), a = p.opacity, g = p.gain ?? 1;
+  if (g !== 1) { const s = new Float32Array(d.length); for (let i = 0; i < s.length; i++) s[i] = d[i] * g; d = s; }
+  switch (p.mode) {
+    case 'add': for (let i = 0; i < out.length; i++) out[i] = below[i] + d[i] * a; break;
+    case 'normal': for (let i = 0; i < out.length; i++) out[i] = below[i] + (d[i] - below[i]) * a; break;
+    case 'max': for (let i = 0; i < out.length; i++) { const c = below[i]; out[i] = d[i] > c ? c + (d[i] - c) * a : c; } break;
+    case 'min': for (let i = 0; i < out.length; i++) { const c = below[i]; out[i] = d[i] < c ? c + (d[i] - c) * a : c; } break;
+  }
+  if (mask) for (let i = 0; i < out.length; i++) { const m = mask[i]; if (!(m >= 1)) out[i] = m > 0 ? below[i] + (out[i] - below[i]) * m : below[i]; }
+  return out;
+}
+
+/**
+ * A layer over what is below it, as strongly as the mask says (0..1): where the mask is 0 the
+ * ground stays as it is. This is how a shape is blended with Replace, Max or Min, where "no
+ * shape" is not the same as "height 0"; fading with the mask keeps the edge free of a step.
+ * Inputs: below, layer, mask.
+ */
+const blendIn: OpDef<BlendP> = {
+  id: 'blendin', label: 'Blend inside', inputs: ['below', 'layer', 'mask'], defaults: { mode: 'normal', opacity: 1 },
+  reach: () => 0,
+  cache: false,
+  run: ([below, d, m], _c, p) => blendOver(below, d, p, m),
 };
 
 /** Pulls what is below towards a fixed height, as strongly as the mask says. Inputs: below, mask (0..1). */
@@ -104,7 +120,7 @@ const one = <P>(id: string, label: string, defaults: P, reach: OpDef<P>['reach']
   ({ id, label, inputs: ['height'], defaults, reach, run: ([h], c, p, prog) => fn(h, c, p, prog) });
 
 export const OPS: Record<string, OpDef> = Object.fromEntries(([
-  blend, level, levelBy, mix, shape, slopemask, heightmask,
+  blend, blendIn, level, levelBy, mix, shape, slopemask, heightmask,
   // three box-blur passes of the rounded radius, each reading that far to both sides
   one<F.SmoothP>('smooth', 'Smooth', { radius: 4, keepDetail: 0 }, p => Math.max(1, Math.round(p.radius)) * 3, F.smooth),
   one<F.TerraceP>('terrace', 'Terraces', { steps: 10, sharpness: 0.6, offset: 0 }, () => 0, F.terrace),
@@ -186,7 +202,16 @@ export function stackGraph(layers: StackLayer[], cell = 1, range = 1): Graph {
         nodes[`v:${l.id}`] = { id: `v:${l.id}`, op: 'shape', params: { ...geo, cell, heights: 'level' }, in: [] };
         nodes[out] = { id: out, op: 'levelby', params: { level: l.shape.amount / range, opacity: l.opacity }, in: [below, src, `v:${l.id}`] };
       } else if (l.shape.mode === 'set') nodes[out] = { id: out, op: 'level', params: { level: l.shape.amount / range, opacity: l.opacity }, in: [below, src] };
-      else nodes[out] = { id: out, op: 'blend', params: { mode: l.blend, opacity: l.opacity, gain: l.shape.mode === 'fx' ? 0 : l.shape.amount / range }, in: [below, src] };
+      else {
+        const params = { mode: l.blend, opacity: l.opacity, gain: l.shape.mode === 'fx' ? 0 : l.shape.amount / range };
+        if (l.blend === 'add') nodes[out] = { id: out, op: 'blend', params, in: [below, src] };
+        else {
+          // Replace, Max, Min: only inside the shape, fading out across its falloff, or the 0 around it would count as a height
+          let area = src;
+          if (tall) { area = `a:${l.id}`; nodes[area] = { id: area, op: 'shape', params: { ...areaOf(geo), cell }, in: [] }; } // a line's height can be 0 where the line still is
+          nodes[out] = { id: out, op: 'blendin', params, in: [below, src, area] };
+        }
+      }
     }
     below = out;
   }

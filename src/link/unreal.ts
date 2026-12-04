@@ -15,9 +15,11 @@ import {
   type MapRow, type ReadRule, type UeLandscape, type UeLayer, type UeStatus, type UeVolume, type UeRect, type GridRect, type Piece, type UeWorld,
 } from './protocol';
 
-export type TextureKind = 'albedo' | 'satellite' | 'weightsRGB';
-export const TEXTURES: { id: TextureKind; label: string; sel: number; srgb: boolean; tip: string }[] = [
+export type TextureKind = 'albedo' | 'satellite' | 'weightsRGB' | 'index';
+/** `exact`: the values are indices, so Unreal must keep them as they are (no compression, no filtering). */
+export const TEXTURES: { id: TextureKind; label: string; sel: number; srgb: boolean; exact?: boolean; tip: string }[] = [
   { id: 'weightsRGB', label: 'Weights RGB', sel: 2, srgb: false, tip: 'R/G/B = the three weights in one linear texture, for a material that blends with a splat map' },
+  { id: 'index', label: 'Index map', sel: 9, srgb: false, exact: true, tip: 'The topmost colour layer per texel as layer index / 4 (0, 0.25, 0.5, 0.75, 1), linear, uncompressed and unfiltered. In a material: round(sample × 4) is the layer' },
   { id: 'albedo', label: 'Albedo', sel: 1, srgb: true, tip: 'Baked colour (sRGB), for a virtual texture or a far-distance material' },
   { id: 'satellite', label: 'Satellite', sel: 20, srgb: true, tip: 'Lit with the app\'s sun and shadows (sRGB), for a map or minimap' },
 ];
@@ -659,7 +661,7 @@ export class UnrealLink {
           for (let i = 0; i < t.w * t.h; i++) { rgba[i * 4] = w[0][i]; rgba[i * 4 + 1] = w[1][i]; rgba[i * 4 + 2] = w[2][i]; rgba[i * 4 + 3] = 255; }
         } else rgba = await this.render(tx.sel, null);
         const blob = await this.upload(rgba);
-        await this.json('POST', '/hp/texture', { path: texturePath(link.label, tx.label), width: t.w, height: t.h, blob, srgb: tx.srgb }, 300);
+        await this.json('POST', '/hp/texture', { path: texturePath(link.label, tx.label), width: t.w, height: t.h, blob, srgb: tx.srgb, exact: !!tx.exact }, 300);
         sent.push(tx.label);
       }
       this.sentVersion = version;

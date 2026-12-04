@@ -116,6 +116,26 @@ describe('shapes', () => {
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (f[y * W + x] > 0) expect(x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1).toBe(true);
   });
 
+  it('blends with Replace, Max and Min inside the shape only', () => {
+    for (const blend of ['normal', 'max', 'min'] as const) for (const amount of [80, -20]) {
+      const t = terrain(), base = t.addLayer({ name: 'base', blend: 'normal' });
+      for (let i = 0; i < base.data.length; i++) base.data[i] = 0.3 + 0.2 * Math.sin(i / 37);
+      const s = shape({ kind: 'ellipse', x: 500, y: 400, rx: 60, ry: 60, falloff: 80, mode: 'add', amount });
+      t.addLayer({ name: 'hill', kind: 'shape', blend, shape: s });
+      t.composite();
+      const f = shapeField(geoOf(s), { w: W, h: H, cell: t.cell, range: 100 }), d = amount / 100;
+      let step = 0;
+      for (let i = 0; i < f.length; i++) {
+        const b = base.data[i], full = blend === 'normal' ? d * f[i] : blend === 'max' ? Math.max(b, d * f[i]) : Math.min(b, d * f[i]);
+        if (f[i] === 0) expect(t.comp[i]).toBe(b);              // outside the outer circle: untouched
+        else if (f[i] === 1) expect(t.comp[i]).toBeCloseTo(full, 6); // on the flat top: the blend as it always was
+        if (i % W) step = Math.max(step, Math.abs((t.comp[i] - t.comp[i - 1]) - (b - base.data[i - 1])));
+      }
+      expect(step).toBeLessThan(0.1); // no cliff at the edge
+      expect(at(t, 500, 400)).toBeCloseTo(blend === 'normal' ? d : blend === 'max' ? Math.max(at({ comp: base.data, cell: t.cell, w: W } as Terrain, 500, 400), d) : Math.min(at({ comp: base.data, cell: t.cell, w: W } as Terrain, 500, 400), d), 6);
+    }
+  });
+
   it('applies a process inside the shape only', () => {
     const t = terrain(), base = t.addLayer({ name: 'base', blend: 'normal' });
     for (let i = 0; i < base.data.length; i++) base.data[i] = (i % W) / W; // a slope

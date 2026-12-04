@@ -10,7 +10,7 @@ Builds are not code-signed yet: on Windows choose **More info → Run anyway** a
 
 ## New in 0.5.1
 - **A ridge that changes along its length:** click a point of a ridge (or any line shape) and the layer's properties show that point's own **Height** and **Width**, as a share of the line's. The line eases from one point to the next, so a ridge can swell, pinch and run out to nothing. The selected point also gets a handle on the dashed outline to drag its width. The line's own Height and Width still scale all of it. No plugin change.
-- **A side panel that folds:** click **Layers** or **Surface** to fold that card down to its title, and the other one gets the height. Each workspace remembers its own. Inside the cards, **Shape**, **Biome and surface**, **Surfaces** and every surface section fold too and stay the way you left them. In the Surface workspace the surface list and the looks now scroll with the rest.
+- **A side panel that folds:** click **Layers** or **Surface** to fold that card down to its title, and the other one gets the height. Each workspace remembers its own. Inside the cards, **Shape**, **Biome and surface**, **Surfaces** and every surface section fold too and stay the way you left them. In the Surface workspace the surface list and the looks now scroll with the rest, and the card you select in gets the room: selecting a layer folds the Surface card, selecting a surface folds the layers (**Settings → Side panel** turns that off).
 
 ## New in 0.5.0
 **Update the Unreal plugin too** (protocol 5). With the 0.4 plugin the app still pulls and sends a single landscape; tiles need the new one. The new plugin code has not been compiled in an engine yet: please report build errors as an issue.

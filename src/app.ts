@@ -111,6 +111,16 @@ export class App {
   /** Which cards and sections of the side panel are open, where that differs from how they start. */
   folds = load<Record<string, boolean>>('folds', {});
   isOpen(key: string, def = true) { return this.folds[key] ?? def; }
+  /**
+   * The card just worked in gets the room: in the Surface workspace, where the two cards compete
+   * for height, selecting a layer folds the Surface card and selecting a surface folds the layers.
+   * Only on a click in the card itself, so nothing moves before the click. Can be turned off in the settings.
+   */
+  focusCard(card: 'layers' | 'inspector') {
+    if (this.ws !== 'surface' || !load('autoFold', true)) return;
+    this.setOpen(`surface:${card}`, true);
+    this.setOpen(`surface:${card === 'layers' ? 'inspector' : 'layers'}`, false);
+  }
   setOpen(key: string, open: boolean) { if (this.folds[key] === open) return; this.folds[key] = open; store('folds', this.folds); }
   busy = false;
   /** Bumped on every document or surface change; the Unreal live link re-sends when it moves. */

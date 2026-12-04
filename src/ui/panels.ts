@@ -134,6 +134,7 @@ export function bindLayers(list: HTMLElement, app: App) {
     if (act === 'vis') { app.setLayerProps(l, { visible: !l.visible }, l.visible ? 'Hide layer' : 'Show layer'); return; }
     if (act === 'lock') { l.locked = !l.locked; app.refreshPanels(); app.scheduleSave(); return; }
     app.t.activeId = l.id;
+    app.focusCard('layers');
     app.refreshPanels();
     app.scheduleSave();
   });
@@ -572,7 +573,7 @@ export function bindInspector(el: HTMLElement, app: App) {
       const s = app.surfaces.find(x => x.id === srow.dataset.surf), act = (tg.closest('[data-act]') as HTMLElement | null)?.dataset.act;
       if (s && act === 'vis') app.setSurfaceProps(s, { visible: !s.visible }, s.visible ? 'Hide surface' : 'Show surface');
       else if (s && act === 'del') app.deleteSurface(s);
-      else app.selectSurface(srow.dataset.surf!);
+      else { app.focusCard('inspector'); app.selectSurface(srow.dataset.surf!); }
       return;
     }
     const cover = (tg.closest('[data-cover]') as HTMLElement | null)?.dataset.cover as SurfaceLayer['cover'] | undefined;

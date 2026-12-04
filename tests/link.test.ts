@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { heightsToUnreal, heightsFromUnreal, normaliseWeights, fitMap, defaultMap, sources, indexMask, mapProblem, mapOverlaps, composeRead, DEFAULT_RULE, texturePath, rowsPerRequest, ueToMetres, query, CHUNK } from '../src/link/protocol';
+import { heightsToUnreal, heightsFromUnreal, normaliseWeights, fitMap, defaultMap, sources, indexMask, mapProblem, mapOverlaps, composeRead, DEFAULT_RULE, texturePath, rowsPerRequest, ueToMetres, query, CHUNK, srgbToLinear8 } from '../src/link/protocol';
 
 describe('unreal link', () => {
   it('maps 16-bit landscape heights to metres like Unreal does', () => {
@@ -70,6 +70,15 @@ describe('unreal link', () => {
       expect(s.filter(x => x.group === 'Colour layers').map(x => x.index)).toEqual([0, 1, 2, 3, 4]);
     }
     expect(sources('sediment').find(x => x.id === 'm2')!.label).toBe('Flow');
+    // the final colour, one channel per layer
+    expect(sources('sediment').filter(x => x.group === 'Final colour').map(x => [x.id, x.label, x.sel, x.ch])).toEqual([['c0', 'Red', 1, 0], ['c1', 'Green', 1, 1], ['c2', 'Blue', 1, 2]]);
+    expect(sources('desert').filter(x => x.group === 'Lit colour').map(x => x.sel)).toEqual([20, 20, 20]);
+    expect(mapOverlaps([{ src: 'c0', layer: 'a' }, { src: 'c1', layer: 'b' }, { src: 'c2', layer: 'c' }], 'sediment')).toBe(true); // a colour does not add up to 1
+    expect(Array.from(srgbToLinear8(new Uint8Array([0, 128, 188, 255])))).toEqual([0, 55, 128, 255]);
+    // layers named like colour channels start out mapped to the final colour
+    const rgbLayers = ['RGBMask_R', 'RGBMask_G', 'RGBMask_B', 'Other'].map(name => ({ name, hasInfo: true }));
+    expect(fitMap(defaultMap(), rgbLayers, true)).toEqual([{ src: 'c0', layer: 'RGBMask_R' }, { src: 'c1', layer: 'RGBMask_G' }, { src: 'c2', layer: 'RGBMask_B' }]);
+    expect(fitMap(defaultMap(), rgbLayers, false).map(r => r.src)).toEqual(['w0', 'w1', 'w2']); // only when guessing
     // biomes of the terrain are offered too, and checked like any other source
     const biomes = [{ id: 'L1', name: 'Dunes' }];
     expect(sources('desert', biomes).filter(x => x.group === 'Biomes').map(x => [x.id, x.label])).toEqual([['b:L1', 'Dunes']]);

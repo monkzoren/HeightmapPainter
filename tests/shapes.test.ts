@@ -230,6 +230,15 @@ describe('curved lines', () => {
     expect(tall[i(500, 400)]).toBeCloseTo(1);
     expect(tall[i(300, 400)]).toBeGreaterThan(0.5);
     expect(tall[i(300, 400)]).toBeLessThan(1);
+    // a ridge that drops from point to point drops all the way, without a step at the point in between
+    const down = withPointScales(base, { w: [1, 1, 1], h: [1, 0.6, 0.2], l: [0, 0, 0] }), dn = shapeField(down, c, true);
+    for (let x = 105; x <= 900; x += 5) expect(dn[i(x, 400)]).toBeLessThan(dn[i(x - 5, 400)]);
+    expect(dn[i(500, 400)]).toBeCloseTo(0.6);
+    expect(dn[i(495, 400)] - dn[i(505, 400)]).toBeGreaterThan(0.005);
+    // a point higher than both its neighbours is a crest: nothing in between is higher
+    const crest = shapeField(setPointScale(base, 'h', 1, 2), c, true);
+    for (let x = 100; x <= 900; x += 5) expect(crest[i(x, 400)]).toBeLessThanOrEqual(2 + 1e-6);
+    expect(crest[i(500, 400)]).toBeCloseTo(2);
     // tiles and point by point agree
     const f = shapeField(wide, c);
     for (const [x, y] of [[500, 470], [300, 430], [700, 455], [95, 400], [905, 410]]) {

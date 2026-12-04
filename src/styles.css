@@ -751,44 +751,128 @@ details.ue-help summary { font-weight: 500; padding: 4px 0; }
 .layer-props { overflow-y: auto; min-height: 0; flex: 0 1 auto; }
 .node-editor {
   /* placed from the top, so resizing from the bottom-right corner grows it under the pointer */
-  position: fixed; left: 96px; top: max(70px, calc(100vh - 390px)); z-index: 28; width: min(900px, calc(100vw - 440px)); height: min(330px, calc(100vh - 160px)); display: none; flex-direction: column;
-  resize: both; min-width: 420px; min-height: 180px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px);
+  position: fixed; left: 96px; top: max(70px, calc(100vh - 620px)); z-index: 28; width: min(1180px, calc(100vw - 200px)); height: min(560px, calc(100vh - 140px)); display: none; flex-direction: column;
+  resize: both; min-width: 480px; min-height: 240px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px);
   background: var(--panel); border: 1px solid var(--line-2); border-radius: 14px; box-shadow: var(--shadow); outline: 0; overflow: hidden;
 }
 .node-editor.show { display: flex; }
+.node-editor.max { left: 8px !important; top: 8px !important; width: calc(100vw - 16px) !important; height: calc(100vh - 16px) !important; resize: none; }
 /* a grip that can be seen, over the browser's own resize corner */
 .node-editor::after { content: ''; position: absolute; right: 3px; bottom: 3px; width: 10px; height: 10px; pointer-events: none;
   border-right: 2px solid var(--text-3); border-bottom: 2px solid var(--text-3); border-radius: 0 0 4px 0; }
-.node-editor .ne-scroll { scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
-.node-editor header { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); cursor: move; touch-action: none; }
-.node-editor header h3 { margin: 0; font-size: 13px; display: flex; gap: 6px; align-items: center; white-space: nowrap; }
-.node-editor select { height: 26px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--panel-2); color: var(--text); padding: 0 6px; min-width: 0; }
-.ne-scroll { flex: 1; overflow: auto; background: var(--bg); background-image: radial-gradient(var(--line) 1px, transparent 1px); background-size: 20px 20px; }
-.ne-canvas { position: relative; }
-.ne-wires { position: absolute; inset: 0; pointer-events: none; }
-.ne-wires path { fill: none; stroke: var(--accent); stroke-width: 2; }
-.ne-wires path.idle { stroke: var(--text-3); stroke-dasharray: 4 4; }
-.ne-wires path.temp { stroke-dasharray: 5 4; }
-.ne-node { position: absolute; background: var(--panel); border: 1px solid var(--line-2); border-radius: 10px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18); font-size: 12px; padding-bottom: 6px; }
-.ne-node.sel { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
-.ne-node.idle { opacity: 0.6; }
+.node-editor.max::after { display: none; }
+.ne-bar { display: flex; align-items: center; gap: 4px; padding: 6px 8px 6px 12px; border-bottom: 1px solid var(--line); cursor: move; touch-action: none; flex: none; }
+.ne-bar h3 { margin: 0 8px 0 0; font-size: 13px; display: flex; gap: 6px; align-items: center; white-space: nowrap; overflow: hidden; min-width: 0; }
+.ne-bar h3 span { overflow: hidden; text-overflow: ellipsis; }
+.ne-bar .pill-btn { height: 26px; white-space: nowrap; flex: none; }
+.ne-bar .mini.on { background: var(--accent-soft); }
+.ne-div { width: 1px; height: 16px; background: var(--line-2); margin: 0 4px; flex: none; }
+.ne-zoom { min-width: 44px; height: 26px; border-radius: 7px; font-size: 11.5px; color: var(--text-2); font-variant-numeric: tabular-nums; flex: none; }
+.ne-zoom:hover { background: var(--hover); color: var(--text); }
+.node-editor select, .ne-insp input[type=number] { height: 24px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--panel-2); color: var(--text); padding: 0 6px; min-width: 0; outline: 0; }
+.ne-insp input[type=number]:focus, .node-editor select:focus { border-color: var(--accent); }
+
+.ne-main { flex: 1; display: flex; min-height: 0; }
+.ne-lib, .ne-insp { flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--panel); font-size: 12px; }
+.ne-lib { width: 168px; border-right: 1px solid var(--line); }
+.ne-insp { width: 236px; border-left: 1px solid var(--line); padding: 10px 12px 14px; overflow-y: auto; gap: 6px; scrollbar-width: thin; }
+.node-editor.no-lib .ne-lib, .node-editor.no-insp .ne-insp, .node-editor.no-map .ne-map { display: none; }
+.ne-search { display: flex; align-items: center; gap: 6px; margin: 8px; padding: 0 8px; height: 28px; border-radius: 8px; border: 1px solid var(--line-2); background: var(--panel-2); color: var(--text-3); flex: none; }
+.ne-search:focus-within { border-color: var(--accent); }
+.ne-search input { flex: 1; min-width: 0; border: 0; background: none; outline: 0; font-size: 12px; }
+.ne-lib-list { flex: 1; overflow-y: auto; padding: 0 6px 8px; scrollbar-width: thin; }
+.ne-lib-list p { margin: 8px 6px; }
+.ne-lib-item { display: block; width: 100%; height: 26px; padding: 0 8px; border-radius: 7px; text-align: left; color: var(--text); cursor: grab; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; touch-action: none; }
+.ne-lib-item:hover { background: var(--accent-soft); }
+.ne-ghost { position: fixed; z-index: 70; pointer-events: none; padding: 5px 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--accent); box-shadow: var(--shadow); font-size: 12px; font-weight: 600; }
+
+.ne-ihead { display: flex; align-items: center; gap: 8px; }
+.ne-ihead b { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ne-chip { font-size: 10.5px; padding: 2px 7px; border-radius: 999px; background: var(--hover); color: var(--text-2); }
+.ne-insp p { margin: 0; line-height: 1.4; }
+.ne-insp h4 { margin: 8px 0 0; font-size: 11px; color: var(--text-3); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+.ne-warn { color: var(--accent-hover); }
+.ne-irow { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; align-items: center; gap: 6px; min-height: 26px; color: var(--text-2); }
+.ne-irow select { grid-column: 2 / 4; }
+.ne-irow .mini { width: 22px; height: 22px; }
+.ne-link { text-align: left; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; }
+.ne-link:hover { color: var(--accent); }
+.ne-prow { display: grid; grid-template-columns: minmax(0, 1fr) 72px; align-items: center; gap: 4px 6px; color: var(--text-2); padding: 2px 0; }
+.ne-prow input[type=number] { text-align: right; font-variant-numeric: tabular-nums; }
+.ne-prow input[type=range] { grid-column: 1 / 3; width: 100%; margin: 4px 0 6px; }
+.ne-ibtns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.ne-ibtns .pill-btn { height: 26px; padding: 0 9px; }
+.ne-keys { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 8px; margin: 2px 0 0; color: var(--text-2); font-size: 11.5px; align-items: baseline; }
+.ne-keys dt { white-space: nowrap; }
+.ne-keys dd { margin: 0; }
+
+.ne-view { flex: 1; min-width: 0; position: relative; overflow: hidden; background-color: var(--bg); background-image: radial-gradient(var(--line-2) 1px, transparent 1px); touch-action: none; user-select: none; -webkit-user-select: none; }
+.ne-view.can-pan { cursor: grab; }
+.ne-view.panning, .ne-view.panning * { cursor: grabbing !important; }
+.ne-view.linking, .ne-view.linking .ne-node, .ne-view.linking .ne-head { cursor: crosshair; }
+.ne-world { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-origin: 0 0; }
+.ne-wires { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+.ne-wires path { fill: none; }
+.ne-wire .w { stroke: var(--accent); stroke-width: 2; pointer-events: none; }
+.ne-wire .hit { stroke: transparent; stroke-width: 14; pointer-events: stroke; cursor: pointer; }
+.ne-wire.idle .w { stroke: var(--text-3); stroke-dasharray: 4 4; }
+.ne-wire:hover .w { stroke-width: 3; }
+.ne-wire.sel .w { stroke: var(--text); stroke-width: 3; }
+.ne-wire.sel .hit { stroke: var(--accent-ring); stroke-width: 9; }
+.ne-wires path.temp { stroke: var(--accent); stroke-width: 2; stroke-dasharray: 5 4; }
+.ne-view.linking .ne-wire .hit { pointer-events: none; }
+.ne-marquee { position: absolute; display: none; border: 1px solid var(--accent); background: var(--accent-soft); border-radius: 3px; pointer-events: none; }
+.ne-map { position: absolute; right: 10px; bottom: 10px; width: 150px; height: 96px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line-2); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2); cursor: pointer; opacity: 0.92; }
+.ne-map rect { fill: var(--text-3); }
+.ne-map rect.res { fill: var(--accent); }
+.ne-map rect.sel { fill: var(--text); }
+.ne-map rect.vp { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+
+.ne-node { position: absolute; background: var(--panel); border: 1px solid var(--line-2); border-radius: 10px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18); font-size: 12px; padding-bottom: 6px; cursor: default; }
+.ne-node.sel { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-ring), 0 4px 14px rgba(0, 0, 0, 0.25); }
+.ne-node.idle > :not(.ne-head), .ne-node.idle .ne-head b { opacity: 0.55; }
 .ne-node.result .ne-head { background: var(--accent-soft); }
 .ne-head { height: 28px; display: flex; align-items: center; gap: 6px; padding: 0 12px 0 10px; border-radius: 10px 10px 0 0; cursor: move; position: relative; }
 .ne-head b { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.ne-res { font-size: 10.5px; color: var(--text-3); padding: 1px 6px; border-radius: 6px; }
-.ne-res:hover { background: var(--hover); color: var(--text); }
+.ne-res { font-size: 10.5px; color: var(--text-3); padding: 1px 6px; border-radius: 6px; white-space: nowrap; flex: none; }
+/* offered on the node under the pointer, over the end of its name */
+.ne-res:not(.on) { position: absolute; right: 12px; background: var(--panel-2); border: 1px solid var(--line-2); display: none; }
+.ne-node:hover .ne-res, .ne-res:focus-visible { display: block; }
+.ne-view.linking .ne-res:not(.on), .ne-view.panning .ne-res:not(.on) { display: none; }
+.ne-res:not(.on):hover { color: var(--text); border-color: var(--accent); }
 .ne-res.on { background: var(--accent); color: #fff; }
 .ne-in { height: 22px; display: flex; align-items: center; padding-left: 12px; color: var(--text-2); position: relative; }
 .ne-port { position: absolute; width: 12px; height: 12px; border-radius: 50%; background: var(--panel); border: 2px solid var(--accent); top: 50%; transform: translateY(-50%); cursor: crosshair; }
+/* a bigger target than the dot */
+.ne-port::after { content: ''; position: absolute; inset: -7px; border-radius: 50%; }
 .ne-port.in { left: -7px; }
-.ne-port.in.on { background: var(--accent); cursor: pointer; }
+.ne-port.in.on { background: var(--accent); }
 .ne-port.out { right: -7px; }
-.ne-port:hover { box-shadow: 0 0 0 3px var(--accent-soft); }
-.ne-row { display: grid; grid-template-columns: 62px 1fr 38px; align-items: center; gap: 4px; padding: 0 8px; height: 22px; color: var(--text-2); }
+.ne-port:hover, .ne-view.linking .ne-in:hover .ne-port { box-shadow: 0 0 0 4px var(--accent-soft); }
+.ne-row { display: grid; grid-template-columns: 74px 1fr 40px; align-items: center; gap: 4px; padding: 0 8px; height: 22px; color: var(--text-2); }
+.ne-row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ne-row select { grid-column: 2 / 4; height: 20px; }
 .ne-row input[type=range] { width: 100%; min-width: 0; }
-.ne-row output { text-align: right; font-variant-numeric: tabular-nums; color: var(--text); font-size: 11px; }
+.ne-row output { text-align: right; font-variant-numeric: tabular-nums; color: var(--text); font-size: 11px; white-space: nowrap; }
 .ne-node p { margin: 4px 10px; }
+.ne-thumb { display: block; height: 112px; max-width: calc(100% - 16px); margin: 6px auto 2px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); }
+.ne-preview { display: block; width: 100%; max-height: 212px; object-fit: contain; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); flex: none; }
+
+.ne-status { display: flex; align-items: center; gap: 12px; height: 24px; padding: 0 22px 0 12px; border-top: 1px solid var(--line); font-size: 11px; color: var(--text-3); flex: none; white-space: nowrap; overflow: hidden; }
+.ne-hint { overflow: hidden; text-overflow: ellipsis; }
+
+.ne-menu { z-index: 60; min-width: 190px; padding: 5px; font-size: 12.5px; }
+.ne-menu .menu-item { height: 28px; gap: 8px; padding: 0 8px; border-radius: 7px; }
+.ne-menu .menu-item.danger:not(:disabled) { color: var(--danger); }
+.ne-menu .menu-item small { display: inline; flex: none; }
+.ne-menu .menu-sep { margin: 4px; }
+.ne-noicon { width: 14px; flex: none; }
+.ne-palette { width: 240px; padding: 0 5px 5px; }
+.ne-palette .ne-search { margin: 6px 1px; }
+.ne-pal-list { max-height: 264px; overflow-y: auto; scrollbar-width: thin; }
+.ne-pal-list p { margin: 8px; }
+.ne-pal-list .menu-item.cur { background: var(--accent-soft); }
+.ne-pal-list .ne-noicon { display: none; }
 .shape-props { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
 .shape-props .seg { margin: 2px 0; }
 .shape-props .seg button { flex: 1; }

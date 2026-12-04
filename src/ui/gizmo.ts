@@ -4,9 +4,10 @@
 //
 // A line (ridge) can follow a curve: drag the line itself to bend it through a new point,
 // double-click a point to take it out again, or draw the whole path freehand (armDraw).
+// Any other shape can be given a drawn outline the same way: a closed curve through its points.
 
 import type { App } from '../app';
-import { SPAN_STEPS, moveShape, pathMid, pathNearest, shapePath, simplifyStroke, type ShapeGeo } from '../core/shapes';
+import { SPAN_STEPS, insidePath, moveShape, pathCentre, pathMid, pathNearest, shapePath, simplifyStroke, type ShapeGeo } from '../core/shapes';
 import { toast } from './dom';
 import { editShapeNode, selectedShapeNode } from './nodes';
 
@@ -15,6 +16,7 @@ type Handle = 'move' | 'rx' | 'ry' | 'falloff' | 'a' | 'b' | 'line' | `p${number
 const TIP: Record<string, string> = {
   move: 'Drag to move', rx: 'Drag to resize and turn', ry: 'Drag to resize', falloff: 'Drag to widen or narrow the falloff',
   a: 'Drag this end', b: 'Drag this end', line: 'Drag to bend the line here', p: 'Drag to bend the line; double-click to remove this point',
+  outline: 'Drag to add a point to the outline here', op: 'Drag to reshape the outline; double-click to remove this point',
 };
 
 /** Unit vectors of the shape's own axes, in metres space. */
@@ -26,7 +28,34 @@ function axes(s: ShapeGeo): [[number, number], [number, number]] {
   const a = (s.rot * Math.PI) / 180;
   return [[Math.cos(a), Math.sin(a)], [-Math.sin(a), Math.cos(a)]];
 }
-const centre = (s: ShapeGeo): [number, number] => (s.kind === 'line' ? [(s.x + s.x2) / 2, (s.y + s.y2) / 2] : [s.x, s.y]);
+const centre = (s: ShapeGeo): [number, number] => (s.kind === 'poly' ? pathCentre(shapePath(s)) : s.kind === 'line' ? [(s.x + s.x2) / 2, (s.y + s.y2) / 2] : [s.x, s.y]);
+
+/** A point on a drawn outline between two of its points, and the direction pointing out of the shape there. */
+function outlineSide(path: number[]): { x: number; y: number; nx: number; ny: number } {
+  const i = Math.min(path.length / 2 - 2, SPAN_STEPS / 2), x = path[2 * i], y = path[2 * i + 1];
+  const vx = path[2 * i + 2] - path[2 * i - 2], vy = path[2 * i + 3] - path[2 * i - 1], L = Math.hypot(vx, vy) || 1;
+  let nx = vy / L, ny = -vx / L;
+  const e = Math.max(1e-3, L * 0.01);
+  if (insidePath(path, x + nx * e, y + ny * e)) { nx = -nx; ny = -ny; }
+  return { x, y, nx, ny };
+}
+
+/** A drawn outline grown by `r` metres. */
+function grownOutline(path: number[], r: number): [number, number][] {
+  const n = path.length / 2 - 1, pts: [number, number][] = [];
+  if (n < 3) return pts;
+  // which way round it was drawn decides which side is out
+  let area = 0;
+  for (let i = 0; i < n; i++) area += path[2 * i] * path[2 * i + 3] - path[2 * i + 2] * path[2 * i + 1];
+  const sign = area > 0 ? 1 : -1;
+  for (let i = 0; i < n; i++) {
+    const a = (i + n - 1) % n, b = (i + 1) % n, vx = path[2 * b] - path[2 * a], vy = path[2 * b + 1] - path[2 * a + 1], L = Math.hypot(vx, vy) || 1;
+    const x = path[2 * i] + (vy / L) * r * sign, y = path[2 * i + 1] - (vx / L) * r * sign;
+    // in a hollow of the outline the grown one folds back over itself: keep only what lies on the real edge
+    if (r <= 0 || pathNearest(path, x, y).d >= r * 0.985) pts.push([x, y]);
+  }
+  return pts;
+}
 const bent = (s: ShapeGeo) => s.kind === 'line' && !!s.pts?.length;
 
 /** Outline of a bent line grown to `r` metres from its path: both sides and round ends. */
@@ -54,6 +83,7 @@ function curveOutline(path: number[], r: number): [number, number][] {
 function outline(s: ShapeGeo, grow: number): [number, number][] {
   const [ax, ay] = axes(s), pts: [number, number][] = [];
   const at = (cx: number, cy: number, u: number, v: number) => pts.push([cx + ax[0] * u + ay[0] * v, cy + ax[1] * u + ay[1] * v]);
+  if (s.kind === 'poly') return grownOutline(shapePath(s), grow);
   if (bent(s)) return curveOutline(shapePath(s), Math.abs(s.rx) + grow);
   if (s.kind === 'line') {
     const r = Math.abs(s.rx) + grow, N = 14;
@@ -78,6 +108,14 @@ function outline(s: ShapeGeo, grow: number): [number, number][] {
 
 /** Where each handle sits, in metres. */
 function handles(s: ShapeGeo): [Handle, number, number][] {
+  if (s.kind === 'poly') {
+    const path = shapePath(s), pts = s.pts ?? [], out: [Handle, number, number][] = [];
+    if (!path.length) return out;
+    for (let i = 0; i < pts.length; i += 2) out.push([`p${i / 2}`, pts[i], pts[i + 1]]);
+    const o = outlineSide(path), [mx, my] = pathCentre(path);
+    out.push(['falloff', o.x + o.nx * s.falloff, o.y + o.ny * s.falloff], ['move', mx, my]);
+    return out;
+  }
   const [ax, ay] = axes(s), [cx, cy] = centre(s), rx = Math.abs(s.rx), ry = Math.abs(s.ry);
   if (s.kind === 'line') {
     // the middle of the path, and across it there
@@ -96,15 +134,15 @@ function handles(s: ShapeGeo): [Handle, number, number][] {
 /** The shape after dragging a handle to (mx, my) metres. `s0` and (gx, gy) are the shape and pointer at the start. */
 function dragged(h: Handle, s0: ShapeGeo, gx: number, gy: number, mx: number, my: number, minSize: number): ShapeGeo {
   if (h === 'move') return moveShape(s0, mx - gx, my - gy);
-  const s = { ...s0 }, [ax, ay] = axes(s0), [cx, cy] = centre(s0), dx = mx - cx, dy = my - cy;
-  if (s.kind === 'line') {
-    // a line is sized by how far the pointer is from its path, wherever along it
-    const d = () => pathNearest(shapePath(s0), mx, my).d;
+  const s = { ...s0 }, [ax, ay] = s0.kind === 'poly' ? [[1, 0], [0, 1]] : axes(s0), [cx, cy] = s0.kind === 'poly' ? [s0.x, s0.y] : centre(s0), dx = mx - cx, dy = my - cy;
+  if (s.kind === 'line' || s.kind === 'poly') {
+    // a curve is sized by how far the pointer is from its path, wherever along it
+    const poly = s.kind === 'poly', d = () => pathNearest(shapePath(s0), mx, my).d;
     if (h === 'rx') { s.rx = Math.max(minSize, d()); return s; }
-    if (h === 'falloff') { s.falloff = Math.max(0, d() - Math.abs(s.rx)); return s; }
+    if (h === 'falloff') { s.falloff = poly ? (insidePath(shapePath(s0), mx, my) ? 0 : d()) : Math.max(0, d() - Math.abs(s.rx)); return s; }
     if (h === 'line') {
-      // a new bend point where the line was grabbed, between the two points it lay between
-      const at = Math.floor(pathNearest(shapePath(s0), gx, gy).seg / (s0.pts?.length ? SPAN_STEPS : 1));
+      // a new point where the curve was grabbed, between the two points it lay between
+      const at = poly ? Math.floor(pathNearest(shapePath(s0), gx, gy).seg / SPAN_STEPS) + 1 : Math.floor(pathNearest(shapePath(s0), gx, gy).seg / (s0.pts?.length ? SPAN_STEPS : 1));
       s.pts = [...(s0.pts ?? [])];
       s.pts.splice(at * 2, 0, mx, my);
       return s;
@@ -145,7 +183,6 @@ export function updateGizmo(app: App) {
   if (!svg) return;
   const t = app.t, s = target(app)?.geo;
   if (!t || !s) { if (svg.childElementCount) svg.replaceChildren(); drawn = ''; if (drawing) armDraw(app, false); return; }
-  if (drawing && s.kind !== 'line') armDraw(app, false);
   const box = svg.getBoundingClientRect();
   const scr = (mx: number, my: number): [number, number] | null => {
     const p = app.r.project(mx / t.cell, my / t.cell);
@@ -157,35 +194,36 @@ export function updateGizmo(app: App) {
     return 'M' + p.map(q => `${q![0].toFixed(1)} ${q![1].toFixed(1)}`).join('L') + (close ? 'Z' : '');
   };
   let html = `<path class="gz-fall" d="${path(outline(s, s.falloff))}"/><path class="gz-core" d="${path(outline(s, 0))}"/>`;
-  if (s.kind === 'line') {
-    // the line itself, and a wider unseen one over it to grab
+  if (s.kind === 'line' || s.kind === 'poly') {
+    // the curve itself, and a wider unseen one over it to grab
     const sp = shapePath(s), mid: [number, number][] = [];
     for (let i = 0; i < sp.length; i += 2) mid.push([sp[i], sp[i + 1]]);
     const d = path(mid, false);
-    html += `<path class="gz-core" d="${d}"/><path class="gz-grab" data-h="line" d="${d}"><title>${TIP.line}</title></path>`;
+    html += `${s.kind === 'line' ? `<path class="gz-core" d="${d}"/>` : ''}<path class="gz-grab" data-h="line" d="${d}"><title>${s.kind === 'line' ? TIP.line : TIP.outline}</title></path>`;
   }
   for (const [h, mx, my] of handles(s)) {
     const p = scr(mx, my), cls = h[0] === 'p' ? 'pt' : h;
-    if (p) html += `<circle class="gz-h gz-${cls}" data-h="${h}" cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${h === 'move' ? 7 : 5.5}"><title>${TIP[cls === 'pt' ? 'p' : h]}</title></circle>`;
+    if (p) html += `<circle class="gz-h gz-${cls}" data-h="${h}" cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${h === 'move' ? 7 : 5.5}"><title>${TIP[cls === 'pt' ? (s.kind === 'poly' ? 'op' : 'p') : h]}</title></circle>`;
   }
   // only when something moved: replacing the handles under the pointer would drop hover and clicks
   if (html !== drawn) { svg.innerHTML = html; drawn = html; }
 }
 let drawn = '';
 
-/** Whether the next drag on the terrain draws the path of the selected line. */
+/** Whether the next drag on the terrain draws the selected shape: the path of a line, the outline of any other. */
 let drawing = false;
 export const drawArmed = () => drawing;
-/** Arms (or disarms) drawing the selected line's path freehand: one drag on the terrain, then it is off again. */
+/** Arms (or disarms) drawing the selected shape freehand: one drag on the terrain, then it is off again. */
 export function armDraw(app: App, on = !drawing) {
-  if (on && target(app)?.geo.kind !== 'line') return;
+  const kind = target(app)?.geo.kind;
+  if (on && !kind) return;
   drawing = on;
   document.getElementById('gizmo')?.classList.toggle('drawing', on);
   document.querySelector('[data-act=drawpath]')?.classList.toggle('on', on);
-  if (on) toast('Drag across the terrain to draw the path. Esc cancels.');
+  if (on) toast(kind === 'line' ? 'Drag across the terrain to draw the path. Esc cancels.' : 'Drag a loop on the terrain to draw the outline. Esc cancels.');
 }
 
-/** One drag that draws the path of the line: the stroke becomes a few points the line curves through. */
+/** One drag that draws the shape: the stroke becomes a few points the line, or the closed outline, curves through. */
 function drawStroke(app: App, tg: Target, e: PointerEvent) {
   const t = app.t!, svg = document.getElementById('gizmo')!, raw: number[] = [];
   const add = (ev: PointerEvent) => {
@@ -198,10 +236,24 @@ function drawStroke(app: App, tg: Target, e: PointerEvent) {
   };
   add(e);
   const before = tg.geo;
+  let drew = false;
   const move = (ev: PointerEvent) => {
     if (!add(ev) || raw.length < 4) return;
-    const p = simplifyStroke(raw, Math.max(2 * t.cell, t.worldSize * 0.004)), n = p.length;
-    tg.edit({ ...before, x: p[0], y: p[1], x2: p[n - 2], y2: p[n - 1], pts: p.slice(2, n - 2) });
+    // how closely the curve follows the hand: finer for a small stroke, never finer than the terrain
+    let xa = Infinity, xb = -Infinity, ya = Infinity, yb = -Infinity;
+    for (let i = 0; i < raw.length; i += 2) { xa = Math.min(xa, raw[i]); xb = Math.max(xb, raw[i]); ya = Math.min(ya, raw[i + 1]); yb = Math.max(yb, raw[i + 1]); }
+    const tol = Math.max(2 * t.cell, Math.hypot(xb - xa, yb - ya) * 0.015);
+    const p = simplifyStroke(raw, tol), n = p.length;
+    if (before.kind === 'line') tg.edit({ ...before, x: p[0], y: p[1], x2: p[n - 2], y2: p[n - 1], pts: p.slice(2, n - 2) });
+    else {
+      // a loop: where the stroke comes back to its start, the two ends are one point
+      const pts = n > 6 && Math.hypot(p[n - 2] - p[0], p[n - 1] - p[1]) < tol * 4 ? p.slice(0, n - 2) : p;
+      if (pts.length < 6) return;
+      const next: ShapeGeo = { ...before, kind: 'poly', pts };
+      [next.x, next.y] = pathCentre(shapePath(next));
+      tg.edit(next);
+    }
+    drew = true;
     updateGizmo(app);
   };
   const up = () => {
@@ -209,7 +261,7 @@ function drawStroke(app: App, tg: Target, e: PointerEvent) {
     window.removeEventListener('pointerup', up);
     svg.classList.remove('dragging');
     armDraw(app, false);
-    if (raw.length >= 4) tg.commit('Draw path');
+    if (drew) tg.commit(before.kind === 'line' ? 'Draw path' : 'Draw outline');
   };
   svg.classList.add('dragging');
   window.addEventListener('pointermove', move);
@@ -252,7 +304,7 @@ export function bindGizmo(app: App) {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       svg.classList.remove('dragging');
-      if (moved) tg.commit(h === 'move' ? 'Move shape' : h === 'line' || h[0] === 'p' ? 'Bend line' : 'Resize shape');
+      if (moved) tg.commit(h === 'move' ? 'Move shape' : h === 'line' || h[0] === 'p' ? (before.kind === 'poly' ? 'Reshape outline' : 'Bend line') : 'Resize shape');
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
@@ -261,6 +313,7 @@ export function bindGizmo(app: App) {
   svg.addEventListener('dblclick', e => {
     const h = (e.target as SVGElement).dataset?.h, tg = target(app);
     if (!h || !/^p\d+$/.test(h) || !tg || tg.locked || !tg.geo.pts) return;
+    if (tg.geo.kind === 'poly' && tg.geo.pts.length <= 6) { toast('An outline needs at least three points'); return; }
     e.preventDefault();
     const pts = [...tg.geo.pts];
     pts.splice(Number(h.slice(1)) * 2, 2);

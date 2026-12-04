@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { Terrain } from '../src/core/terrain';
 import { Evaluator } from '../src/core/graph';
 import { OPS, stackGraph } from '../src/core/ops';
-import { MIN_BIOME_BLEND, SPAN_STEPS, biomeGeo, biomeShares, fadeAt, moveShape, newShape, pathNearest, shapeBounds, shapeField, shapePath, simplifyStroke, geoOf, type Shape } from '../src/core/shapes';
+import { MIN_BIOME_BLEND, SPAN_STEPS, insidePath, pathCentre, biomeGeo, biomeShares, fadeAt, moveShape, newShape, pathNearest, shapeBounds, shapeField, shapePath, simplifyStroke, geoOf, type Shape } from '../src/core/shapes';
 
 const W = 200, H = 160;
 const terrain = () => { const t = new Terrain(W, H); t.worldSize = 199 * 5; t.heightRange = 100; return t; }; // 5 m per texel
@@ -224,5 +224,60 @@ describe('curved lines', () => {
     for (let i = 0; i < raw.length; i += 2) far = Math.max(far, pathNearest(path, raw[i], raw[i + 1]).d);
     expect(far).toBeLessThan(15);
     expect(simplifyStroke(raw, 0.01, 8).length / 2).toBeLessThanOrEqual(8);
+  });
+});
+
+describe('drawn outlines', () => {
+  // an L: a hollow corner at (500, 400)
+  const L = [300, 200, 500, 200, 500, 400, 700, 400, 700, 600, 300, 600];
+  const poly = (p: Partial<Shape> = {}) => geoOf(shape({ kind: 'poly', pts: L, falloff: 40, ...p }));
+
+  it('is a closed curve through its points, full inside and fading outside', () => {
+    const s = poly(), p = shapePath(s);
+    expect(p.length).toBe((6 * SPAN_STEPS + 1) * 2);
+    expect(p.slice(-2)).toEqual(p.slice(0, 2));
+    for (let i = 0; i < L.length; i += 2) expect(pathNearest(p, L[i], L[i + 1]).d).toBeLessThan(1e-6);
+    expect(insidePath(p, 400, 400)).toBe(true);
+    expect(insidePath(p, 620, 280)).toBe(false); // in the hollow of the L
+    expect(fadeAt(s, 400, 400)).toBeLessThan(0);
+    expect(fadeAt(s, 100, 100)).toBeGreaterThan(1);
+    // half way through the falloff, 20 m out from the left side (which bulges between its points)
+    let left = Infinity;
+    for (let i = 0; i < p.length; i += 2) left = Math.min(left, p[i]);
+    expect(fadeAt(s, left - 20, 400)).toBeCloseTo(0.5, 1);
+    expect(fadeAt(s, left - 40, 400)).toBeCloseTo(1, 1);
+    const [cx, cy] = pathCentre(p);
+    expect(insidePath(p, cx, cy)).toBe(true);
+    // too few points: nothing, and no error
+    expect(shapePath(poly({ pts: [1, 2, 3, 4] }))).toEqual([]);
+    expect(shapeBounds(poly({ pts: [] }), 5, W, H)).toBeNull();
+    expect(shapeField(poly({ pts: undefined }), { w: W, h: H, cell: 5, range: 100 }).some(v => v > 0)).toBe(false);
+  });
+
+  it('gives the same field in tiles as point by point, in a window, and inside its bounds', () => {
+    const s = poly({ falloff: 25 }), c = { w: W, h: H, cell: 5, range: 100 }, f = shapeField(s, c);
+    let m = 0, full = 0;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const t = fadeAt(s, x * 5, y * 5), want = t >= 1 ? 0 : t <= 0 ? 1 : (1 - t) * (1 - t) * (3 - 2 * (1 - t));
+      m = Math.max(m, Math.abs(f[y * W + x] - want));
+      if (f[y * W + x] === 1) full++;
+    }
+    expect(m).toBeLessThan(1e-6);
+    expect(full).toBeGreaterThan(3000); // the inside is filled, also far from the outline
+    const rough = shapeField({ ...s, rough: 0.4 }, c);
+    const part = shapeField({ ...s, rough: 0.4 }, { ...c, w: 90, h: 70, ox: 50, oy: 30, fw: W, fh: H });
+    for (let y = 0; y < 70; y++) for (let x = 0; x < 90; x++) expect(part[y * 90 + x]).toBe(rough[(y + 30) * W + x + 50]);
+    const b = shapeBounds({ ...s, rough: 0.4 }, 5, W, H)!;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1) expect(rough[y * W + x]).toBe(0);
+  });
+
+  it('raises the terrain as a plateau with that outline', () => {
+    const t = terrain();
+    t.addLayer({ name: 'base', blend: 'normal' }).data.fill(0.1);
+    t.addLayer({ name: 'mesa', kind: 'shape', shape: shape({ kind: 'poly', pts: L, falloff: 30, amount: 40 }) });
+    t.composite();
+    expect(at(t, 400, 400)).toBeCloseTo(0.5);
+    expect(at(t, 620, 280)).toBeLessThan(0.3);
+    expect(at(t, 900, 100)).toBeCloseTo(0.1);
   });
 });

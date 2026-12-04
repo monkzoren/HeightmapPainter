@@ -1110,7 +1110,7 @@ export class App {
     const layer = t.active;
     if (!layer) return;
     if (layer.locked) { toast(`"${layer.name}" is locked`, 'err'); return; }
-    if (layer.shape) { toast(`"${layer.name}" is a shape: move it with its handles${layer.shape.kind === 'line' ? ', draw its path with Draw path' : ''}, or pick a sculpt layer to paint on`, 'err'); return; }
+    if (layer.shape) { toast(`"${layer.name}" is a shape: move it with its handles, or draw it with ${layer.shape.kind === 'line' ? 'Draw path' : 'Draw outline'}, or pick a sculpt layer to paint on`, 'err'); return; }
     if (layer.graph) { toast(`"${layer.name}" is a node graph: edit its nodes, or pick a sculpt layer to paint on`, 'err'); return; }
     if (!layer.visible) { toast(`"${layer.name}" is hidden – show it to sculpt`, 'err'); return; }
     if (tool === 'ramp') { this.rampStart = s; this.r.ramp = [s[0], s[1], s[0], s[1]]; this.r.draw(); return; }

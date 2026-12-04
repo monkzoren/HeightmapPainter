@@ -30,8 +30,10 @@ export function renderLayers(list: HTMLElement, app: App) {
   const a = t.active;
   const focused = props.contains(document.activeElement);
   if (!a) { props.innerHTML = ''; return; }
-  if (focused && props.dataset.id === a.id) return; // don't rebuild under the user's pointer
-  props.dataset.id = a.id;
+  // don't rebuild under the user's pointer, unless the layer became another kind of shape (its settings differ)
+  const key = a.id + (a.shape ? ':' + a.shape.kind : '');
+  if (focused && props.dataset.id === key) return;
+  props.dataset.id = key;
   const s = a.shape;
   props.innerHTML = `
     ${s?.mode === 'set' ? '' : `<div class="seg blend-seg" title="How this layer combines with the layers below">
@@ -49,10 +51,10 @@ const metres = (v: number) => `${Math.abs(v) >= 100 ? Math.round(v) : v.toFixed(
 const SHAPE_SLIDERS: { k: keyof Shape; label: string; tip: string; only?: (s: Shape) => boolean; /** Shown instead of the plain slider for the same setting when the layer is a biome. */ biome?: boolean; range: (s: Shape, t: Terrain) => [number, number, number]; fmt?: (v: number) => string }[] = [
   { k: 'amount', label: 'Height', tip: 'Raise by this much; negative lowers', only: s => s.mode === 'add', range: (_s, t) => [-t.heightRange, t.heightRange, 0.5] },
   { k: 'amount', label: 'Level', tip: 'The height the ground is pulled to', only: s => s.mode === 'set', range: (_s, t) => [0, t.heightRange, 0.5] },
-  { k: 'rx', label: 'Length', tip: 'Size along the shape', only: s => s.kind !== 'line', range: (_s, t) => [t.cell, t.worldSize / 2, t.cell / 2], fmt: v => metres(v * 2) },
-  { k: 'ry', label: 'Width', tip: 'Size across the shape', only: s => s.kind !== 'line', range: (_s, t) => [t.cell, t.worldSize / 2, t.cell / 2], fmt: v => metres(v * 2) },
+  { k: 'rx', label: 'Length', tip: 'Size along the shape', only: s => s.kind === 'ellipse' || s.kind === 'rect', range: (_s, t) => [t.cell, t.worldSize / 2, t.cell / 2], fmt: v => metres(v * 2) },
+  { k: 'ry', label: 'Width', tip: 'Size across the shape', only: s => s.kind === 'ellipse' || s.kind === 'rect', range: (_s, t) => [t.cell, t.worldSize / 2, t.cell / 2], fmt: v => metres(v * 2) },
   { k: 'rx', label: 'Width', tip: 'Width of the flat top of the ridge', only: s => s.kind === 'line', range: (_s, t) => [0, t.worldSize / 4, t.cell / 2], fmt: v => metres(v * 2) },
-  { k: 'rot', label: 'Turn', tip: 'Rotation', only: s => s.kind !== 'line', range: () => [-180, 180, 1], fmt: v => `${Math.round(v)}°` },
+  { k: 'rot', label: 'Turn', tip: 'Rotation', only: s => s.kind === 'ellipse' || s.kind === 'rect', range: () => [-180, 180, 1], fmt: v => `${Math.round(v)}°` },
   { k: 'falloff', label: 'Falloff', tip: 'How far the shape fades into the ground around it', range: (_s, t) => [0, t.worldSize / 2, t.cell / 2] },
   // a biome's falloff is where it blends into its neighbours: it has a minimum, so biomes never meet in a hard line
   { k: 'falloff', label: 'Blend', tip: 'Width of the band where this biome fades into the ground and into neighbouring biomes', biome: true, range: (_s, t) => [MIN_BIOME_BLEND * t.cell, t.worldSize / 2, t.cell / 2] },
@@ -88,9 +90,9 @@ function shapeProps(s: Shape, t: Terrain, a: Layer): string {
       ${PROFILES.map(p => `<button data-sprofile="${p.id}" class="${s.profile === p.id ? 'on' : ''}" title="${p.tip}">${p.label}</button>`).join('')}
     </div>
     ${biomeProps(a)}
-    <div class="row">${s.kind === 'line' ? `<button class="pill-btn${drawArmed() ? ' on' : ''}" data-act="drawpath" title="Draw the path of the line freehand: drag across the terrain and the line follows your stroke as a smooth curve">${icon('line', 13)} Draw path</button>` : ''}
+    <div class="row"><button class="pill-btn${drawArmed() ? ' on' : ''}" data-act="drawpath" title="${s.kind === 'line' ? 'Draw the path of the line freehand: drag across the terrain and the line follows your stroke as a smooth curve' : 'Draw the outline freehand: drag a loop on the terrain and the shape takes that outline, as a smooth curve you can still adjust'}">${icon('line', 13)} ${s.kind === 'line' ? 'Draw path' : 'Draw outline'}</button>
       <button class="pill-btn" data-act="rasterise" title="Turns the shape into stored heights you can sculpt on and merge. It can no longer be moved.">Rasterise</button></div>
-    <p class="muted small">${s.kind === 'line' ? 'Drag the line on the terrain to bend it, its points to move them; double-click a point to remove it.' : 'Drag the handles on the terrain to move and size it.'}</p>
+    <p class="muted small">${s.kind === 'line' ? 'Drag the line on the terrain to bend it, its points to move them; double-click a point to remove it.' : s.kind === 'poly' ? 'Drag the points on the terrain to reshape the outline, the outline itself to add a point; double-click a point to remove it.' : 'Drag the handles on the terrain to move and size it, or draw its outline.'}</p>
   </div>`;
 }
 

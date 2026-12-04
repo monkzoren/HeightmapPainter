@@ -1,7 +1,7 @@
 // Shapes: hills, plateaus, pits and ridges described by a few numbers instead of painted
 // heights. A shape layer stays editable for ever: move it, resize it, change its height.
 //
-// A shape is a footprint (ellipse, rectangle or line) with a falloff around it. Inside the
+// A shape is a footprint (ellipse, rectangle, line or a drawn outline) with a falloff around it. Inside the
 // footprint its strength is 1, beyond the falloff 0, and in between it follows a profile.
 // That strength either raises or lowers the terrain, or pulls it to a fixed height.
 
@@ -9,7 +9,7 @@ import type { Ctx } from './filters';
 import { fractal } from './noise';
 import type { Rect } from './terrain';
 
-export type Footprint = 'ellipse' | 'rect' | 'line';
+export type Footprint = 'ellipse' | 'rect' | 'line' | 'poly';
 export type Profile = 'smooth' | 'linear' | 'round' | 'sharp';
 
 /** Where a shape is and how it fades. Distances in metres from the terrain's top-left corner. */
@@ -19,7 +19,11 @@ export interface ShapeGeo {
   x: number; y: number;
   /** End of a line. */
   x2: number; y2: number;
-  /** Points a line bends through between its start and end: x, y, x, y, … Absent or empty = straight. */
+  /**
+   * Points as x, y, x, y, … For a line: the points it bends through between its start and end
+   * (absent or empty = straight). For a drawn outline ('poly'): the points its closed outline
+   * passes through, three or more; its x, y are then only where it was before it was drawn.
+   */
   pts?: number[];
   /** Half size along its own axes. A line uses rx as its half width. */
   rx: number; ry: number;
@@ -163,17 +167,21 @@ export const SPAN_STEPS = 16;
 /**
  * The path of a line as a row of points (x, y, x, y, …): its two ends if it is straight, else a
  * smooth curve through its start, its bend points and its end, SPAN_STEPS pieces between each two.
+ * For a drawn outline: the closed curve through its points, ending where it starts (nothing if it
+ * has fewer than three points).
  * The curve is a centripetal Catmull-Rom spline: it passes through every point and does not loop
  * or overshoot where points lie close together.
  */
 export function shapePath(s: ShapeGeo): number[] {
-  const P = [s.x, s.y, ...(s.pts ?? []), s.x2, s.y2], n = P.length / 2;
-  if (n < 3) return P;
-  const X = (i: number) => (i < 0 ? 2 * P[0] - P[2] : i >= n ? 2 * P[2 * n - 2] - P[2 * n - 4] : P[2 * i]);
-  const Y = (i: number) => (i < 0 ? 2 * P[1] - P[3] : i >= n ? 2 * P[2 * n - 1] - P[2 * n - 3] : P[2 * i + 1]);
+  const closed = s.kind === 'poly';
+  const P = closed ? s.pts ?? [] : [s.x, s.y, ...(s.pts ?? []), s.x2, s.y2], n = P.length / 2;
+  if (n < 3) return closed ? [] : P;
+  const w = (i: number) => ((i % n) + n) % n;
+  const X = (i: number) => (closed ? P[2 * w(i)] : i < 0 ? 2 * P[0] - P[2] : i >= n ? 2 * P[2 * n - 2] - P[2 * n - 4] : P[2 * i]);
+  const Y = (i: number) => (closed ? P[2 * w(i) + 1] : i < 0 ? 2 * P[1] - P[3] : i >= n ? 2 * P[2 * n - 1] - P[2 * n - 3] : P[2 * i + 1]);
   const knot = (i: number, j: number) => Math.max(1e-6, Math.sqrt(Math.hypot(X(j) - X(i), Y(j) - Y(i))));
   const out = [P[0], P[1]];
-  for (let i = 0; i < n - 1; i++) {
+  for (let i = 0; i < (closed ? n : n - 1); i++) {
     const t1 = knot(i - 1, i), t2 = t1 + knot(i, i + 1), t3 = t2 + knot(i + 1, i + 2);
     const x0 = X(i - 1), y0 = Y(i - 1), x1 = X(i), y1 = Y(i), x2 = X(i + 1), y2 = Y(i + 1), x3 = X(i + 2), y3 = Y(i + 2);
     for (let k = 1; k <= SPAN_STEPS; k++) {
@@ -205,6 +213,28 @@ export function pathNearest(path: ArrayLike<number>, px: number, py: number, onl
   return { d: Math.sqrt(best), seg };
 }
 
+/** Whether (px, py) lies inside a closed path (one that ends where it starts). */
+export function insidePath(path: ArrayLike<number>, px: number, py: number): boolean {
+  let in_ = false;
+  for (let i = 0; i + 3 < path.length; i += 2) {
+    const ay = path[i + 1], by = path[i + 3];
+    if ((ay <= py) !== (by <= py) && path[i] + ((py - ay) / (by - ay)) * (path[i + 2] - path[i]) < px) in_ = !in_;
+  }
+  return in_;
+}
+
+/** The middle of the area inside a closed path. */
+export function pathCentre(path: ArrayLike<number>): [number, number] {
+  let a = 0, cx = 0, cy = 0, sx = 0, sy = 0;
+  const n = path.length / 2 - 1;
+  for (let i = 0; i < n; i++) {
+    const k = path[2 * i] * path[2 * i + 3] - path[2 * i + 2] * path[2 * i + 1];
+    a += k; cx += (path[2 * i] + path[2 * i + 2]) * k; cy += (path[2 * i + 1] + path[2 * i + 3]) * k;
+    sx += path[2 * i]; sy += path[2 * i + 1];
+  }
+  return Math.abs(a) > 1e-9 ? [cx / (3 * a), cy / (3 * a)] : n > 0 ? [sx / n, sy / n] : [0, 0];
+}
+
 /** The point half way along a path, and the direction the path runs there (a unit vector). */
 export function pathMid(path: ArrayLike<number>): { x: number; y: number; tx: number; ty: number } {
   const n = path.length / 2 - 1;
@@ -225,10 +255,12 @@ export function pathMid(path: ArrayLike<number>): { x: number; y: number; tx: nu
 /** Texels the shape can change, on a field `w` × `h` texels of `cell` metres (inclusive), or null if it lies outside. */
 export function shapeBounds(s: ShapeGeo, cell: number, w: number, h: number): Rect | null {
   const fade = s.falloff * (1 + Math.max(0, s.rough));
-  const e = (s.kind === 'line' ? Math.abs(s.rx) : Math.hypot(s.rx, s.ry)) + fade;
+  const e = (s.kind === 'poly' ? 0 : s.kind === 'line' ? Math.abs(s.rx) : Math.hypot(s.rx, s.ry)) + fade;
   let xa = s.x, xb = s.x, ya = s.y, yb = s.y;
-  if (s.kind === 'line') {
+  if (s.kind === 'line' || s.kind === 'poly') {
     const p = shapePath(s);
+    if (!p.length) return null;
+    xa = xb = p[0]; ya = yb = p[1];
     for (let i = 0; i < p.length; i += 2) { xa = Math.min(xa, p[i]); xb = Math.max(xb, p[i]); ya = Math.min(ya, p[i + 1]); yb = Math.max(yb, p[i + 1]); }
   }
   const x0 = Math.max(0, Math.floor((xa - e) / cell)), x1 = Math.min(w - 1, Math.ceil((xb + e) / cell));
@@ -250,6 +282,10 @@ const PROFILE_FN: Record<Profile, (s: number) => number> = {
 export function fadeAt(s: ShapeGeo, px: number, py: number): number {
   const F = Math.max(1e-6, s.falloff);
   if (s.kind === 'line') return (pathNearest(shapePath(s), px, py).d - Math.abs(s.rx)) / F;
+  if (s.kind === 'poly') {
+    const p = shapePath(s), d = pathNearest(p, px, py).d;
+    return (insidePath(p, px, py) ? -d : d) / F;
+  }
   const a = (s.rot * Math.PI) / 180, c = Math.cos(a), sn = Math.sin(a);
   const dx = px - s.x, dy = py - s.y, u = dx * c + dy * sn, v = -dx * sn + dy * c;
   const rx = Math.max(1e-6, Math.abs(s.rx)), ry = Math.max(1e-6, Math.abs(s.ry));
@@ -284,10 +320,23 @@ export function shapeField(s: ShapeGeo, c: Ctx): Float32Array {
     if (rough > 0) t += (fractal(px / rs, py / rs, o) - 0.5) * 2 * rough;
     if (t < 1) out[y * c.w + x] = t <= 0 ? 1 : prof(1 - t);
   };
-  if (s.kind === 'line') {
-    // a line is many straight pieces when it bends: work in tiles, each looking only at the pieces that can reach it
-    const path = shapePath(s), segs = path.length / 2 - 1, near = new Int32Array(segs);
-    const F = Math.max(1e-6, s.falloff), r = Math.abs(s.rx), T = 16, reach = r + F * (1 + rough) + Math.SQRT1_2 * T * cell;
+  if (s.kind === 'line' || s.kind === 'poly') {
+    // a curve is many straight pieces: work in tiles, each looking only at the pieces that can reach it
+    const closed = s.kind === 'poly', path = shapePath(s), segs = path.length / 2 - 1;
+    if (segs < 1) return out;
+    const near = new Int32Array(segs);
+    const F = Math.max(1e-6, s.falloff), r = closed ? 0 : Math.abs(s.rx), T = 16, reach = r + F * (1 + rough) + Math.SQRT1_2 * T * cell;
+    // an outline: where it crosses each row of texels, so a texel knows whether it is inside by counting crossings to its left
+    const rows: number[][] = [];
+    if (closed) for (let y = y0; y <= y1; y++) {
+      const py = (y + oy) * cell, xs: number[] = [];
+      for (let i = 0; i < segs; i++) {
+        const ay = path[2 * i + 1], by = path[2 * i + 3];
+        if ((ay <= py) !== (by <= py)) xs.push(path[2 * i] + ((py - ay) / (by - ay)) * (path[2 * i + 2] - path[2 * i]));
+      }
+      rows.push(xs);
+    }
+    const inside = (y: number, px: number) => { const xs = rows[y - y0]; let k = 0; for (let i = 0; i < xs.length; i++) if (xs[i] < px) k++; return (k & 1) === 1; };
     for (let ty = y0; ty <= y1; ty += T) for (let tx = x0; tx <= x1; tx += T) {
       const mx = (tx + ox + T / 2) * cell, my = (ty + oy + T / 2) * cell;
       let n = 0;
@@ -296,11 +345,15 @@ export function shapeField(s: ShapeGeo, c: Ctx): Float32Array {
         const u = L2 > 0 ? Math.min(1, Math.max(0, ((mx - ax) * vx + (my - ay) * vy) / L2)) : 0;
         if (Math.hypot(mx - ax - vx * u, my - ay - vy * u) <= reach) near[n++] = i;
       }
-      if (!n) continue;
       const ye = Math.min(y1, ty + T - 1), xe = Math.min(x1, tx + T - 1);
+      if (!n) {
+        // far from the outline: deep inside it, or outside
+        if (closed) for (let y = ty; y <= ye; y++) for (let x = tx; x <= xe; x++) if (inside(y, (x + ox) * cell)) out[y * c.w + x] = 1;
+        continue;
+      }
       for (let y = ty; y <= ye; y++) for (let x = tx; x <= xe; x++) {
-        const px = (x + ox) * cell, py = (y + oy) * cell;
-        put(x, y, px, py, (pathNearest(path, px, py, near, n).d - r) / F);
+        const px = (x + ox) * cell, py = (y + oy) * cell, d = pathNearest(path, px, py, near, n).d;
+        put(x, y, px, py, (closed ? (inside(y, px) ? -d : d) : d - r) / F);
       }
     }
     return out;

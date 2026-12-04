@@ -8,7 +8,7 @@ import { TEXTURES, type TextureKind } from '../link/unreal';
 import { APP_EDIT_LAYER, mapOverlaps, readUses, sources, type ReadUse } from '../link/protocol';
 
 /** Shown before a source's name, so "Weight · Debris" and "Colour layer · Debris" read apart when the list is closed. */
-const KIND = { Weights: 'Weight', Masks: 'Mask', 'Colour layers': 'Colour layer', Biomes: 'Biome' } as const;
+const KIND = { Weights: 'Weight', Masks: 'Mask', 'Colour layers': 'Colour layer', Biomes: 'Biome', 'Final colour': 'Final colour', 'Lit colour': 'Lit colour' } as const;
 
 export function openUnreal(app: App) {
   const L = app.link;
@@ -77,7 +77,7 @@ export function openUnreal(app: App) {
           ${L.cfg.map.map((r, k) => `<select data-src="${k}" title="What the app sends">${srcOpts(r.src)}</select><span class="muted">→</span><select data-map="${k}" title="The paint layer it fills">${layerOpts(r.layer)}</select><button class="icon-btn" data-act="unmap" data-k="${k}" title="Remove this row">${icon('close', 14)}</button>`).join('')}
         </div>
         <button class="pill-btn" data-act="addmap">+ Add a layer</button>
-        ${mapOverlaps(L.cfg.map, app.S.model, app.biomeNames) ? `<p class="note">These sources overlap, so the layers add up to more than 1. That suits layers without weight blending; for weight-blended layers send only Weights, or only Colour layers.</p>` : ''}
+        ${mapOverlaps(L.cfg.map, app.S.model, app.biomeNames) ? `<p class="note">These sources overlap, so the layers add up to more than 1. That suits layers without weight blending; for weight-blended layers send only Weights, or only Colour layers. Final colour channels are meant for three layers without weight blending that a material puts back together as RGB.</p>` : ''}
         ${missingInfo ? `<p class="note">Layers marked "no layer info" need a layer info asset first: in Landscape mode → Paint, press + next to the layer.</p>` : ''}
         <label class="check"><input type="checkbox" id="ue-clear" ${L.cfg.clearOthers ? 'checked' : ''}> Set the other paint layers to 0 (so the weights add up)</label>
         <h4>Textures <span class="muted small">→ /Game/HeightmapPainter/</span></h4>

@@ -109,7 +109,7 @@ type Model = 'desert' | 'sediment';
  * Something the app can send as a paint layer. `sel` is the surface render it is read from and
  * `ch` the channel; an index source is the texels where the index map equals `index`.
  */
-export interface Source { id: string; label: string; group: 'Weights' | 'Masks' | 'Colour layers' | 'Biomes'; sel: number; ch: number; index?: number; tip: string }
+export interface Source { id: string; label: string; group: 'Weights' | 'Masks' | 'Colour layers' | 'Biomes' | 'Final colour' | 'Lit colour'; sel: number; ch: number; index?: number; tip: string }
 
 /** One row of the paint-layer mapping: an app source and the Unreal paint layer it fills ('' = not sent). */
 export interface MapRow { src: string; layer: string }
@@ -130,9 +130,25 @@ export function sources(model: Model, biomes: { id: string; name: string }[] = [
     ...w.map((label, k): Source => ({ id: `w${k}`, label, group: 'Weights', sel: 3 + k, ch: 0, tip: 'Blended weight; the three weights add up to 1' })),
     ...masks.map(([ch, label, tip]): Source => ({ id: `m${ch}`, label, group: 'Masks', sel: 6, ch, tip })),
     ...slots.map((label, k): Source => ({ id: `i${k}`, label, group: 'Colour layers', sel: 9, ch: 0, index: k, tip: 'Where this colour layer is on top (hard edge); the five add up to 1' })),
+    // the colour itself, one channel per paint layer, for a material that rebuilds it from three layers
+    ...COLOUR_CHANNELS.map((c, k): Source => ({ id: `c${k}`, label: c, group: 'Final colour', sel: 1, ch: k, tip: `${c} of the final colour (the Albedo view), as linear values a material can use as Base Color` })),
+    ...COLOUR_CHANNELS.map((c, k): Source => ({ id: `s${k}`, label: c, group: 'Lit colour', sel: 20, ch: k, tip: `${c} of the Satellite view: the final colour with the app's sun and shadows baked in` })),
     // a biome's own mask: where it is, faded across its falloff. Not rendered from the surface (sel -1).
     ...biomes.map((b): Source => ({ id: `b:${b.id}`, label: b.name, group: 'Biomes', sel: -1, ch: 0, tip: 'The area of this biome, fading across its falloff' })),
   ];
+}
+
+const COLOUR_CHANNELS = ['Red', 'Green', 'Blue'];
+/** The groups whose sources are colour channels (rendered as sRGB, sent as linear). */
+export const isColourGroup = (g: Source['group']) => g === 'Final colour' || g === 'Lit colour';
+
+/** 8-bit sRGB → 8-bit linear, the way Unreal reads a paint layer's weight as a value. */
+export function srgbToLinear8(src: Uint8Array): Uint8Array {
+  const lut = new Uint8Array(256);
+  for (let v = 0; v < 256; v++) { const c = v / 255; lut[v] = Math.round((c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)) * 255); }
+  const out = new Uint8Array(src.length);
+  for (let i = 0; i < out.length; i++) out[i] = lut[src[i]];
+  return out;
 }
 
 /** The mapping a new landscape starts with: the three weights, not yet assigned. */
@@ -166,7 +182,7 @@ export function mapProblem(map: MapRow[], layers: UeLayer[], model: Model, biome
 /** True if the rows being sent can add up to more than 1 (they mix groups, or repeat a source). */
 export function mapOverlaps(map: MapRow[], model: Model, biomes: { id: string; name: string }[] = []): boolean {
   const all = sources(model, biomes), sent = map.filter(r => r.layer).map(r => all.find(s => s.id === r.src)).filter(Boolean) as Source[];
-  return new Set(sent.map(s => s.group)).size > 1 || sent.some(s => s.group === 'Masks') || new Set(sent.map(s => s.id)).size < sent.length;
+  return new Set(sent.map(s => s.group)).size > 1 || sent.some(s => s.group === 'Masks' || isColourGroup(s.group)) || new Set(sent.map(s => s.id)).size < sent.length;
 }
 
 /** Name hints per weight, best first. */
@@ -184,6 +200,9 @@ export function fitMap(map: MapRow[], layers: UeLayer[], guess: boolean): MapRow
   const names = layers.filter(l => l.hasInfo).map(l => l.name);
   const out = map.map(r => ({ src: r.src, layer: names.includes(r.layer) ? r.layer : '' }));
   if (!guess) return out;
+  // layers named like the channels of a colour (Mask_R, Mask_G, Mask_B) are meant for the final colour
+  const rgb = names.map(n => (/R$/.test(n) ? [n, n.replace(/R$/, 'G'), n.replace(/R$/, 'B')] : null)).find(t => t && names.includes(t[1]) && names.includes(t[2]));
+  if (rgb && out.length === 3 && out.every((r, k) => r.src === `w${k}` && !r.layer)) return rgb.map((layer, k) => ({ src: `c${k}`, layer }));
   const used = new Set(out.map(r => r.layer).filter(Boolean));
   for (const r of out) {
     const k = /^w[012]$/.test(r.src) ? Number(r.src[1]) : -1;

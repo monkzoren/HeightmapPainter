@@ -181,6 +181,31 @@ vec3 desert(vec2 uv, out vec4 w, out float idx){
   return lin;
 }
 
+// ---------------------------------------------------------------- surfaces over the base
+// Each surface over the base is drawn in a pass of its own with its own look, and laid over the
+// result so far through its mask.
+uniform sampler2D uMk;     // the surface's mask: R area of its shapes, G painted in, B painted out
+uniform float uLayer;      // 1 while such a surface is drawn
+uniform vec4 uMkSet;       // whole terrain, opacity, break-up of the limits, show the mask
+uniform vec4 uMkH, uMkS;   // height (0..1) and slope (0..1 = 90 degrees) limits: from, to, half the fade, on
+float layerMask(vec2 uv){
+  vec4 M = texture(uMk, uv);
+  float m = max(max(M.r, M.g), uMkSet.x) * (1. - M.b);
+  if (uMkH.w + uMkS.w > .5) {
+    float n = (fbm(uv * vec2(uAspect, 1.) * uWorld / 120. + 61.) - .5) * 2. * uMkSet.z;
+    if (uMkH.w > .5) {
+      float h = Hs(uv * uTex - .5) + n * .04, e = uMkH.z + 1e-4;
+      m *= smoothstep(uMkH.x - e, uMkH.x + e, h) * (1. - smoothstep(uMkH.y - e, uMkH.y + e, h));
+    }
+    if (uMkS.w > .5) {
+      float sl = texture(uA, uv).g + n * .08, e = uMkS.z + 1e-4;
+      m *= smoothstep(uMkS.x - e, uMkS.x + e, sl) * (1. - smoothstep(uMkS.y - e, uMkS.y + e, sl));
+    }
+  }
+  return m * uMkSet.y;
+}
+const vec3 MASK_TINT = vec3(.16, .55, 1.);
+
 // sel: 1 albedo, 2 splat, 3/4/5 weights, 6 masks RGBA, 7 sim B raw, 8 sim C raw, 9 index/4, 10 wind view, 11 index colours
 vec4 surface(vec2 uv, int sel){
   vec2 np = uv * vec2(uAspect, 1.) * uJitScale;
@@ -312,9 +337,12 @@ vec3 satellite(vec2 s, vec3 alb){
 
 // surface() is called from one place only: each call site is inlined in full, and Direct3D's
 // compiler time grows with the shader's size.
-void main(){
-  vec2 s, uv;
+// The pixel's colour. Also gives its place on the terrain, the surface render it shows and
+// whether it is on the terrain at all.
+vec4 pixel(out vec2 uv, out int sel, out bool inside){
+  vec2 s;
   int mode;
+  inside = true; sel = 0;
   if (uExport > 0) {
     vec2 px = vec2(gl_FragCoord.x, gl_FragCoord.y + uRowOff);
     s = px - .5; uv = px / uTex;
@@ -322,24 +350,24 @@ void main(){
   } else {
     vec2 px = vec2(gl_FragCoord.x, uViewH - gl_FragCoord.y);
     vec2 t = (px - uOrigin) / uZoom;
+    s = t - .5; uv = t / uTex;
     if (t.x < 0. || t.y < 0. || t.x > uTex.x || t.y > uTex.y) {
       vec2 cb = floor(px / 12.);
-      o = vec4(uBg * (mod(cb.x + cb.y, 2.) < 1. ? 1. : .94), 1.);
-      return;
+      inside = false;
+      return vec4(uBg * (mod(cb.x + cb.y, 2.) < 1. ? 1. : .94), 1.);
     }
-    s = t - .5; uv = t / uTex;
     mode = uMode;
   }
   bool surf = mode < 0 || (mode >= 4 && uHasSurface > .5);
-  int sel = mode < 0 ? uExport : mode == 5 ? 2 : mode == 6 ? 10 : mode == 7 ? 11 : 1;
+  sel = mode < 0 ? uExport : mode == 5 ? 2 : mode == 6 ? 10 : mode == 7 ? 11 : 1;
   vec4 sc = vec4(0.);
   if (surf) sc = surface(uv, sel);
-  if (mode < 0) { o = sc; return; }
+  if (mode < 0) return sc;
   vec3 c;
   float h = Hs(s), shade;
   if (mode == 9) {
     c = satellite(s, surf ? pow(sc.rgb, vec3(2.2)) : vec3(.42, .33, .24));
-    if (uExport > 0) { o = vec4(c, 1.); return; }
+    if (uExport > 0) return vec4(c, 1.);
   } else if (surf && mode == 8) {
     float d = gl_FragCoord.x - uWipe;
     c = d < 0. ? sc.rgb : uHasRef > .5 ? texture(uRef, uv).rgb : terrainColor(1, s, h, shade);
@@ -349,7 +377,19 @@ void main(){
   } else {
     c = terrainColor(mode >= 4 ? 1 : mode, s, h, shade);
   }
-  o = vec4(overlays(c, s, h), 1.);
+  return vec4(overlays(c, s, h), 1.);
+}
+uniform sampler2D uPrev;   // exports: the surfaces below the one being drawn
+void main(){
+  vec2 uv; int sel; bool inside;
+  o = pixel(uv, sel, inside);
+  if (uLayer > .5) {
+    float m = inside ? layerMask(uv) : 0.;
+    if (sel == 9 || sel == 11) m = step(.5, m);   // an index has no in-between
+    // an export keeps all four channels as data, so it is mixed here; the screen is blended by alpha
+    if (uExport > 0) o = mix(texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0), o, m);
+    else { o.rgb = mix(o.rgb, MASK_TINT, uMkSet.w * .4); o.a = m; }
+  }
 }`;
 
 // Bakes the active surface look into a texture for the 3D view.
@@ -359,7 +399,16 @@ ${SURFACE}
 uniform vec2 uOut;
 uniform int uSel;
 out vec4 o;
-void main(){ o = surface(gl_FragCoord.xy / uOut, uSel); }`;
+void main(){
+  vec2 uv = gl_FragCoord.xy / uOut;
+  o = surface(uv, uSel);
+  if (uLayer > .5) {
+    float m = layerMask(uv);
+    if (uSel == 11) m = step(.5, m);
+    o.rgb = mix(o.rgb, MASK_TINT, uMkSet.w * .4);
+    o.a = m;
+  }
+}`;
 
 // ---------------------------------------------------------------- 3D
 export const VS_3D = `#version 300 es

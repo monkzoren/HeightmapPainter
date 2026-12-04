@@ -743,6 +743,10 @@ details.ue-help summary { font-weight: 500; padding: 4px 0; }
 .gizmo .gz-h:hover, .gizmo.dragging .gz-h { fill: var(--accent); stroke: #fff; }
 .gizmo .gz-move { cursor: move; }
 .gizmo .gz-falloff { fill: var(--panel); }
+.gizmo .gz-grab { stroke: transparent; stroke-width: 14; filter: none; pointer-events: stroke; cursor: copy; }
+.gizmo .gz-pt { cursor: grab; }
+.gizmo.drawing { pointer-events: all; cursor: crosshair; }
+.gizmo.drawing .gz-h, .gizmo.drawing .gz-grab { pointer-events: none; }
 .layers-card:has(.shape-props) { max-height: 72%; }
 .layer-props { overflow-y: auto; min-height: 0; flex: 0 1 auto; }
 .node-editor {
@@ -803,3 +807,13 @@ details.ue-help summary { font-weight: 500; padding: 4px 0; }
 .ue-tex { display: flex; gap: 16px; flex-wrap: wrap; }
 .ue-live { margin: 0; }
 .modal.ue h2 { display: flex; align-items: center; gap: 8px; }
+
+/* surfaces: the list in the Surface inspector */
+.surf-head { display: flex; align-items: center; justify-content: space-between; margin: 2px 2px 2px; }
+.surf-head h4 { margin: 0; font-size: 11.5px; font-weight: 600; color: var(--text-2); }
+.surf-list { margin: 0 0 8px; padding: 0; list-style: none; max-height: 190px; overflow-y: auto; flex: none; }
+.surf-list .layer { height: 32px; }
+.surf-list .lmeta { max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: 11px; }
+.srow input[type=text] { grid-column: span 2; height: 28px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--panel-2); padding: 0 8px; outline: 0; color: var(--text); font: inherit; min-width: 0; }
+.surf-list { min-height: 0; }
+.srow .seg button { white-space: nowrap; }

@@ -18,6 +18,10 @@ Builds are not code-signed yet: on Windows choose **More info → Run anyway** a
 - Projects linked with 0.4 keep their link.
 - If the plugin does not build because of `LevelCollectionModel.h` (the engine header it loads tiles through), set `bUseWorldBrowser = false` in `HeightmapPainterLink.Build.cs`: everything works the same, except that you load tiles in Unreal yourself.
 
+## New in 0.4.4
+- **Curved ridges:** a ridge (or any line shape) can follow a curve. Drag the line on the terrain to bend it through a new point, drag the points to reshape it, double-click a point to remove it. **Draw path** in the layer's properties lets you draw the whole path freehand in one stroke; it becomes a smooth curve through a few points you can still edit. Works in 2D and 3D, and for line shapes in node graphs.
+- **Drawn outlines:** plateaus, pits, hills and levelled areas can have any outline. Press **Draw outline** in the layer's properties and drag a loop on the terrain: the shape takes that outline as a smooth closed curve. Drag its points to reshape it, drag the outline to add a point, double-click a point to remove it. Falloff, profile, roughness, biomes and effects work as on any shape.
+
 ## New in 0.4.3
 - **Send the final colour to paint layers:** under **Send paint layers**, a row's source can now be **Final colour · Red / Green / Blue** (the Albedo view) or **Lit colour · Red / Green / Blue** (the Satellite view). Map the three to three paint layers and a material can put them back together as RGB. Values are sent linear, ready for Base Color. Layers named like `Mask_R`, `Mask_G`, `Mask_B` start out mapped this way. No plugin change.
 

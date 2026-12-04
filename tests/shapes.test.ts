@@ -235,6 +235,14 @@ describe('curved lines', () => {
     for (let x = 105; x <= 900; x += 5) expect(dn[i(x, 400)]).toBeLessThan(dn[i(x - 5, 400)]);
     expect(dn[i(500, 400)]).toBeCloseTo(0.6);
     expect(dn[i(495, 400)] - dn[i(505, 400)]).toBeGreaterThan(0.005);
+    // the width does the same: a line that narrows from point to point narrows all the way, and never beyond its points
+    const taper = withPointScales(base, { w: [2, 1.2, 0.4], h: [1, 1, 1], l: [0, 0, 0] }), tp = shapePath(taper), ts = pathScales(taper, tp)!;
+    for (let j = 1; j < ts.w.length; j++) expect(ts.w[j]).toBeLessThan(ts.w[j - 1]);
+    expect([ts.w[0], ts.w[SPAN_STEPS], ts.w[2 * SPAN_STEPS]].map(v => +v.toFixed(4))).toEqual([2, 1.2, 0.4]);
+    expect(ts.w[SPAN_STEPS - 1] - ts.w[SPAN_STEPS + 1]).toBeGreaterThan(0.02); // no flat step at the middle point
+    expect(fadeAt(taper, 500, 400 + 20 * 1.2)).toBeCloseTo(0, 1);
+    const tb = shapeBounds(taper, 5, W, H)!, tf = shapeField(taper, c);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (x < tb.x0 || x > tb.x1 || y < tb.y0 || y > tb.y1) expect(tf[y * W + x]).toBe(0);
     // a point higher than both its neighbours is a crest: nothing in between is higher
     const crest = shapeField(setPointScale(base, 'h', 1, 2), c, true);
     for (let x = 100; x <= 900; x += 5) expect(crest[i(x, 400)]).toBeLessThanOrEqual(2 + 1e-6);

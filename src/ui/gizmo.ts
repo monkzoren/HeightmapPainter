@@ -9,7 +9,7 @@
 // height, and a handle on the dashed outline beside the point drags its width.
 
 import type { App } from '../app';
-import { NO_SCALES, SPAN_STEPS, insidePath, linePoints, moveShape, pathCentre, pathMid, pathNearest, pathScales, pointScales, scaledFade, setPointScale, shapePath, simplifyStroke, withPointScales, type ShapeGeo } from '../core/shapes';
+import { NO_SCALES, SPAN_STEPS, shapeField, insidePath, linePoints, moveShape, pathCentre, pathMid, pathNearest, pathScales, pointScales, scaledFade, setPointScale, shapePath, simplifyStroke, withPointScales, type ShapeGeo } from '../core/shapes';
 import { toast } from './dom';
 import { editShapeNode, selectedShapeNode } from './nodes';
 
@@ -69,43 +69,96 @@ function widthNear(s: ShapeGeo, path: number[], x: number, y: number): number {
   return sc ? sc.w[pathNearest(path, x, y).seg] : 1;
 }
 
-/**
- * Outline of a line grown to `r0` metres from its path, times its width factors `w` along it: both
- * sides and round ends. Where the width changes, the outline is not straight across from the path
- * but leans towards the narrow side, the way the sides of a cone touch its circles.
- */
-function curveOutline(path: number[], r0: number, w?: ArrayLike<number>): [number, number][] {
-  const n = path.length / 2, pts: [number, number][] = [], N = 16, Q = w ? 6 : 1, m = (n - 1) * Q + 1;
-  // the path cut finer where the width changes, with its direction, half width and how fast that grows at every step
-  const X = new Float64Array(m), Y = new Float64Array(m), R = new Float64Array(m), TX = new Float64Array(m), TY = new Float64Array(m), D = new Float64Array(m);
-  for (let k = 0; k < m; k++) {
-    const i = Math.min(n - 2, Math.floor(k / Q)), u = k / Q - i;
-    X[k] = path[2 * i] + (path[2 * i + 2] - path[2 * i]) * u; Y[k] = path[2 * i + 1] + (path[2 * i + 3] - path[2 * i + 1]) * u;
-    R[k] = r0 * (w ? w[i] + (w[i + 1] - w[i]) * u : 1);
-  }
-  for (let k = 0; k < m; k++) {
-    const a = Math.max(0, k - 1), b = Math.min(m - 1, k + 1), vx = X[b] - X[a], vy = Y[b] - Y[a], L = Math.hypot(vx, vy) || 1;
-    TX[k] = vx / L; TY[k] = vy / L; D[k] = Math.max(-1, Math.min(1, (R[b] - R[a]) / L));
-  }
-  // on the inside of a bend, and beside a much wider part, the offset lies inside the line: keep only what is on the real outline
-  const add = (x: number, y: number, r: number) => { if (w ? scaledFade(path, { w }, 0, r0, x, y).t >= 0.985 : pathNearest(path, x, y).d >= r * 0.985) pts.push([x, y]); };
-  const side = (k: number, sign: number) => {
-    const d = D[k], c = Math.sqrt(1 - d * d), r = R[k];
-    if (c > 0.05) add(X[k] - TX[k] * r * d + TY[k] * r * c * sign, Y[k] - TY[k] * r * d - TX[k] * r * c * sign, r);
+const bent = (s: ShapeGeo) => s.kind === 'line' && !!s.pts?.length;
+
+/** Outline of a line that is as wide all along, grown to `r` metres from its path: both sides and round ends. */
+function curveOutline(path: number[], r: number): [number, number][] {
+  const n = path.length / 2, pts: [number, number][] = [], N = 10;
+  // direction of the path at point i, across its two neighbours
+  const dir = (i: number): [number, number] => {
+    const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), vx = path[2 * b] - path[2 * a], vy = path[2 * b + 1] - path[2 * a + 1], L = Math.hypot(vx, vy) || 1;
+    return [vx / L, vy / L];
   };
-  // a round end, from where one side leaves the circle to where the other meets it
-  const cap = (k: number, end: boolean) => {
-    const t = Math.atan2(TY[k], TX[k]), al = Math.acos(-D[k]), a0 = end ? t - al : t + al, span = end ? 2 * al : 2 * Math.PI - 2 * al;
-    for (let q = 0; q <= N; q++) {
-      const a = a0 + (span * q) / N, x = X[k] + Math.cos(a) * R[k], y = Y[k] + Math.sin(a) * R[k];
-      if (w) add(x, y, R[k]); else pts.push([x, y]);
-    }
+  // on the inside of a bend the offset folds back over itself: keep only what lies on the real outline
+  const add = (x: number, y: number) => { if (pathNearest(path, x, y).d >= r * 0.985) pts.push([x, y]); };
+  const cap = (i: number, sign: number) => {
+    const [tx, ty] = dir(i), a0 = Math.atan2(ty, tx) + (sign > 0 ? -Math.PI / 2 : Math.PI / 2);
+    for (let k = 0; k <= N; k++) { const a = a0 + (Math.PI * k) / N; pts.push([path[2 * i] + Math.cos(a) * r, path[2 * i + 1] + Math.sin(a) * r]); }
   };
-  for (let k = 1; k < m - 1; k++) side(k, 1);
-  cap(m - 1, true);
-  for (let k = m - 2; k > 0; k--) side(k, -1);
-  cap(0, false);
+  for (let i = 1; i < n - 1; i++) { const [tx, ty] = dir(i); add(path[2 * i] + ty * r, path[2 * i + 1] - tx * r); }
+  cap(n - 1, 1);
+  for (let i = n - 2; i > 0; i--) { const [tx, ty] = dir(i); add(path[2 * i] - ty * r, path[2 * i + 1] + tx * r); }
+  cap(0, -1);
   return pts;
+}
+
+/**
+ * Outline of a line whose width changes along it, grown to `r0` metres (times its width factors)
+ * from its path: one closed ring, or several where parts of it do not touch.
+ *
+ * The outline is read off the line's own strength field (core/shapes.ts), drawn coarsely, as the
+ * contour where that field crosses one height. So it is what the terrain gets, however much wider
+ * one point is than the next: where a wide part swallows a narrow one there is one outline around both.
+ */
+function scaledOutline(s: ShapeGeo, r0: number): [number, number][][] {
+  const path = shapePath(s), sc = pathScales(s, path);
+  if (!sc || r0 <= 0 || path.length < 4) return [];
+  // a cone of strength over the line that is 1 on its path and LEVEL where the outline runs
+  const LEVEL = 0.2, F = r0 / (1 - LEVEL), reach = F * Math.max(1, sc.maxW);
+  let xa = Infinity, xb = -Infinity, ya = Infinity, yb = -Infinity;
+  for (let i = 0; i < path.length; i += 2) { xa = Math.min(xa, path[i]); xb = Math.max(xb, path[i]); ya = Math.min(ya, path[i + 1]); yb = Math.max(yb, path[i + 1]); }
+  // fine enough for the narrowest part of the line to show, coarse enough to redraw while dragging
+  const N = 320, cell = Math.max(xb - xa + 2 * reach, yb - ya + 2 * reach) / N, pad = reach + 2 * cell;
+  const ox = xa - pad, oy = ya - pad, nx = Math.ceil((xb - xa + 2 * pad) / cell) + 1, ny = Math.ceil((yb - ya + 2 * pad) / cell) + 1;
+  const { ph: _h, pl: _l, ...plain } = s;
+  const f = shapeField({ ...moveShape(plain, -ox, -oy), rx: 0, falloff: F, profile: 'linear', rough: 0 }, { w: nx, h: ny, cell, range: 1 });
+  // marching squares: where the field crosses LEVEL on the edges of each square, joined across the square
+  const at = new Map<number, [number, number]>(), next = new Map<number, number[]>();
+  const cross = (i: number, j: number, down: boolean): number => {
+    const id = 2 * (j * nx + i) + (down ? 1 : 0);
+    if (!at.has(id)) {
+      const a = f[j * nx + i], b = down ? f[(j + 1) * nx + i] : f[j * nx + i + 1], u = (LEVEL - a) / (b - a);
+      at.set(id, [ox + (i + (down ? 0 : u)) * cell, oy + (j + (down ? u : 0)) * cell]);
+    }
+    return id;
+  };
+  const link = (a: number, b: number) => { (next.get(a) ?? next.set(a, []).get(a)!).push(b); (next.get(b) ?? next.set(b, []).get(b)!).push(a); };
+  for (let j = 0; j < ny - 1; j++) for (let i = 0; i < nx - 1; i++) {
+    const a = f[j * nx + i] > LEVEL, b = f[j * nx + i + 1] > LEVEL, c = f[(j + 1) * nx + i + 1] > LEVEL, d = f[(j + 1) * nx + i] > LEVEL;
+    if (a === b && b === c && c === d) continue;
+    const top = a !== b ? cross(i, j, false) : -1, right = b !== c ? cross(i + 1, j, true) : -1, bottom = c !== d ? cross(i, j + 1, false) : -1, left = d !== a ? cross(i, j, true) : -1;
+    const e = [top, right, bottom, left].filter(x => x >= 0);
+    if (e.length === 2) link(e[0], e[1]);
+    else if (a) { link(top, right); link(bottom, left); } else { link(top, left); link(right, bottom); }
+  }
+  const rings: [number, number][][] = [], seen = new Set<number>();
+  for (const start of next.keys()) {
+    if (seen.has(start)) continue;
+    const ring: [number, number][] = [];
+    let prev = -1, cur = start, last: [number, number] | null = null;
+    while (!seen.has(cur)) {
+      seen.add(cur);
+      // a point every cell and a half is plenty for a smooth line
+      const p = at.get(cur)!;
+      if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) > cell * 1.5) { ring.push(p); last = p; }
+      const n = next.get(cur)!, to = n[0] !== prev ? n[0] : n[1];
+      if (to === undefined) break;
+      prev = cur; cur = to;
+    }
+    if (ring.length > 3) rings.push(ring);
+  }
+  return rings;
+}
+
+/** The outlines of the selected shape at `grow` metres from its footprint: kept while the shape does not change, as the view redraws often. */
+const kept = new Map<number, { key: string; rings: [number, number][][] }>();
+function outlines(s: ShapeGeo, grow: number, slot: number): [number, number][][] {
+  if (!(s.kind === 'line' && s.pw)) return [outline(s, grow)];
+  const key = JSON.stringify([s.x, s.y, s.x2, s.y2, s.pts, s.pw, s.rx, grow]), have = kept.get(slot);
+  if (have?.key === key) return have.rings;
+  const rings = scaledOutline(s, Math.abs(s.rx) + grow);
+  kept.set(slot, { key, rings });
+  return rings;
 }
 
 /** Outline of the shape grown by `grow` metres, as points in metres. */
@@ -113,7 +166,13 @@ function outline(s: ShapeGeo, grow: number): [number, number][] {
   const [ax, ay] = axes(s), pts: [number, number][] = [];
   const at = (cx: number, cy: number, u: number, v: number) => pts.push([cx + ax[0] * u + ay[0] * v, cy + ax[1] * u + ay[1] * v]);
   if (s.kind === 'poly') return grownOutline(shapePath(s), grow);
-  if (s.kind === 'line') { const p = shapePath(s); return curveOutline(p, Math.abs(s.rx) + grow, pathScales(s, p)?.w); }
+  if (bent(s)) return curveOutline(shapePath(s), Math.abs(s.rx) + grow);
+  if (s.kind === 'line') {
+    const r = Math.abs(s.rx) + grow, N = 14;
+    for (let k = 0; k <= N; k++) { const a = -Math.PI / 2 + (Math.PI * k) / N; at(s.x2, s.y2, Math.cos(a) * r, Math.sin(a) * r); }
+    for (let k = 0; k <= N; k++) { const a = Math.PI / 2 + (Math.PI * k) / N; at(s.x, s.y, Math.cos(a) * r, Math.sin(a) * r); }
+    return pts;
+  }
   const rx = Math.abs(s.rx), ry = Math.abs(s.ry);
   if (s.kind === 'ellipse') {
     for (let k = 0; k < 56; k++) { const a = (2 * Math.PI * k) / 56; at(s.x, s.y, Math.cos(a) * (rx + grow), Math.sin(a) * (ry + grow)); }
@@ -263,7 +322,8 @@ export function updateGizmo(app: App) {
     if (!p.length || p.some(q => !q)) return '';
     return 'M' + p.map(q => `${q![0].toFixed(1)} ${q![1].toFixed(1)}`).join('L') + (close ? 'Z' : '');
   };
-  let html = `<path class="gz-fall" d="${path(outline(s, s.falloff))}"/><path class="gz-core" d="${path(outline(s, 0))}"/>`;
+  const ring = (grow: number, slot: number) => outlines(s, grow, slot).map(r => path(r)).join('');
+  let html = `<path class="gz-fall" d="${ring(s.falloff, 0)}"/><path class="gz-core" d="${ring(0, 1)}"/>`;
   if (s.kind === 'line' || s.kind === 'poly') {
     // the curve itself, and a wider unseen one over it to grab
     const sp = shapePath(s), mid: [number, number][] = [];

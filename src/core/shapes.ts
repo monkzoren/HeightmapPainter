@@ -236,30 +236,23 @@ function smoothThrough(xs: number[], ys: number[]): (x: number) => number {
 
 /**
  * The factors along the path of a line: one width and one height for every point of shapePath(s),
- * and one level offset, or null if the line is the same all along. The width eases from one of
- * the line's points to the next. The height and the level run through the points as one smooth
- * curve that never overshoots them: a ridge that only drops from point to point only drops in
- * between, without a step at each point. A straight line with only its two ends changes evenly.
+ * and one level offset, or null if the line is the same all along. Each runs through the line's
+ * points as one smooth curve that never overshoots them: a ridge that only narrows or drops from
+ * point to point only narrows or drops in between, without a step at each point. A straight line
+ * with only its two ends changes evenly.
  */
 export function pathScales(s: ShapeGeo, path: ArrayLike<number>): { w: Float32Array; h: Float32Array; l: Float32Array; maxW: number } | null {
   if (s.kind !== 'line' || (!s.pw && !s.ph && !s.pl)) return null;
   const sc = pointScales(s), n = sc.w.length, m = path.length / 2;
-  const w = new Float32Array(m), h = new Float32Array(m), l = new Float32Array(m), per = n > 2 ? SPAN_STEPS : 1;
-  for (let j = 0; j < m; j++) {
-    const i = Math.min(n - 2, Math.floor(j / per)), u = j / per - i, e = u * u * (3 - 2 * u);
-    w[j] = sc.w[i] + (sc.w[i + 1] - sc.w[i]) * e;
-  }
-  h.fill(1);
-  if (s.ph || s.pl) {
-    // heights and levels follow the distance along the path, so a slope is even where the points are unevenly spaced
-    const run = new Float64Array(m);
-    for (let j = 1; j < m; j++) run[j] = run[j - 1] + Math.hypot(path[2 * j] - path[2 * j - 2], path[2 * j + 1] - path[2 * j - 1]);
-    const xs = sc.l.map((_v, i) => run[Math.min(m - 1, i * per)]);
-    for (const [on, ys, out] of [[s.ph, sc.h, h], [s.pl, sc.l, l]] as const) {
-      if (!on) continue;
-      const at = smoothThrough(xs, ys);
-      for (let j = 0; j < m; j++) out[j] = at(run[j]);
-    }
+  const w = new Float32Array(m).fill(1), h = new Float32Array(m).fill(1), l = new Float32Array(m), per = n > 2 ? SPAN_STEPS : 1;
+  // they follow the distance along the path, so a taper or a slope is even where the points are unevenly spaced
+  const run = new Float64Array(m);
+  for (let j = 1; j < m; j++) run[j] = run[j - 1] + Math.hypot(path[2 * j] - path[2 * j - 2], path[2 * j + 1] - path[2 * j - 1]);
+  const xs = sc.l.map((_v, i) => run[Math.min(m - 1, i * per)]);
+  for (const [on, ys, out] of [[s.pw, sc.w, w], [s.ph, sc.h, h], [s.pl, sc.l, l]] as const) {
+    if (!on) continue;
+    const at = smoothThrough(xs, ys);
+    for (let j = 0; j < m; j++) out[j] = at(run[j]);
   }
   return { w, h, l, maxW: Math.max(...sc.w) };
 }

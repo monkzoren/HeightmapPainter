@@ -66,8 +66,50 @@ water, rock outcrop, distance into rock (metres), and the four paint channels.
 All of it comes from the one analysis (**Analyse** in the Surface workspace), which is the same
 for every type.
 
-## Where this stands
+## Making your own
 
-Types are data, but the app does not yet have an editor for them: the built-in ones are written
-in `src/core/surftype.ts` (see `ALPINE` for a type made of small nodes). The node editor for
-surface types and saving your own types with a project come next.
+Under the Surface type list are the buttons for it:
+
+- **Edit nodes…** opens the type in the node editor. A built-in type is not changed: you get a
+  copy of it in the project (**Edit a copy…**), and the copy opens.
+- **New type** starts one from a small graph: two colours mixed by slope, with one slider.
+- **More…**: duplicate the type, save it as a file, add one from a file, keep it in your library,
+  delete it from the project.
+
+The editor is the one node graph layers use: a library of nodes on the left, the canvas, and the
+selected node's settings on the right. Drag from a dot to connect; right-click for everything
+else. The dots are coloured by what flows through them: numbers, colours (amber) and whole
+surfaces (green). Every change is compiled and shown on the terrain at once, and is one undo step.
+
+- **Settings are nodes.** Add a **Slider** node and the Surface panel has a new slider: its
+  label, the section it is in, its range, step and starting value are the node's settings. A
+  **Colour** node is a swatch. The **Key** is what a look stores the value under: rename the label
+  freely, but change the key and looks saved before lose that value.
+- **Names.** With no node selected, the right panel has the type's name, what its three weights
+  and the extra mask are called, and its five index slots. Those names are what the export dialog
+  and Send to Unreal show.
+- **What is wrong.** If the graph cannot be used as it is (nothing wired to the output, a number
+  wired where a whole surface goes), the editor and the Surface panel say so, and the surface is
+  flat grey until it is fixed.
+- **The Surface output stays.** Every type has exactly one; it cannot be deleted or copied.
+
+### Where types are kept
+
+- **In the project.** The types you make or edit are saved in the project file, so a project
+  always carries the types its surfaces use.
+- **My library.** *More… → Keep it in my library* stores a type on this computer; every project
+  then lists it under **My library**, and picking it copies it into that project. Changing it in
+  one project does not change the others until you keep it again.
+- **As a file.** *More… → Save … as a file* writes a `.surface.json` you can hand to someone;
+  *Add a type from a file* reads one. A file is checked when it is read: it can only describe
+  nodes and their settings, never code.
+
+## Limits
+
+- Painting (silt, debris, flow, rock) acts on the two ready-made models. A type of your own
+  reads the paint through **Terrain data → Paint 1 to 4** if it wants it.
+- **Calibrate** and **Match** fit the colours of the ready-made models only.
+- The editor shows the result on the terrain, not a preview inside each node.
+- The types are written in `src/core/surftype.ts`: `SOPS` is the list of nodes, and a new node
+  is one entry there (its inputs and the shader code it gives) plus its settings in
+  `src/ui/surfnodes.ts`.

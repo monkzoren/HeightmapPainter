@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { DEFAULT_SURFACE, LOOKS, lookOf, normaliseLook, type SurfaceSettings } from '../src/core/surface';
-import { SOPS, SURFACE_TYPES, colourValue, compileType, controlsOf, liveOrder, setColour, setSlider, setType, sliderValue, slotColours, typeOf, type SGraph, type SurfaceType } from '../src/core/surftype';
+import { SOPS, SURFACE_TYPES, colourValue, compileType, controlsOf, copyType, isBuiltIn, liveOrder, readTypeFile, sanitiseType, setColour, setSlider, setType, sliderValue, slotColours, starterType, type SGraph, type SurfaceType, typeFile, typeOf } from '../src/core/surftype';
 import { sources } from '../src/link/protocol';
 
 const type = (graph: SGraph): SurfaceType => ({ id: 't', name: 'T', tip: '', graph, weights: ['A', 'B', 'C'], masks: [], slots: ['0', '1', '2', '3', '4'] });
@@ -110,5 +110,70 @@ describe('surface types', () => {
     expect(c2.models).toEqual(['desert']);
     expect(c2.glsl).toMatch(/Surf o = n0;/);
     expect(controlsOf(type(g2)).sections.map(s => s.title)).toEqual(['Masks', 'Richness']);
+  });
+});
+
+describe('surface types of one\'s own', () => {
+  it('starts a new type from a graph that compiles and has settings', () => {
+    const t = starterType([]);
+    const c = compileType(t);
+    expect(c.problems).toEqual([]);
+    expect(c.models).toEqual([]);
+    expect(controlsOf(t).colours.map(x => x.key)).toEqual(['ground', 'rock']);
+    expect(controlsOf(t).sections[0].sliders[0].key).toBe('rockSlope');
+    expect(isBuiltIn(t.id)).toBe(false);
+  });
+
+  it('copies a type under an id and a name of its own', () => {
+    const alpine = SURFACE_TYPES.find(t => t.id === 'alpine')!;
+    const a = copyType(alpine, []), b = copyType(alpine, [a]);
+    expect(a.id).not.toBe(alpine.id);
+    expect(a.name).toBe('Alpine 2');
+    expect(b.name).toBe('Alpine 3');
+    expect(compileType(a).glsl).toBe(compileType(alpine).glsl);
+    a.graph.nodes[0].params.value = '#000000';
+    expect(alpine.graph.nodes[0].params.value).not.toBe('#000000');
+  });
+
+  it('goes to a file and back unchanged', () => {
+    const t = starterType([]);
+    expect(readTypeFile(typeFile(t))).toEqual(t);
+    expect(readTypeFile(JSON.stringify({ kind: 'surface-look', settings: {} }))).toBeNull();
+  });
+
+  it('cleans up what a file claims to be a type', () => {
+    expect(sanitiseType(null)).toBeNull();
+    expect(sanitiseType({ graph: { nodes: [{ id: 1, op: 'data' }] } })).toBeNull();
+    const t = sanitiseType({
+      name: 7, weights: ['A'], slots: 'x', masks: [[2, 'Wet', ''], [9, 'bad', '']],
+      graph: { out: 'gone', nodes: [
+        { id: 'a', op: 'data', params: { ch: 'slope', evil: { x: 1 }, n: Infinity }, in: ['zzz'], x: 'left' },
+        { id: 'o', op: 'output', in: ['a', 'a', 'o', 'nope'] },
+        { id: 'q', op: 'from-the-future', in: ['a'] },
+      ] },
+    })!;
+    expect(t.name).toBe('Surface type');
+    expect(t.weights).toEqual(['A', 'Weight 2', 'Weight 3']);
+    expect(t.slots).toEqual(['Slot 0', 'Slot 1', 'Slot 2', 'Slot 3', 'Slot 4']);
+    expect(t.masks).toEqual([[2, 'Wet', '']]);
+    expect(t.graph.out).toBe('o');
+    expect(t.graph.nodes[0]).toEqual({ id: 'a', op: 'data', params: { ch: 'slope' }, in: [], x: 0, y: 0 });
+    expect(t.graph.nodes[1].in).toEqual(['a', 'a', null, null, null, null]);
+    expect(t.graph.nodes[2].in).toEqual(['a']);
+    // a settings value can never reach the shader as code
+    const bad = sanitiseType({ graph: { out: 'o', nodes: [{ id: 's', op: 'slider', params: { key: 'x; discard; //', value: '1.); discard; (' } }, { id: 'n', op: 'noise', params: { scale: '1.) + evil(' }, in: [] }, { id: 'o', op: 'output', in: [null, 's', 'n'] }] } })!;
+    expect(compileType(bad).glsl).not.toMatch(/; discard|evil|__/);
+    expect(compileType(bad).glsl).toContain('uniform float uS_x_discard;');
+  });
+
+  it('says what is wrong with a graph', () => {
+    const t = starterType([]);
+    const out = t.graph.nodes.find(n => n.op === 'output')!, colour = t.graph.nodes.find(n => n.op === 'colour')!;
+    out.in[0] = colour.id; // a colour where a whole surface goes
+    expect(compileType(t).problems.join(' ')).toMatch(/Surface cannot use/);
+    out.in = out.in.map(() => null);
+    expect(compileType(t).problems).toContain('Nothing is wired to the Surface output yet');
+    t.graph.out = null;
+    expect(compileType(t).problems).toContain('The graph has no Surface output');
   });
 });

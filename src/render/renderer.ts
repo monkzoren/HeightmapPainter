@@ -74,6 +74,11 @@ export class Renderer {
     const type = typeOf(S, this.types), c = compileType(type);
     let v = this.variants.get(c.key);
     if (v === undefined) {
+      // a graph being edited leaves a program behind at every change: drop the ones nothing uses any more
+      if (this.variants.size > 24) {
+        const used = new Set([this.surface, ...this.passes.map(p => p.look)].map(x => compileType(typeOf(x, this.types)).key));
+        for (const [k, old] of this.variants) if (!used.has(k)) { if (old) { this.gl.deleteProgram(old.p2d.p); this.gl.deleteProgram(old.bake.p); } this.variants.delete(k); }
+      }
       try { v = { p2d: this.program(`2D ${type.id}`, VS_FULL, fs2D(c)), bake: this.program(`bake ${type.id}`, VS_FULL, fsBake(c)), c }; }
       catch (e: any) {
         if (type.id === 'sediment') throw e;
@@ -85,6 +90,8 @@ export class Renderer {
     }
     return v ?? this.variant({ type: 'sediment', model: 'sediment' } as SurfaceSettings);
   }
+  /** True if the shader a type's graph makes did not compile here. */
+  typeBroken(type: SurfaceType): boolean { return this.variants.get(compileType(type).key) === null; }
   private texH!: WebGLTexture;
   private tex: Record<'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'P' | 'Q' | 'O' | 'Ref' | 'Alb' | 'Light' | 'Zero', WebGLTexture> = {} as any;
   hasLight = false;

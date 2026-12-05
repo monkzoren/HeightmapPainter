@@ -89,7 +89,7 @@ export interface Uniform { name: string; kind: 'f' | 'c'; key: string }
 
 const num = (v: any, d = 0): string => { const n = Number.isFinite(Number(v)) ? Number(v) : d; return Number.isInteger(n) ? `${n}.` : String(n); };
 /** A setting's key as it can stand in a GLSL name. */
-export const keyName = (k: any) => String(k ?? '').replace(/[^A-Za-z0-9]/g, '_') || 'x';
+export const keyName = (k: any) => String(k ?? '').replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'x'; // never two underscores in a row: GLSL keeps those names for itself
 const two = (name: string, glsl: (a: string, b: string) => string, tip: string, defB: string): SOp => ({
   id: name.toLowerCase(), label: name, group: 'Maths', tip, inputs: [{ name: 'A', type: 'x', def: '0.' }, { name: 'B', type: 'x', def: defB }], out: 'x', defaults: {},
   emit: ([a, b]) => glsl(a, b),
@@ -265,6 +265,73 @@ export function typeOf(S: Pick<SurfaceSettings, 'type' | 'model'> | null | undef
   return more.find(t => t.id === id) ?? SURFACE_TYPES.find(t => t.id === id) ?? SURFACE_TYPES.find(t => t.id === (S?.model ?? 'sediment')) ?? SURFACE_TYPES[1];
 }
 
+// ---------------------------------------------------------------- types of one's own
+export const isBuiltIn = (id: string) => SURFACE_TYPES.some(t => t.id === id);
+let seq = 0;
+export const newTypeId = () => `u${Date.now().toString(36)}${(seq++).toString(36)}${Math.floor(Math.random() * 1296).toString(36)}`;
+/** A name no type in `taken` has: "Alpine", "Alpine 2", … */
+export function freeName(name: string, taken: SurfaceType[]): string {
+  const base = name.replace(/ \d+$/, '') || 'Surface type', names = new Set([...SURFACE_TYPES, ...taken].map(t => t.name));
+  if (!names.has(name) && name) return name;
+  let k = 2;
+  while (names.has(`${base} ${k}`)) k++;
+  return `${base} ${k}`;
+}
+
+/** A copy of a type to change: an id of its own, and a name none of `taken` has. */
+export function copyType(type: SurfaceType, taken: SurfaceType[], name = type.name): SurfaceType {
+  return { ...structuredClone(type), id: newTypeId(), name: freeName(name, taken) };
+}
+
+/** What a new type starts as: two colours mixed by slope, with a slider for where one gives way to the other. */
+export function starterType(taken: SurfaceType[]): SurfaceType {
+  const graph = build(n => {
+    const ground = n('colour', { key: 'ground', label: 'Ground', value: '#7d7256' }), rock = n('colour', { key: 'rock', label: 'Rock', value: '#6f6a66' });
+    const limit = n('slider', { key: 'rockSlope', label: 'Rock from', min: 5, max: 70, step: 0.5, value: 32, section: 'Ground', tip: 'The slope (degrees) above which the ground is rock' });
+    const isRock = n('range', {}, n('data', { ch: 'slope' }), n('scale', { mul: 1, add: -6 }, limit), n('scale', { mul: 1, add: 6 }, limit));
+    return n('output', {}, null, n('mix', {}, ground, rock, isRock), n('invert', {}, isRock), null, null, n('slots', {}, n('invert', {}, isRock)));
+  });
+  return { id: newTypeId(), name: freeName('Surface type', taken), tip: '', graph, weights: ['Ground', 'Weight 2', 'Rock'], masks: [], slots: ['Rock', 'Ground', 'Slot 2', 'Slot 3', 'Slot 4'] };
+}
+
+/**
+ * A surface type from a file or a project, checked: null if it is not one. Nodes this version
+ * does not know are kept (they feed nothing); everything a name or a number should be, is.
+ */
+export function sanitiseType(raw: any): SurfaceType | null {
+  const str = (v: any, d: string, max = 80) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : d);
+  const g = raw?.graph;
+  if (!raw || typeof raw !== 'object' || !g || !Array.isArray(g.nodes) || g.nodes.length > 2000) return null;
+  const nodes: SNode[] = [], ids = new Set<string>();
+  for (const n of g.nodes) {
+    if (!n || typeof n.id !== 'string' || typeof n.op !== 'string' || ids.has(n.id) || n.id.length > 64 || n.op.length > 64) return null;
+    ids.add(n.id);
+    const params: Record<string, any> = {};
+    if (n.params && typeof n.params === 'object' && !Array.isArray(n.params)) for (const [k, v] of Object.entries(n.params).slice(0, 64)) {
+      if (typeof v === 'number' ? Number.isFinite(v) : typeof v === 'string' && v.length <= 400) params[k.slice(0, 64)] = v;
+    }
+    const want = SOPS[n.op]?.inputs.length ?? (Array.isArray(n.in) ? Math.min(n.in.length, 16) : 0);
+    nodes.push({ id: n.id, op: n.op, params, in: Array.from({ length: want }, (_x, i) => (typeof n.in?.[i] === 'string' ? n.in[i] : null)), x: Number.isFinite(n.x) ? Math.round(n.x) : 0, y: Number.isFinite(n.y) ? Math.round(n.y) : 0 });
+  }
+  for (const n of nodes) n.in = n.in.map(i => (i && ids.has(i) && i !== n.id ? i : null));
+  const list = (v: any, len: number, d: (i: number) => string) => Array.from({ length: len }, (_x, i) => str(Array.isArray(v) ? v[i] : null, d(i), 40));
+  const masks: SurfaceType['masks'] = [];
+  if (Array.isArray(raw.masks)) for (const m of raw.masks.slice(0, 3)) if (Array.isArray(m) && [0, 1, 2].includes(m[0])) masks.push([m[0], str(m[1], `Mask ${m[0] + 1}`, 40), str(m[2], '', 200)]);
+  return {
+    id: str(raw.id, newTypeId(), 64), name: str(raw.name, 'Surface type'), tip: typeof raw.tip === 'string' ? raw.tip.slice(0, 300) : '',
+    graph: { nodes, out: typeof g.out === 'string' && ids.has(g.out) ? g.out : nodes.find(n => n.op === 'output')?.id ?? null },
+    weights: list(raw.weights, 3, i => `Weight ${i + 1}`) as [string, string, string], masks, slots: list(raw.slots, 5, i => `Slot ${i}`),
+    ...(raw.paint === 'desert' ? { paint: 'desert' as const } : {}),
+  };
+}
+
+/** A type as the text of a file to share, and back. */
+export const typeFile = (t: SurfaceType) => JSON.stringify({ app: 'heightmap-painter', kind: 'surface-type', version: 1, type: t }, null, 2);
+export function readTypeFile(text: string): SurfaceType | null {
+  const j = JSON.parse(text);
+  return j?.kind === 'surface-type' ? sanitiseType(j.type) : null;
+}
+
 /** Switches a look to a surface type; the colour model is kept in step for the two types that are one. */
 export function setType(look: Partial<SurfaceSettings>, id: string) {
   look.type = id;
@@ -406,6 +473,7 @@ export function compileType(type: SurfaceType): Compiled {
     const t: VT = op.out !== 'x' ? op.out : op.inputs.some((x, i) => x.type === 'x' && ins[i] && types.get(ins[i]!) !== 'f') ? 'c' : 'f';
     c.node = n;
     c.connected = ins.map((id, i) => !!id && as(id, op.inputs[i].type === 'x' ? t : (op.inputs[i].type as VT)) !== null);
+    n.in.forEach((id, i) => { if (id && op.inputs[i] && !c.connected[i]) problems.push(`${op.label}: ${op.inputs[i].name} cannot use what is wired to it${op.inputs[i].type === 's' ? ' (it takes a whole surface, from a model node)' : ''}`); });
     if (n.op === 'output') {
       if (n !== outNode) return;
       const [s, col, w1, w2, m3, idx] = op.inputs.map((x, i) => (c.connected[i] ? as(ins[i]!, x.type as VT)! : null));
@@ -429,6 +497,7 @@ export function compileType(type: SurfaceType): Compiled {
     lines.push(`  ${GL[t]} ${name} = ${op.emit(args, n.params, t, c)};`);
   });
   if (!body) body = '  Surf o = SURF0;\n  o.uv = uv;\n';
+  if (outNode?.op === 'output' && !outNode.in.some(Boolean)) problems.push('Nothing is wired to the Surface output yet');
   const samples = ['A', 'B', 'C', 'D', 'E', 'F'].filter(x => c.tex.has(x)).map(x => `  vec4 ${x} = texture(u${x}, uv);`);
   if (c.tex.has('P')) samples.push('  vec4 P = paintAt(uv);');
   const src = lines.join('\n');

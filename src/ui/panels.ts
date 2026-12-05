@@ -3,7 +3,7 @@ import { BLENDS, type Layer, type LayerKind, type Terrain } from '../core/terrai
 import { armDraw, drawArmed, pointAt, selectPoint, selectedPoint } from './gizmo';
 import { MIN_BIOME_BLEND, NO_SCALES, PROFILES, PT_HEIGHT, PT_WIDTH, SHAPE_FX, SHAPE_PRESETS, linePoints, newBiome, pointScales, setPointScale, withPointScales, type Biome, type Shape } from '../core/shapes';
 import { DEFAULT_SURFACE, LOOKS, LOOK_KEYS, SURFACE_SECTIONS, lookOf, matchColours, normaliseLook, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceLayer, type SurfaceSettings } from '../core/surface';
-import { SURFACE_TYPES, colourValue, compileType, controlsOf, setColour, setSlider, setType, sliderValue, typeOf } from '../core/surftype';
+import { SURFACE_TYPES, colourValue, compileType, controlsOf, setColour, setSlider, copyType, freeName, isBuiltIn, newTypeId, readTypeFile, setType, sliderValue, typeFile } from '../core/surftype';
 import { icon } from './icons';
 import { openResize, PROCESSES } from './dialogs';
 import { $, esc, popup, toast } from './dom';
@@ -429,7 +429,9 @@ export function renderInspector(el: HTMLElement, app: App) {
   const status = surfaceStatus(app);
   // The analysis (simulation, wind) is the same for every surface type. Everything else is the
   // type's own: its colours and slider sections are read off its node graph.
-  const type = typeOf(L), ctl = controlsOf(type), usesModel = compileType(type).models.length > 0;
+  const type = app.typeFor(L), ctl = controlsOf(type), mine = app.ownType(type), lib = app.typeLibrary, kept = lib.filter(x => !app.types.some(y => y.id === x.id));
+  const opt = (x: { id: string; name: string; tip: string }, v = x.id) => `<option value="${esc(v)}" title="${esc(x.tip)}" ${x.id === type.id ? 'selected' : ''}>${esc(x.name)}</option>`;
+  const usesModel = compileType(type).models.length > 0;
   const analysis = SURFACE_SECTIONS.filter(sec => sec.title === 'Simulation' || sec.title === 'Wind').map(sec => fold(app, `s:${sec.title}`, true, sec.title, `
       ${sec.title === 'Simulation' ? `<label class="srow"><span>Resolution</span><select data-k="res">${[512, 1024, 2048, 4096].map(r => `<option value="${r}" ${S.res === r ? 'selected' : ''}>${r} px${r === 4096 ? ' (slow)' : ''}</option>`).join('')}</select></label>` : ''}
       ${sec.sliders.filter(s => s.kind !== 'live' || usesModel).map(s => `<label class="srow" title="${esc(s.tip ?? s.label)}"><span>${s.label}</span><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${(s.kind === 'live' ? L : S)[s.key]}" data-k="${s.key}" data-kind="${s.kind}"><output>${(s.fmt ?? String)((s.kind === 'live' ? L : S)[s.key] as number)}</output></label>`).join('')}
@@ -448,7 +450,22 @@ export function renderInspector(el: HTMLElement, app: App) {
       ${sl ? surfaceProps(app, sl) : ''}
       ${fold(app, 's:colours', true, `Layer colours${app.surfaces.length ? ` <span class="muted small">· ${sl ? esc(sl.name) : 'Base'}</span>` : ''}`, `
         <div class="looks">${LOOKS.map(l => `<button class="chip" data-look="${l.id}" title="Apply the ${esc(l.label)} look">${esc(l.label)}</button>`).join('')}</div>
-        <label class="srow" title="${esc(type.tip)}"><span>Surface type</span><select data-stype>${SURFACE_TYPES.map(x => `<option value="${x.id}" title="${esc(x.tip)}" ${x.id === type.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
+        <label class="srow" title="${esc(type.tip)}"><span>Surface type</span><select data-stype>
+          ${app.types.length || kept.length ? `<optgroup label="Built in">${SURFACE_TYPES.map(x => opt(x)).join('')}</optgroup>` : SURFACE_TYPES.map(x => opt(x)).join('')}
+          ${app.types.length ? `<optgroup label="This project">${app.types.map(x => opt(x)).join('')}</optgroup>` : ''}
+          ${kept.length ? `<optgroup label="My library">${kept.map(x => opt(x, `lib:${x.id}`)).join('')}</optgroup>` : ''}</select></label>
+        <div class="row">
+          <button class="pill-btn" data-act="typeEdit" title="${mine ? 'Open this surface type in the node editor: what it reads from the terrain, how it colours it, and which settings it has' : 'Built-in types are not changed: this makes a copy of it in the project and opens the copy in the node editor'}">${icon('merge', 14)} ${mine ? 'Edit nodes…' : 'Edit a copy…'}</button>
+          <button class="pill-btn" data-act="typeNew" title="A new surface type, started from a small graph: two colours mixed by slope">${icon('plus', 13)} New type</button>
+          <select data-tact class="type-more" title="More to do with surface types" aria-label="More to do with surface types"><option value="">More…</option>
+            <option value="dup">Duplicate ${esc(type.name)}</option>
+            <option value="export">Save ${esc(type.name)} as a file…</option>
+            <option value="import">Add a type from a file…</option>
+            ${mine ? `<option value="keep">${lib.some(x => x.id === type.id) ? 'Update it in my library' : 'Keep it in my library'}</option>` : ''}
+            ${lib.some(x => x.id === type.id) ? '<option value="forget">Take it out of my library</option>' : ''}
+            ${mine ? '<option value="delete">Delete it from this project</option>' : ''}</select>
+        </div>
+        ${compileType(type).problems.map(p => `<p class="note warn">${esc(p)}</p>`).join('')}
         <div class="swatch-grid">${ctl.colours.filter(c => c.store !== 'tints').map(swatch).join('')}</div>
         ${ctl.colours.some(c => c.store === 'tints') ? `<div class="swatch-grid two">${ctl.colours.filter(c => c.store === 'tints').map(swatch).join('')}</div>` : ''}
         <div class="row">
@@ -526,6 +543,31 @@ function surfaceProps(app: App, s: SurfaceLayer): string {
 }
 const limText = (v: number, unit: string) => (unit === 'm' ? metres(v) : `${v.toFixed(1)}°`);
 
+/** What the More… menu next to the surface type does. */
+async function typeAction(app: App, what: string) {
+  const type = app.typeFor(app.look);
+  if (what === 'dup') app.addType(copyType(type, app.types), 'Duplicate surface type');
+  else if (what === 'keep') app.keepType(type);
+  else if (what === 'forget') { app.forgetType(type.id); toast(`${type.name} is no longer in your library`); }
+  else if (what === 'delete') { if (app.ownType(type)) { app.removeType(type); toast(`${type.name} deleted. Undo brings it back`); } }
+  else if (what === 'export') {
+    const where = await app.p.saveFile(`${type.name.replace(/[^A-Za-z0-9 _-]+/g, '_')}.surface.json`, [{ name: 'Surface type', extensions: ['json'] }], new Blob([typeFile(type)], { type: 'application/json' }));
+    if (where) toast(`Saved ${where}`);
+  } else if (what === 'import') {
+    const f = await app.p.openFile([{ name: 'Surface type', extensions: ['json'] }]);
+    if (!f) return;
+    try {
+      const t = readTypeFile(new TextDecoder().decode(f.bytes));
+      if (!t) { toast('That file is not a surface type', 'err'); return; }
+      // the same type again replaces nothing: it comes in beside what is there
+      if (isBuiltIn(t.id) || app.types.some(x => x.id === t.id)) t.id = newTypeId();
+      t.name = freeName(t.name, app.types);
+      app.addType(t, 'Add surface type');
+      toast(`Added ${t.name}`);
+    } catch (err: any) { toast(`Could not read the file: ${err.message}`, 'err'); }
+  }
+}
+
 export function bindInspector(el: HTMLElement, app: App) {
   el.addEventListener('change', e => {
     const inp = e.target as HTMLInputElement, t = app.t;
@@ -544,7 +586,14 @@ export function bindInspector(el: HTMLElement, app: App) {
       return;
     }
     if (k === 'res') { app.S.res = Number(inp.value); app.surfaceSettingChanged('sim'); app.refreshPanels(); return; }
+    if (inp.dataset.tact !== undefined) { const what = inp.value; inp.value = ''; void typeAction(app, what); return; }
     if (inp.dataset.stype !== undefined) {
+      // one from the library comes into the project, so the project carries what it uses
+      if (inp.value.startsWith('lib:')) {
+        const t = app.typeLibrary.find(x => x.id === inp.value.slice(4));
+        if (t) app.addType(t, 'Use a surface type from the library');
+        return;
+      }
       // another type: its settings start at the graph's own defaults
       setType(app.look, inp.value);
       app.surfaceSettingChanged('live');
@@ -584,7 +633,7 @@ export function bindInspector(el: HTMLElement, app: App) {
     const inp = e.target as HTMLInputElement;
     // a setting of the surface type's own graph (a Slider or Colour node)
     if (inp.dataset.pcolor !== undefined || inp.dataset.param !== undefined) {
-      const ctl = controlsOf(typeOf(app.look));
+      const ctl = controlsOf(app.typeFor(app.look));
       if (inp.dataset.pcolor !== undefined) {
         const c = ctl.colours.find(x => x.store === 'params' && x.key === inp.dataset.pcolor);
         if (c) setColour(app.look, c, inp.value);
@@ -681,7 +730,7 @@ export function bindInspector(el: HTMLElement, app: App) {
       case 'resetColours':
         app.look.colors = DEFAULT_COLORS.slice(); app.look.tints = DEFAULT_TINTS.slice();
         // the type's own colours go back to the ones its graph has
-        for (const c of controlsOf(typeOf(app.look)).colours) if (c.store === 'params') setColour(app.look, c, c.def);
+        for (const c of controlsOf(app.typeFor(app.look)).colours) if (c.store === 'params') setColour(app.look, c, c.def);
         app.surfaceSettingChanged('live'); app.refreshPanels();
         break;
       case 'resetLook': {
@@ -691,6 +740,8 @@ export function bindInspector(el: HTMLElement, app: App) {
         app.surfaceSettingChanged('sim'); app.requestWind(); app.refreshPanels();
         break;
       }
+      case 'typeEdit': app.editType(); break;
+      case 'typeNew': app.newType(); break;
       case 'saveLook': {
         const json = JSON.stringify({ app: 'heightmap-painter', kind: 'surface-look', version: 1, settings: { ...app.S, ...app.look } }, null, 2);
         const where = await app.p.saveFile(`${sl?.name ?? app.t?.title ?? 'surface'}_look.json`, [{ name: 'Surface look', extensions: ['json'] }], new Blob([json], { type: 'application/json' }));

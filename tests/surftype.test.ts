@@ -177,3 +177,20 @@ describe('surface types of one\'s own', () => {
     expect(compileType(t).problems).toContain('The graph has no Surface output');
   });
 });
+
+describe('built-in biomes', () => {
+  it('all compile cleanly, with ids, names and settings of their own', () => {
+    expect(new Set(SURFACE_TYPES.map(t => t.id)).size).toBe(SURFACE_TYPES.length);
+    expect(new Set(SURFACE_TYPES.map(t => t.name)).size).toBe(SURFACE_TYPES.length);
+    for (const t of SURFACE_TYPES) {
+      const c = compileType(t), ctl = controlsOf(t);
+      expect(c.problems, t.id).toEqual([]);
+      expect(t.slots.length, t.id).toBe(5);
+      expect(t.group, t.id).toBeTruthy();
+      const keys = [...ctl.colours.map(x => `c${x.store}${x.key}`), ...ctl.sections.flatMap(s => s.sliders.map(x => `s${x.key}`))];
+      expect(new Set(keys).size, t.id).toBe(keys.length);
+      if (!c.models.length) { expect(ctl.colours.length, t.id).toBeGreaterThanOrEqual(4); expect(c.glsl, t.id).not.toMatch(/__/); }
+    }
+    expect(SURFACE_TYPES.length).toBeGreaterThanOrEqual(19);
+  });
+});

@@ -14,6 +14,22 @@ Three types are built in:
 | **Sediment** | The original sediment & albedo painter, as one ready-made node. Look: Painter default. |
 | **Alpine** | Rock, scree, grass, meadows and snow, wired from small nodes. The example to copy from. |
 
+On top of those come the **biomes**: grounds of the Earth and of a few other worlds, all wired
+from small nodes by one recipe (`biome` in `src/core/surftype.ts`): a base colour, and layers over
+it that each have a colour and a mask made from the analysis. Every limit a mask uses is a slider.
+
+| Where | Types |
+| --- | --- |
+| Earth | Mountain forest, Rainforest, Monsoon forest, Savanna, Outback, Arid mountains, Steppe, Taiga, Fjords, Atlantic moor, Arctic tundra, Polar ice, Volcanic |
+| Moon | Moon: pale highlands, dark maria in the lowlands, bright crater walls and rims |
+| Mars | Mars: rust dust, bright drifts, dark sand where the wind strips, outcrops, polar frost |
+| Neptune | Triton. Neptune itself has no ground; this is its largest moon: nitrogen ice, cantaloupe terrain, dark wind streaks, frost |
+
+The Sahara, the Namib, Wadi Rum and the Rub' al Khali are looks of the **Desert** type. The Moon,
+Mars and Triton read only the shape of the ground and the wind, as no water ran there. A biome
+colours the ground it is given: it does not make fjords or craters. They are starting points:
+move their sliders, or **Edit a copy…** and rewire them.
+
 Pick one under **Surface → Layer colours → Surface type**. The base and every surface over it has
 a type of its own, so one terrain can mix them.
 

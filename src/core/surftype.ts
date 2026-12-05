@@ -36,6 +36,8 @@ export interface SurfaceType {
   slots: string[];
   /** Names the four paint channels (silt, debris, flow, rock) go by, where they differ from the Sediment model's. */
   paint?: 'desert';
+  /** Where a built-in type is listed: Earth, Moon, … */
+  group?: string;
 }
 
 // ---------------------------------------------------------------- what a graph can read
@@ -244,19 +246,279 @@ const ALPINE = build(n => {
   return n('output', {}, null, c, grass, snow, scree, n('slots', {}, grass, meadow, scree, snow));
 });
 
+// ---------------------------------------------------------------- biomes
+// The grounds of the Earth and of a few other worlds, each a stack of layers over a base colour:
+// forest over grass, rock over forest, snow over rock. A layer is a colour and a mask made from
+// the analysis; the masks' limits are sliders. All of them are built by `biome` below, so they
+// share their shape: copy one in the editor to see how it is wired.
+
+/** What a layer's mask can be made of. Every limit it takes becomes a slider in the layer's section. */
+interface Mk {
+  /** Steeper than a limit (degrees), the limit broken up by fine noise. */
+  steep(deg: number, label?: string): string;
+  /** Higher than a limit (share of the height range), broken up by broad noise. */
+  high(frac: number, label?: string, soft?: number): string;
+  /** Where the analysis has much of something (a channel of CHANNELS), times an amount slider. */
+  much(ch: string, label: string, from?: number, to?: number, amount?: number): string;
+  /** A channel as it is, made a mask between two values. */
+  where(ch: string, from: number, to: number): string;
+  /** Patches of noise about `scale` metres across, covering about `cover` of the ground. */
+  patches(scale: number, cover: number, label?: string): string;
+  and(...m: string[]): string; or(a: string, b: string): string; not(a: string): string;
+}
+interface BiomeLayer { key: string; label: string; colour: string; /** A second colour it is mottled with, and the size of the mottling in metres. */ alt?: [string, number]; mask: (m: Mk) => string }
+interface Biome {
+  id: string; name: string; tip: string; group: string;
+  base: { label: string; colour: string; alt?: [string, number] };
+  /** Bottom to top: a later layer covers an earlier one. */
+  layers: BiomeLayer[];
+  /** The layers that are the first two weights, and what the rest is called. */
+  weights: [string, string, string];
+  /** The layer that is the extra mask. */
+  extra?: string;
+  /** The layers that are index slots 1 to 4, bottom to top (the base is slot 0). */
+  slots: string[];
+  /** How strongly ridges are lightened and hollows darkened, and how much the whole is mottled. */
+  relief?: number; mottle?: number;
+}
+
+function biome(b: Biome): SurfaceType {
+  const graph = build(n => {
+    const mul = (x: string, y: string) => n('multiply', {}, x, y), add = (x: string, y: string) => n('add', {}, x, y), inv = (x: string) => n('invert', {}, x);
+    const sc = (x: string, m: number, a: number) => n('scale', { mul: m, add: a }, x);
+    // the colours first, in the order of the index slots, so the index view shows each slot in its own colour
+    const order = [...b.slots.map(k => b.layers.find(l => l.key === k)!), ...b.layers.filter(l => !b.slots.includes(l.key))];
+    const cols = new Map<string, string>([['base', n('colour', { key: 'base', label: b.base.label, value: b.base.colour })]]);
+    for (const l of order) cols.set(l.key, n('colour', { key: l.key, label: l.label, value: l.colour }));
+    const datas = new Map<string, string>(), noises = new Map<string, string>();
+    const data = (ch: string) => datas.get(ch) ?? (datas.set(ch, n('data', { ch })), datas.get(ch)!);
+    const noise = (scale: number, seed: number) => { const k = `${scale}/${seed}`; return noises.get(k) ?? (noises.set(k, n('noise', { scale, seed })), noises.get(k)!); };
+    const broad = () => noise(480, 1), fine = () => noise(60, 2);
+    const around = (v: string, limit: string, soft: number) => n('range', {}, v, sc(limit, 1, -soft), sc(limit, 1, soft));
+    let section = '', used = new Set<string>();
+    const slider = (id: string, label: string, min: number, max: number, value: number, tip: string, step = (max - min) / 200) => {
+      let key = `${section}_${id}`, k = 2;
+      while (used.has(key)) key = `${section}_${id}${k++}`;
+      used.add(key);
+      return n('slider', { key, label, min, max, step, value, section: b.layers.find(l => l.key === section)?.label ?? 'Tone', tip });
+    };
+    const mk: Mk = {
+      steep: (deg, label = 'Steeper than') => around(add(data('slope'), sc(fine(), 20, -10)), slider('slope', label, 1, 80, deg, 'A slope, in degrees', 0.5), 5),
+      high: (frac, label = 'Above', soft = 0.05) => around(add(data('height'), sc(broad(), 0.14, -0.07)), slider('height', label, 0, 1, frac, 'A height, as a share of the height range: 0 the lowest ground, 1 the highest'), soft),
+      much: (ch, label, from = 0.2, to = 0.6, amount = 1) => n('range', { from, to }, mul(data(ch), slider(ch, label, 0, 3, amount, `How readily it shows: it follows ${CHANNELS.find(c => c.id === ch)?.label.toLowerCase() ?? ch}`))),
+      where: (ch, from, to) => n('range', { from, to }, data(ch)),
+      patches: (scale, cover, label = 'Cover') => n('range', { from: 0.46, to: 0.58 }, add(noise(scale, 3 + noises.size), sc(slider('cover', label, 0, 1, cover, 'How much of the ground its patches take'), 0.7, -0.35))),
+      and: (...m) => m.reduce(mul), or: (x, y) => n('max', {}, x, y), not: inv,
+    };
+    // the masks, then the colour from the bottom up
+    const mottled = (key: string, alt?: [string, number]) => (alt ? n('mix', {}, cols.get(key)!, n('colour', { key: `${key}2`, label: `${key === 'base' ? b.base.label : b.layers.find(l => l.key === key)!.label}, varied`, value: alt[0] }), noise(alt[1], 7)) : cols.get(key)!);
+    let c = mottled('base', b.base.alt);
+    const masks = new Map<string, string>();
+    for (const l of b.layers) { section = l.key; const m = l.mask(mk); masks.set(l.key, m); c = n('mix', {}, c, mottled(l.key, l.alt), m); }
+    section = 'tone';
+    c = mul(c, sc(mul(data('ridge'), slider('relief', 'Relief', 0, 1, b.relief ?? 0.4, 'Ridges lighter, hollows darker')), 0.4, 1));
+    c = mul(c, n('mix', {}, n('value', { value: 1 }), sc(broad(), 1, 0.5), slider('mottle', 'Mottling', 0, 1, b.mottle ?? 0.25, 'Broad lighter and darker patches')));
+    // what shows of a layer: its mask, less every layer above it
+    const shown = (key: string) => { const i = b.layers.findIndex(l => l.key === key); return b.layers.slice(i + 1).reduce((m, l) => mul(m, inv(masks.get(l.key)!)), masks.get(key)!); };
+    return n('output', {}, null, c, shown(b.weights[0]), shown(b.weights[1]), b.extra ? shown(b.extra) : null, n('slots', {}, ...[0, 1, 2, 3].map(i => (b.slots[i] ? masks.get(b.slots[i])! : null))));
+  });
+  const name = (k: string) => b.layers.find(l => l.key === k)!.label;
+  return {
+    id: b.id, name: b.name, tip: b.tip, group: b.group, graph,
+    weights: [name(b.weights[0]), name(b.weights[1]), b.weights[2]], masks: b.extra ? [[2, name(b.extra), `${name(b.extra)}, where nothing covers it`]] : [],
+    slots: [b.base.label, ...[0, 1, 2, 3].map(i => (b.slots[i] ? name(b.slots[i]) : `Slot ${i + 1}`))],
+  };
+}
+
+const ROCK = (colour: string, deg: number, alt?: [string, number]): BiomeLayer => ({ key: 'rock', label: 'Rock', colour, alt, mask: m => m.steep(deg) });
+const SNOW = (frac: number, hold = 52, colour = '#eef2f6'): BiomeLayer => ({ key: 'snow', label: 'Snow', colour, mask: m => m.and(m.high(frac, 'Snow line'), m.not(m.steep(hold, 'Holds up to'))) });
+
+const BIOMES: SurfaceType[] = [
+  // ---- Earth
+  biome({
+    id: 'mountain', name: 'Mountain forest', group: 'Earth', tip: 'Temperate mountains: meadows, conifer forest up to a tree line, rock, scree and snow',
+    base: { label: 'Meadow', colour: '#6f7d45', alt: ['#86884c', 140] },
+    layers: [
+      { key: 'forest', label: 'Forest', colour: '#2f4a2c', alt: ['#3d5a30', 90], mask: m => m.and(m.not(m.high(0.5, 'Tree line')), m.not(m.steep(38, 'Grows up to')), m.patches(260, 0.75)) },
+      { key: 'scree', label: 'Scree', colour: '#8d857b', mask: m => m.much('erosion', 'Amount', 0.22, 0.6) },
+      ROCK('#6e6a66', 40, ['#5d5a58', 200]), SNOW(0.72),
+    ],
+    weights: ['forest', 'snow', 'Open ground'], extra: 'rock', slots: ['forest', 'scree', 'rock', 'snow'],
+  }),
+  biome({
+    id: 'rainforest', name: 'Rainforest', group: 'Earth', tip: 'Tropical rainforest: closed canopy, red earth where slopes slipped, muddy rivers',
+    base: { label: 'Canopy', colour: '#1f4d24', alt: ['#2f6a2c', 110] },
+    layers: [
+      { key: 'cloud', label: 'Cloud forest', colour: '#3c5f3a', alt: ['#55704a', 70], mask: m => m.high(0.7, 'Above', 0.08) },
+      { key: 'earth', label: 'Red earth', colour: '#8a4a2c', mask: m => m.and(m.much('erosion', 'Landslips', 0.35, 0.75), m.steep(24, 'On slopes over')) },
+      { key: 'river', label: 'River', colour: '#7a6642', mask: m => m.much('bed', 'Width', 0.25, 0.5) },
+      ROCK('#4e4a44', 62),
+    ],
+    weights: ['earth', 'river', 'Forest'], extra: 'rock', slots: ['cloud', 'earth', 'river', 'rock'], relief: 0.55, mottle: 0.35,
+  }),
+  biome({
+    id: 'monsoon', name: 'Monsoon forest', group: 'Earth', tip: 'Indian hill forest: deciduous trees, grass on the flats, laterite, sandy river beds',
+    base: { label: 'Forest', colour: '#4a6a2e', alt: ['#73793a', 150] },
+    layers: [
+      { key: 'grass', label: 'Grassland', colour: '#93a04e', alt: ['#b0a45a', 220], mask: m => m.and(m.not(m.steep(7, 'Flatter than')), m.where('landform', 0.1, -0.15), m.patches(380, 0.7)) },
+      { key: 'laterite', label: 'Laterite', colour: '#a04e2a', mask: m => m.or(m.much('erosion', 'Bare slopes', 0.3, 0.7), m.and(m.steep(30, 'And over'), m.patches(120, 0.35))) },
+      { key: 'river', label: 'River sand', colour: '#c8b68a', mask: m => m.much('bed', 'Width', 0.25, 0.5) },
+      ROCK('#5a524a', 50),
+    ],
+    weights: ['grass', 'laterite', 'Forest'], extra: 'river', slots: ['grass', 'laterite', 'river', 'rock'],
+  }),
+  biome({
+    id: 'savanna', name: 'Savanna', group: 'Earth', tip: 'African savanna: dry grass, scattered trees, green along the rivers, red earth, kopjes',
+    base: { label: 'Dry grass', colour: '#b59a52', alt: ['#9c8a48', 260] },
+    layers: [
+      { key: 'trees', label: 'Trees', colour: '#5f6b36', mask: m => m.and(m.patches(45, 0.3), m.not(m.steep(18, 'Grow up to'))) },
+      { key: 'earth', label: 'Red earth', colour: '#a05a34', mask: m => m.much('erosion', 'Amount', 0.3, 0.7) },
+      { key: 'river', label: 'Riverine green', colour: '#4f6a30', mask: m => m.much('corridor', 'Width', 0.3, 0.6) },
+      ROCK('#7a6a5c', 42),
+    ],
+    weights: ['trees', 'earth', 'Grass'], extra: 'river', slots: ['trees', 'earth', 'river', 'rock'], mottle: 0.35,
+  }),
+  biome({
+    id: 'outback', name: 'Outback', group: 'Earth', tip: 'Australian interior: red earth, spinifex, pale dry creek beds, salt pans, dark red rock',
+    base: { label: 'Red earth', colour: '#a8482a', alt: ['#bd6234', 300] },
+    layers: [
+      { key: 'spinifex', label: 'Spinifex', colour: '#a89a5a', mask: m => m.and(m.patches(35, 0.45), m.not(m.steep(20, 'Grows up to'))) },
+      { key: 'creek', label: 'Dry creek', colour: '#cfa878', mask: m => m.much('bed', 'Width', 0.25, 0.5) },
+      { key: 'salt', label: 'Salt pan', colour: '#e6dccb', mask: m => m.much('pond', 'Size', 0.2, 0.5) },
+      ROCK('#6a3a2a', 38, ['#55302a', 160]),
+    ],
+    weights: ['spinifex', 'creek', 'Earth and rock'], extra: 'salt', slots: ['spinifex', 'creek', 'salt', 'rock'], mottle: 0.3,
+  }),
+  biome({
+    id: 'aridmountain', name: 'Arid mountains', group: 'Earth', tip: 'Middle Eastern desert ranges: bare varnished rock, gravel plains, pale wadis, blown sand, sparse scrub',
+    base: { label: 'Gravel plain', colour: '#a89274', alt: ['#97826a', 240] },
+    layers: [
+      { key: 'sand', label: 'Blown sand', colour: '#d2b07c', mask: m => m.much('windsand', 'Amount', 0.25, 0.65) },
+      { key: 'wadi', label: 'Wadi', colour: '#c6b698', mask: m => m.much('bed', 'Width', 0.2, 0.5) },
+      { key: 'scrub', label: 'Scrub', colour: '#7a7a4a', mask: m => m.and(m.much('wet', 'Near water', 0.45, 0.8), m.patches(30, 0.3)) },
+      ROCK('#7a6652', 33, ['#5a4a3e', 180]),
+    ],
+    weights: ['sand', 'wadi', 'Gravel and rock'], extra: 'rock', slots: ['sand', 'wadi', 'scrub', 'rock'], relief: 0.55,
+  }),
+  biome({
+    id: 'steppe', name: 'Steppe', group: 'Earth', tip: 'Dry grassland: pale grass, bare soil on worn slopes, green along the water',
+    base: { label: 'Grass', colour: '#9a9a58', alt: ['#b3a462', 320] },
+    layers: [
+      { key: 'soil', label: 'Bare soil', colour: '#9a7a54', mask: m => m.much('erosion', 'Amount', 0.3, 0.7) },
+      { key: 'green', label: 'Green valleys', colour: '#5f7a3a', mask: m => m.much('corridor', 'Width', 0.3, 0.65) },
+      ROCK('#7d766c', 44),
+    ],
+    weights: ['soil', 'green', 'Grass'], extra: 'rock', slots: ['soil', 'green', 'rock'], mottle: 0.4,
+  }),
+  biome({
+    id: 'taiga', name: 'Taiga', group: 'Earth', tip: 'Boreal forest: dark conifers, pale muskeg on the wet flats, rock, snow on the heights',
+    base: { label: 'Conifers', colour: '#2c4630', alt: ['#3c5636', 120] },
+    layers: [
+      { key: 'muskeg', label: 'Muskeg', colour: '#77733f', alt: ['#5c5a38', 60], mask: m => m.and(m.much('wet', 'Extent', 0.45, 0.8), m.not(m.steep(8, 'Flatter than'))) },
+      ROCK('#66625e', 42), SNOW(0.7),
+    ],
+    weights: ['muskeg', 'snow', 'Forest and rock'], extra: 'rock', slots: ['muskeg', 'rock', 'snow'],
+  }),
+  biome({
+    id: 'fjord', name: 'Fjords', group: 'Earth', tip: 'Norwegian coast: dark glacial rock walls, birch and heath below, bare fells and snow above',
+    base: { label: 'Heath', colour: '#5f6a3c', alt: ['#75703f', 130] },
+    layers: [
+      { key: 'birch', label: 'Birch forest', colour: '#3f5a30', alt: ['#4f6a34', 80], mask: m => m.and(m.not(m.high(0.35, 'Tree line')), m.not(m.steep(36, 'Grows up to')), m.patches(200, 0.7)) },
+      { key: 'fell', label: 'Bare fell', colour: '#77756c', mask: m => m.high(0.55, 'Above', 0.08) },
+      ROCK('#4c4d52', 38, ['#3e4046', 220]), SNOW(0.74, 46),
+    ],
+    weights: ['birch', 'snow', 'Heath and rock'], extra: 'rock', slots: ['birch', 'fell', 'rock', 'snow'], relief: 0.5,
+  }),
+  biome({
+    id: 'atlantic', name: 'Atlantic moor', group: 'Earth', tip: 'Atlantic islands and coasts: green grass, heather on the uplands, dark peat bog, grey cliffs',
+    base: { label: 'Grass', colour: '#6a8a44', alt: ['#80904c', 160] },
+    layers: [
+      { key: 'heather', label: 'Heather', colour: '#6a5060', alt: ['#7a6248', 70], mask: m => m.and(m.where('landform', -0.05, 0.2), m.patches(150, 0.6)) },
+      { key: 'bog', label: 'Peat bog', colour: '#3e3428', mask: m => m.and(m.or(m.much('pond', 'Pools', 0.15, 0.45), m.much('wet', 'Wet ground', 0.6, 0.9)), m.not(m.steep(9, 'Flatter than'))) },
+      ROCK('#6e6e70', 46, ['#5a5a5e', 150]),
+    ],
+    weights: ['heather', 'bog', 'Grass and rock'], extra: 'rock', slots: ['heather', 'bog', 'rock'],
+  }),
+  biome({
+    id: 'tundra', name: 'Arctic tundra', group: 'Earth', tip: 'Arctic lowland: brown-green tundra, wet sedge, frost-shattered rock, snow lying in the hollows',
+    base: { label: 'Tundra', colour: '#7a7450', alt: ['#686a48', 110] },
+    layers: [
+      { key: 'sedge', label: 'Wet sedge', colour: '#4f5a3a', mask: m => m.and(m.much('wet', 'Extent', 0.45, 0.8), m.not(m.steep(10, 'Flatter than'))) },
+      { key: 'pool', label: 'Meltwater', colour: '#2e3a40', mask: m => m.much('pond', 'Size', 0.2, 0.5) },
+      ROCK('#7a7672', 38),
+      { key: 'snow', label: 'Snow', colour: '#eef2f6', mask: m => m.or(m.high(0.78, 'Snow line'), m.and(m.where('ridge', -0.02, -0.25), m.patches(90, 0.3, 'In hollows'))) },
+    ],
+    weights: ['sedge', 'snow', 'Tundra and rock'], extra: 'rock', slots: ['sedge', 'pool', 'rock', 'snow'],
+  }),
+  biome({
+    id: 'icesheet', name: 'Polar ice', group: 'Earth', tip: 'Ice sheet and glaciers: wind-packed snow, blue ice where the wind scours, dark nunataks',
+    base: { label: 'Snow', colour: '#f2f5f8', alt: ['#e1e9f1', 90] },
+    layers: [
+      { key: 'drift', label: 'Drift', colour: '#fbfcfd', mask: m => m.much('windsand', 'Amount', 0.25, 0.65) },
+      { key: 'blue', label: 'Blue ice', colour: '#a8c8dc', alt: ['#8fb6d0', 60], mask: m => m.or(m.much('scour', 'Scoured', 0.3, 0.7), m.and(m.steep(22, 'Or steeper than'), m.patches(140, 0.5))) },
+      ROCK('#4a4644', 52),
+    ],
+    weights: ['drift', 'blue', 'Snow and rock'], extra: 'rock', slots: ['drift', 'blue', 'rock'], relief: 0.25, mottle: 0.12,
+  }),
+  biome({
+    id: 'volcanic', name: 'Volcanic', group: 'Earth', tip: 'Young volcanic ground: black basalt, moss on the old flows, red cinder, black sand, ice on the summits',
+    base: { label: 'Basalt', colour: '#2e2c2e', alt: ['#3f3a37', 130] },
+    layers: [
+      { key: 'moss', label: 'Moss', colour: '#6f8a3a', alt: ['#8a9a48', 40], mask: m => m.and(m.not(m.steep(16, 'Grows up to')), m.not(m.high(0.55, 'And below')), m.patches(180, 0.5)) },
+      { key: 'sand', label: 'Black sand', colour: '#1c1b1d', mask: m => m.or(m.much('bed', 'Outwash', 0.2, 0.5), m.much('windsand', 'Blown', 0.4, 0.8)) },
+      { key: 'cinder', label: 'Cinder', colour: '#5a2e26', mask: m => m.and(m.high(0.55, 'Above', 0.1), m.patches(220, 0.3)) },
+      { key: 'snow', label: 'Ice', colour: '#e9eef2', mask: m => m.and(m.high(0.8, 'Ice line'), m.not(m.steep(50, 'Holds up to'))) },
+    ],
+    weights: ['moss', 'snow', 'Lava and cinder'], extra: 'cinder', slots: ['moss', 'sand', 'cinder', 'snow'], relief: 0.5,
+  }),
+  // ---- other worlds: no water ever ran here, so these read the shape of the ground and the wind only
+  biome({
+    id: 'moon', name: 'Moon', group: 'Moon', tip: 'Lunar regolith: pale highlands, dark maria in the lowlands, bright fresh rock on crater walls and rims',
+    base: { label: 'Highland', colour: '#8c8a86', alt: ['#7b7975', 700] },
+    layers: [
+      { key: 'mare', label: 'Mare', colour: '#4e4c4a', alt: ['#5a5856', 500], mask: m => m.not(m.high(0.32, 'Fills up to', 0.04)) },
+      { key: 'fresh', label: 'Fresh rock', colour: '#b9b7b1', mask: m => m.steep(34, 'Walls over') },
+      { key: 'rim', label: 'Bright rims', colour: '#c9c7c2', mask: m => m.much('ridge', 'Amount', 0.5, 0.95, 1.5) },
+    ],
+    weights: ['mare', 'fresh', 'Highland'], extra: 'rim', slots: ['mare', 'fresh', 'rim'], relief: 0.2, mottle: 0.2,
+  }),
+  biome({
+    id: 'mars', name: 'Mars', group: 'Mars', tip: 'Martian ground: rust dust, bright dust drifts, dark basalt sand where the wind strips it, outcrops, polar frost',
+    base: { label: 'Dust', colour: '#b5673c', alt: ['#a35732', 420] },
+    layers: [
+      { key: 'drift', label: 'Bright dust', colour: '#d49a6a', mask: m => m.much('windsand', 'Amount', 0.25, 0.65) },
+      { key: 'basalt', label: 'Dark sand', colour: '#5a3a30', alt: ['#4a3230', 200], mask: m => m.or(m.much('scour', 'Stripped', 0.3, 0.7), m.and(m.not(m.high(0.25, 'And lows under')), m.patches(520, 0.45))) },
+      ROCK('#7a4a36', 36, ['#643c30', 150]),
+      { key: 'frost', label: 'Frost', colour: '#ece4dc', mask: m => m.and(m.high(0.92, 'Frost line'), m.not(m.steep(40, 'Holds up to'))) },
+    ],
+    weights: ['drift', 'basalt', 'Dust and rock'], extra: 'rock', slots: ['drift', 'basalt', 'rock', 'frost'], relief: 0.45, mottle: 0.3,
+  }),
+  biome({
+    id: 'triton', name: 'Triton', group: 'Neptune', tip: 'Neptune has no ground: this is its moon Triton. Pink nitrogen ice, dimpled cantaloupe terrain, dark streaks laid down by the wind, blue-white frost',
+    base: { label: 'Nitrogen ice', colour: '#d8c4c0', alt: ['#c9b8bd', 380] },
+    layers: [
+      { key: 'cantaloupe', label: 'Cantaloupe terrain', colour: '#a89aa0', alt: ['#b8a6a2', 90], mask: m => m.much('rugged', 'Extent', 0.2, 0.55, 2) },
+      { key: 'streak', label: 'Dark streaks', colour: '#5a5058', mask: m => m.much('windsand', 'Amount', 0.3, 0.7) },
+      { key: 'frost', label: 'Fresh frost', colour: '#dfe8f2', mask: m => m.high(0.8, 'Above', 0.08) },
+    ],
+    weights: ['cantaloupe', 'streak', 'Ice'], extra: 'frost', slots: ['cantaloupe', 'streak', 'frost'], relief: 0.3, mottle: 0.2,
+  }),
+];
+
 export const SURFACE_TYPES: SurfaceType[] = [
   {
-    id: 'desert', name: 'Desert', tip: 'Rock and sand: varnished walls, two-tone sand, scree, wadis', graph: model('desert'),
+    id: 'desert', name: 'Desert', tip: 'Rock and sand: varnished walls, two-tone sand, scree, wadis', graph: model('desert'), group: 'Earth',
     weights: ['Sand', 'Debris', 'Rock'], masks: [[0, 'Dune sand', 'Sand outside the wadis'], [2, 'Wadi floors', 'Sand on the wadi floors']], slots: DESERT_NAMES, paint: 'desert',
   },
   {
-    id: 'sediment', name: 'Sediment', tip: 'The original sediment & albedo painter', graph: model('sediment'),
+    id: 'sediment', name: 'Sediment', tip: 'The original sediment & albedo painter', graph: model('sediment'), group: 'Earth',
     weights: ['Silt', 'Debris', 'Bedrock'], masks: [[2, 'Flow', 'Runoff channels'], [1, 'Debris (whole)', 'Debris, also where silt covers it']], slots: LAYER_NAMES,
   },
   {
-    id: 'alpine', name: 'Alpine', tip: 'Mountains: rock, scree, grass and meadows, snow above a line. Made of small nodes', graph: ALPINE,
+    id: 'alpine', name: 'Alpine', tip: 'Mountains: rock, scree, grass and meadows, snow above a line. Made of small nodes', graph: ALPINE, group: 'Earth',
     weights: ['Grass', 'Snow', 'Rock'], masks: [[2, 'Scree', 'Loose rock below the cliffs']], slots: ['Rock', 'Grass', 'Meadow', 'Scree', 'Snow'],
   },
+  ...BIOMES,
 ];
 
 /** The surface type some settings use. `more`: types that are not built in (a project's own). */

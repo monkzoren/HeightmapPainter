@@ -451,7 +451,7 @@ export function renderInspector(el: HTMLElement, app: App) {
       ${fold(app, 's:colours', true, `Layer colours${app.surfaces.length ? ` <span class="muted small">· ${sl ? esc(sl.name) : 'Base'}</span>` : ''}`, `
         <div class="looks">${LOOKS.map(l => `<button class="chip" data-look="${l.id}" title="Apply the ${esc(l.label)} look">${esc(l.label)}</button>`).join('')}</div>
         <label class="srow" title="${esc(type.tip)}"><span>Surface type</span><select data-stype>
-          ${app.types.length || kept.length ? `<optgroup label="Built in">${SURFACE_TYPES.map(x => opt(x)).join('')}</optgroup>` : SURFACE_TYPES.map(x => opt(x)).join('')}
+          ${[...new Set(SURFACE_TYPES.map(x => x.group ?? 'Earth'))].map(gr => `<optgroup label="${gr}">${SURFACE_TYPES.filter(x => (x.group ?? 'Earth') === gr).map(x => opt(x)).join('')}</optgroup>`).join('')}
           ${app.types.length ? `<optgroup label="This project">${app.types.map(x => opt(x)).join('')}</optgroup>` : ''}
           ${kept.length ? `<optgroup label="My library">${kept.map(x => opt(x, `lib:${x.id}`)).join('')}</optgroup>` : ''}</select></label>
         <div class="row">

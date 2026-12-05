@@ -902,6 +902,31 @@ details.ue-help summary { font-weight: 500; padding: 4px 0; }
 .surf-list { min-height: 0; }
 .srow .seg button { white-space: nowrap; }
 
+/* ------------------------------------------------------------------ large-world workspace */
+.world { position: fixed; inset: 0; z-index: 40; background: var(--bg); display: grid; grid-template-rows: 56px 1fr; }
+.world .topbar { gap: 10px; }
+.world .topbar .title-wrap { flex: 1; }
+.world .w-brush { gap: 14px; padding: 0 6px; }
+.world .w-brush.off { opacity: 0.35; pointer-events: none; }
+.world .w-sync { font-size: 11.5px; color: var(--text-3); min-width: 56px; text-align: right; }
+.world-body { display: grid; grid-template-columns: 1fr 292px; gap: 8px; padding: 0 8px 8px; min-height: 0; }
+.world-stage { position: relative; border-radius: var(--radius); overflow: hidden; background: var(--stage); min-height: 0; }
+.world-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; }
+.world-side { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; }
+.world-side .card { flex: none; }
+.world-side .layer-list { max-height: 220px; overflow-y: auto; }
+.world-side .slider.wide { display: grid; grid-template-columns: 84px 1fr auto; margin: 7px 2px; }
+.world-side .slider.wide input[type=range] { width: 100%; }
+.world-side .slider.wide select, .world-side .slider.wide input[type=number] { grid-column: 2 / span 2; height: 28px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--panel-2); color: var(--text); padding: 0 8px; min-width: 0; }
+.world-side .slider.wide input[type=number] { grid-column: 2; }
+.world-side p { margin: 2px 2px 8px; line-height: 1.45; }
+.world-side .check { display: flex; align-items: center; gap: 8px; margin: 8px 2px 2px; font-size: 12px; color: var(--text-2); }
+.world-status { position: absolute; left: 12px; top: 12px; display: none; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; background: color-mix(in srgb, var(--panel) 88%, transparent); border: 1px solid var(--line); font-size: 12px; color: var(--text-2); pointer-events: none; z-index: 2; }
+.world-status.on { display: flex; }
+.world-status i { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: wpulse 1s ease-in-out infinite; }
+@keyframes wpulse { 50% { opacity: 0.3; } }
+.world .statusline { z-index: 2; }
+
 /* side panel: cards fold to their title bar, sections fold under their title; both are remembered */
 .fold-h { cursor: pointer; user-select: none; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; }
 .fold-h::before { content: ''; flex: none; width: 6px; height: 6px; border-right: 1.5px solid var(--text-3); border-bottom: 1.5px solid var(--text-3); transform: rotate(45deg); transition: transform 0.15s; margin: 0 3px 2px; }

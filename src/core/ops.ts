@@ -143,7 +143,7 @@ export const OPS: Record<string, OpDef> = Object.fromEntries(([
   { ...one<F.HydraulicP>('hydraulic', 'Hydraulic erosion', F.DEFAULT_HYDRAULIC, () => 'all', F.hydraulic), heavy: true },
   {
     id: 'generate', label: 'Generator', inputs: [], defaults: defaultGen(), reach: () => 'all',
-    run: (_in, c, p, prog) => generate(c.w, c.h, p, f => prog?.('Generating terrain', f)),
+    run: (_in, c, p, prog) => generate(c.w, c.h, { ...p, world: p.world ?? c.cell * (Math.max(c.w, c.h) - 1), range: p.range ?? c.range }, f => prog?.('Generating terrain', f)),
   } satisfies OpDef<GenParams>,
 ] as OpDef[]).map(o => [o.id, o]));
 

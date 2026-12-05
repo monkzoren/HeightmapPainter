@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { Terrain, resample } from '../src/core/terrain';
 import { TileRecorder, History, layerSnapshot } from '../src/core/history';
 import { Stroke, DEFAULT_BRUSH, applyRamp } from '../src/core/brush';
-import { generate, defaultGen, PRESETS } from '../src/core/generate';
+import { generate, defaultGen, PRESETS, algoOf } from '../src/core/generate';
 import * as F from '../src/core/filters';
 import { importSettings, presetSize } from '../src/export';
 import { DEFAULT_SURFACE, previewSim, PREVIEW_RES } from '../src/core/surface';
@@ -231,5 +231,51 @@ describe('surface preview', () => {
     const p = previewSim({ ...DEFAULT_SURFACE, res: 1024 }, 129, 65);
     expect(p.res).toBe(129);
     expect(p.droplets).toBe(DEFAULT_SURFACE.droplets);
+  });
+});
+
+describe('landform generators', () => {
+  it('the dune presets are settings of the one dune simulation', () => {
+    for (const id of ['barchans', 'seif', 'erg'] as const) expect(algoOf(id)).toBe('dunes');
+    expect(algoOf('fjords')).toBe('fjords');
+    expect(new Set(PRESETS.map(p => p.id)).size).toBe(PRESETS.length);
+  });
+  it('fjords open onto a flat sea in the west', () => {
+    const p = { ...defaultGen('fjords', 5), world: 8064, range: 1200 }, d = generate(128, 128, p);
+    let sea = 0, west = 0, east = 0;
+    for (let y = 0; y < 128; y++) for (let x = 0; x < 128; x++) { const v = d[y * 128 + x]; if (v <= p.base + 1e-6) sea++; if (x < 16) west += v; if (x >= 112) east += v; }
+    expect(sea / d.length).toBeGreaterThan(0.08);
+    expect(sea / d.length).toBeLessThan(0.7);
+    expect(east).toBeGreaterThan(west * 2);
+  });
+  it('weathering changes a landform and leaves the old presets as they were', () => {
+    const base = defaultGen('rounded', 2);
+    expect(generate(64, 64, base)).not.toEqual(generate(64, 64, { ...base, erode: 0 }));
+    expect(defaultGen('alps', 1).erode).toBe(0);
+  });
+  it('craters have floors below their rims', () => {
+    const d = generate(128, 128, defaultGen('craters', 4));
+    let mn = 1, mx = 0;
+    for (const v of d) { mn = Math.min(mn, v); mx = Math.max(mx, v); }
+    expect(mx - mn).toBeGreaterThan(0.2);
+  });
+});
+
+describe('landforms at world scale', () => {
+  // how many times a row crosses its own mean: a count of features across the map
+  const crossings = (d: Float32Array, n: number) => {
+    let c = 0;
+    for (let y = 0; y < n; y += 8) { let m = 0; for (let x = 0; x < n; x++) m += d[y * n + x] / n; for (let x = 1; x < n; x++) if ((d[y * n + x] > m) !== (d[y * n + x - 1] > m)) c++; }
+    return c;
+  };
+  it('a wider world shows more features, not the same ones stretched', () => {
+    for (const id of ['karst', 'craters', 'rounded'] as const) {
+      const p = { ...defaultGen(id, 3), erode: 0, range: 1000 };
+      expect(crossings(generate(128, 128, { ...p, world: 16000 }), 128), id).toBeGreaterThan(crossings(generate(128, 128, { ...p, world: 4000 }), 128) * 1.6);
+    }
+  });
+  it('the presets from before do not depend on the world size', () => {
+    const p = defaultGen('alps', 3);
+    expect(generate(64, 64, { ...p, world: 16000 })).toEqual(generate(64, 64, { ...p, world: 2000 }));
   });
 });

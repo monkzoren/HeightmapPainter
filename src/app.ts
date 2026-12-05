@@ -16,7 +16,9 @@ const flat = (s: Shape) => s.mode === 'add' && s.amount === 0;
 
 /** A heavy job on its way to the worker, with the terrain it is for. */
 interface HeavyWork { t: Terrain; job: HeavyJob & { token: number } }
-import { DEFAULT_SURFACE, maskAreas, maskSize, newSurface, previewSim, resizeMask, stampMask, type SurfaceData, type SurfaceLayer, type SurfaceSettings } from './core/surface';
+import { DEFAULT_SURFACE, maskAreas, maskSize, newSurface, normaliseLook, previewSim, resizeMask, stampMask, type SurfaceData, type SurfaceLayer, type SurfaceSettings } from './core/surface';
+import { copyType, isBuiltIn, sanitiseType, setType, starterType, typeOf, type SurfaceType } from './core/surftype';
+import { layoutType, openSurfaceEditor } from './ui/surfnodes';
 import { smoothstep } from './core/noise';
 import { zoneStats, initialSlots, correctSlots, zoneError, MAIN_ZONES, type ZoneStats } from './core/calibrate';
 import { Renderer, DISPLAYS, type Display } from './render/renderer';
@@ -90,7 +92,7 @@ export class App {
   surfTool: Tool = 'silt';
   brush: BrushSettings = { ...load('brush', DEFAULT_BRUSH), target: -1 };
   paintBrush: PaintBrush = load('paintBrush', { size: 24, hardness: 0.3, flow: 0.6 });
-  S: SurfaceSettings = load('surface', DEFAULT_SURFACE);
+  S: SurfaceSettings = normaliseLook(load('surface', DEFAULT_SURFACE));
   surf = {
     data: null as SurfaceData | null, stale: false, running: false, ms: 0,
     P: null as Uint8ClampedArray | null, W: 0, H: 0, paintDirty: false,
@@ -164,6 +166,7 @@ export class App {
     this.applyView(v);
     this.r.surface = this.S;
     this.r.onDraw = () => this.updateZoomLabel();
+    this.r.onTypeError = (type, why) => toast(`The surface type "${type.name}" could not be compiled and is shown as Sediment: ${why.slice(0, 160)}`, 'err');
     this.hist.onChange = () => this.refreshChrome();
 
     this.library = new Library(this);
@@ -188,7 +191,7 @@ export class App {
 
   // ================================================================== document
   /** Replaces the current document. */
-  setTerrain(t: Terrain, opts: { surface?: SurfaceSettings; paint?: { P: Uint8ClampedArray; W: number; H: number } | null; view?: SavedView; surfaces?: { list: SurfaceLayer[]; masks: Map<string, SurfaceMask> } } = {}) {
+  setTerrain(t: Terrain, opts: { surface?: SurfaceSettings; paint?: { P: Uint8ClampedArray; W: number; H: number } | null; view?: SavedView; surfaces?: { list: SurfaceLayer[]; masks: Map<string, SurfaceMask> }; types?: SurfaceType[] } = {}) {
     this.t = t;
     // erosion nodes go to a worker; a terrain that was composited before (on load) starts over so they do
     t.onHeavy = job => this.queueHeavy(t, job);
@@ -197,6 +200,7 @@ export class App {
     this.hist.clear();
     if (opts.surface) { this.S = opts.surface; this.r.surface = this.S; }
     this.resetSurfaces(opts.surfaces);
+    if (opts.types) { this.types = opts.types; this.r.types = this.types; this.adoptTypes(); }
     this.surf.data = null; this.surf.stale = false; this.surf.preview = false;
     this.heightVersion++;
     this.link.dropRead();
@@ -219,7 +223,7 @@ export class App {
 
   newProject(t: Terrain) {
     void this.flush();
-    this.setTerrain(t, { surface: this.S });
+    this.setTerrain(t, { surface: this.S, types: [] });
     this.dirty = true;
     void this.flush();
   }
@@ -236,7 +240,7 @@ export class App {
     try {
       const r = await loadProject(this.p, id, f => this.progress('Opening', f));
       if (!r) { toast('Project not found', 'err'); return; }
-      this.setTerrain(r.t, { surface: r.surface, paint: r.paint, view: r.view, surfaces: r.surfaces });
+      this.setTerrain(r.t, { surface: r.surface, paint: r.paint, view: r.view, surfaces: r.surfaces, types: r.types });
     } catch (e: any) {
       toast(`Could not open: ${e.message ?? e}`, 'err');
     } finally { this.setBusy(false); }
@@ -649,7 +653,7 @@ export class App {
       const target = zoneStats(cx.getImageData(0, 0, W, H).data, sd, n);
       const found = Object.values(target).filter(Boolean).length;
       if (found < 3) { toast('Not enough rock and sand in the reference to calibrate from', 'err'); return; }
-      this.S.model = 'desert';
+      this.S.model = 'desert'; this.S.type = 'desert';
       let slots = initialSlots(target, [...this.S.colors, ...this.S.tints], this.r.sun.elevation);
       let prev: { slots: string[]; rendered: ZoneStats } | undefined;
       const apply = (sl: string[]) => { this.S.colors = sl.slice(0, 5); this.S.tints = sl.slice(5, 7); this.r.surfaceChanged(); };
@@ -768,6 +772,79 @@ export class App {
   get surfLayer(): SurfaceLayer | undefined { return this.surfaces.find(s => s.id === this.surfId); }
   /** The look being edited: the selected surface's, or the base's. */
   get look(): SurfaceSettings { return (this.surfLayer?.look ?? this.S) as SurfaceSettings; }
+  /** The base surface's type: what the exports and the Unreal link call the weights, masks and index slots. */
+  get surfType(): SurfaceType { return typeOf(this.S, this.types); }
+
+  // ------------------------------------------------------------------ surface types of one's own
+  /** The project's own surface types: made in the node editor, saved with the project. */
+  types: SurfaceType[] = [];
+  /** The surface type a look uses. */
+  typeFor(look: Pick<SurfaceSettings, 'type' | 'model'> | null | undefined): SurfaceType { return typeOf(look, this.types); }
+  /** True for a type that can be edited: one of the project's own. */
+  ownType(type: SurfaceType): boolean { return this.types.includes(type); }
+
+  /** The types kept on this computer for every project. */
+  get typeLibrary(): SurfaceType[] {
+    const raw = load<unknown[]>('surfaceLibrary', []);
+    return (Array.isArray(raw) ? raw : []).map(sanitiseType).filter((t): t is SurfaceType => !!t && !isBuiltIn(t.id));
+  }
+  /** Keeps a type for every project (again: replaces what was kept). */
+  keepType(type: SurfaceType) {
+    store('surfaceLibrary', [...this.typeLibrary.filter(t => t.id !== type.id), structuredClone(type)]);
+    this.refreshPanels();
+    toast(`${type.name} is in your library: every project offers it`);
+  }
+  forgetType(id: string) { store('surfaceLibrary', this.typeLibrary.filter(t => t.id !== id)); this.refreshPanels(); }
+
+  /** Looks that name a type this project does not have take it from the library, if it is there. */
+  private adoptTypes() {
+    const lib = this.typeLibrary;
+    if (!lib.length) return;
+    for (const id of new Set([this.S.type, ...this.surfaces.map(s => s.look.type)])) {
+      const t = id && !isBuiltIn(id) && !this.types.some(x => x.id === id) ? lib.find(x => x.id === id) : undefined;
+      if (t) this.types.push(t);
+    }
+  }
+
+  /** A surface type's graph or names changed: every surface that uses it is drawn again, and its settings are laid out again. */
+  typeChanged() {
+    this.syncSurfaces();
+    this.refreshPanels();
+    this.scheduleSave();
+  }
+  pushTypeOp(label: string, undo: () => void, redo: () => void) {
+    this.hist.push({ label, bytes: 0, undo: () => { undo(); this.typeChanged(); }, redo: () => { redo(); this.typeChanged(); } });
+  }
+
+  /** Adds a type to the project and gives it to the look being edited. One undo step. */
+  addType(type: SurfaceType, label = 'New surface type'): SurfaceType {
+    const look = this.look, before = { type: look.type, model: look.model };
+    const add = () => { if (!this.types.includes(type)) this.types.push(type); setType(look, type.id); };
+    add();
+    this.pushTypeOp(label, () => { const i = this.types.indexOf(type); if (i >= 0) this.types.splice(i, 1); look.type = before.type; look.model = before.model; }, add);
+    this.typeChanged();
+    return type;
+  }
+  /** Takes a type out of the project. Surfaces that used it show the Sediment type until they are given another. */
+  removeType(type: SurfaceType) {
+    const i = this.types.indexOf(type);
+    if (i < 0) return;
+    // the looks that used it go to Sediment, so nothing names a type that is gone (and the library does not hand it back)
+    const users = [this.S, ...this.surfaces.map(s => s.look)].filter(l => l.type === type.id).map(l => ({ l, model: l.model }));
+    const drop = () => { const k = this.types.indexOf(type); if (k >= 0) this.types.splice(k, 1); for (const u of users) setType(u.l, 'sediment'); };
+    drop();
+    this.pushTypeOp('Delete surface type', () => { this.types.splice(Math.min(i, this.types.length), 0, type); for (const u of users) { u.l.type = type.id; u.l.model = u.model; } }, drop);
+    this.typeChanged();
+  }
+  /** Opens the node editor on the type of the look being edited. A built-in type is copied first: the copy is the project's to change. */
+  editType() {
+    const cur = this.typeFor(this.look);
+    let type = cur;
+    if (!this.ownType(cur)) { type = copyType(cur, this.types, `${cur.name} (mine)`); layoutType(type); this.addType(type, 'Copy surface type'); }
+    if (type !== cur) toast(`${cur.name} is built in, so this is a copy of it: ${type.name}`);
+    openSurfaceEditor(this, type);
+  }
+  newType() { const type = starterType(this.types); layoutType(type); openSurfaceEditor(this, this.addType(type)); }
   /** The shape layers, bottom to top: what a surface can take its area from. */
   get shapeLayers(): Layer[] { return this.t?.layers.filter(l => l.shape) ?? []; }
 
@@ -1098,7 +1175,7 @@ export class App {
         const thumb = await canvasBlob(thumbnail(t));
         const paint = this.surf.P ? { P: this.surf.P, W: this.surf.W, H: this.surf.H, dirty: this.surf.paintDirty } : null;
         const masks = new Map(this.surfaces.map(s => [s.id, this.maskOf(s)]));
-        await saveProject(this.p, t, this.S, this.viewState(), paint, thumb, { list: this.surfaces, masks, dirty: this.maskDirty });
+        await saveProject(this.p, t, this.S, this.viewState(), paint, thumb, { list: this.surfaces, masks, dirty: this.maskDirty }, this.types);
         if (paint) this.surf.paintDirty = paint.dirty;
         const meta = metaOf(t), i = this.projects.findIndex(x => x.id === t.id);
         if (i >= 0) this.projects[i] = meta; else this.projects.unshift(meta);
@@ -1851,7 +1928,7 @@ function shell(app: App): string {
           <header><h3 class="fold-h" data-card="layers" title="Click to fold or unfold the layers">Layers <span class="fold-sub" id="layers-sub"></span></h3>
             <div class="hdr-actions">
               <button class="mini" data-lact="add" title="New sculpt layer (${MOD}+Shift+N)">${icon('plus', 15)}</button>
-              <button class="mini" data-lact="shape" title="Add a shape: hill, plateau, pit, ridge, levelled area">${icon('ellipse', 15)}</button>
+              <button class="mini" data-lact="shape" title="Add a shape: hill, plateau, pit, ridge, levelled area, canyon, gorge, fjord, valley, mountain range, mesa, volcanic cone">${icon('ellipse', 15)}</button>
               <button class="mini" data-lact="dup" title="Duplicate layer (${MOD}+J)">${icon('duplicate', 15)}</button>
               <button class="mini" data-lact="merge" title="Merge down">${icon('merge', 15)}</button>
               <button class="mini danger" data-lact="del" title="Delete layer">${icon('trash', 15)}</button>

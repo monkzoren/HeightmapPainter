@@ -523,7 +523,7 @@ export class UnrealLink {
     if (sd.stale) return 'The surface analysis is out of date: re-run it first';
     const both = this.cfg.map.find(r => r.layer && this.rule(r.layer).use);
     if (both) return `${both.layer} is both read from Unreal and sent back: choose one, or each send would feed the next`;
-    return this.pieces.length ? mapProblem(this.cfg.map, this.layers, this.app.S.model, this.app.biomeNames) : '';
+    return this.pieces.length ? mapProblem(this.cfg.map, this.layers, this.app.surfType, this.app.biomeNames) : '';
   }
 
   /** Why nothing can be sent right now, or '' if at least the heightmap or the surface can. */
@@ -620,7 +620,7 @@ export class UnrealLink {
       const rows = this.cfg.map.filter(r => r.layer);
       if (rows.length) {
         app.progress('Rendering layers', 0.25);
-        const all = sources(app.S.model, app.biomeNames), want = rows.map(r => all.find(s => s.id === r.src)!);
+        const all = sources(app.surfType, app.biomeNames), want = rows.map(r => all.find(s => s.id === r.src)!);
         // one render per kind of source, however many rows use it
         const data = new Map<string, Uint8Array>();
         if (want.some(s => s.group === 'Weights')) (await weights()).forEach((m, k) => data.set(`w${k}`, m));

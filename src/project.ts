@@ -9,7 +9,8 @@
 // Only layers whose version changed since the last save are rewritten.
 
 import { Terrain, isProcedural, type Layer } from './core/terrain';
-import { DEFAULT_SURFACE, newSurface, type SurfaceLayer, type SurfaceSettings } from './core/surface';
+import { isBuiltIn, sanitiseType, type SurfaceType } from './core/surftype';
+import { DEFAULT_SURFACE, newSurface, normaliseLook, type SurfaceLayer, type SurfaceSettings } from './core/surface';
 import { gunzip, gzip } from './io/formats';
 import type { Platform, ProjectMeta } from './platform';
 
@@ -39,6 +40,8 @@ export interface ProjectFile {
   /** The surfaces over the base, bottom to top, and the size of their masks. */
   surfaces?: SurfaceLayer[];
   surfaceMask?: { W: number; H: number };
+  /** The project's own surface types (core/surftype.ts): node graphs made in the editor. */
+  surfaceTypes?: SurfaceType[];
 }
 
 type Mask = { M: Uint8Array; W: number; H: number };
@@ -51,7 +54,7 @@ export function metaOf(t: Terrain): ProjectMeta {
 
 export async function saveProject(p: Platform, t: Terrain, surface: SurfaceSettings, view: SavedView,
   paint: { P: Uint8ClampedArray; W: number; H: number; dirty: boolean } | null, thumb: Blob | null,
-  surfaces: { list: SurfaceLayer[]; masks: Map<string, Mask>; dirty: Set<string> } = { list: [], masks: new Map(), dirty: new Set() }): Promise<void> {
+  surfaces: { list: SurfaceLayer[]; masks: Map<string, Mask>; dirty: Set<string> } = { list: [], masks: new Map(), dirty: new Set() }, types: SurfaceType[] = []): Promise<void> {
   for (const l of t.layers) {
     if (l.version === l.savedVersion) continue;
     const v = l.version;
@@ -78,12 +81,13 @@ export async function saveProject(p: Platform, t: Terrain, surface: SurfaceSetti
     layers: t.layers.map(({ data: _d, version: _v, savedVersion: _s, ...rest }) => rest),
     surface, view, paint: paint ? { W: paint.W, H: paint.H } : undefined,
     surfaces: surfaces.list.length ? surfaces.list : undefined, surfaceMask: size,
+    surfaceTypes: types.length ? types : undefined,
   };
   await p.saveProject(t.id, JSON.stringify(f), metaOf(t));
 }
 
 export async function loadProject(p: Platform, id: string, prog?: (f: number) => void):
-  Promise<{ t: Terrain; surface: SurfaceSettings; view?: SavedView; paint: { P: Uint8ClampedArray; W: number; H: number } | null; surfaces: { list: SurfaceLayer[]; masks: Map<string, Mask> } } | null> {
+  Promise<{ t: Terrain; surface: SurfaceSettings; view?: SavedView; paint: { P: Uint8ClampedArray; W: number; H: number } | null; surfaces: { list: SurfaceLayer[]; masks: Map<string, Mask> }; types: SurfaceType[] } | null> {
   const f = (await p.loadProject(id)) as ProjectFile | null;
   if (!f || f.format !== 'heightmap-painter') return null;
   const t = new Terrain(f.w, f.h);
@@ -111,13 +115,15 @@ export async function loadProject(p: Platform, id: string, prog?: (f: number) =>
     }
   }
   // surfaces: settings a newer version added get their defaults; a missing or odd mask starts empty
-  const list = (f.surfaces ?? []).map(s => ({ ...newSurface(s.name, {}), ...s })), masks = new Map<string, Mask>();
+  const list = (f.surfaces ?? []).map(s => { const x = { ...newSurface(s.name, {}), ...s }; normaliseLook(x.look); return x; }), masks = new Map<string, Mask>();
   if (f.surfaceMask) for (const s of list) {
     const buf = await p.readProjectFile(id, `surface-${s.id}.u8.gz`);
     const M = buf ? new Uint8Array(await gunzip(buf)) : null;
     if (M && M.length === f.surfaceMask.W * f.surfaceMask.H * 4) masks.set(s.id, { M, ...f.surfaceMask });
   }
-  return { t, surface: { ...DEFAULT_SURFACE, ...f.surface }, view: f.view, paint, surfaces: { list, masks } };
+  const types: SurfaceType[] = [];
+  for (const raw of Array.isArray(f.surfaceTypes) ? f.surfaceTypes : []) { const x = sanitiseType(raw); if (x && !isBuiltIn(x.id) && !types.some(y => y.id === x.id)) types.push(x); }
+  return { t, surface: normaliseLook({ ...DEFAULT_SURFACE, ...f.surface }), view: f.view, paint, surfaces: { list, masks }, types };
 }
 
 /** Small hillshaded thumbnail straight from the composite. */

@@ -952,3 +952,19 @@ details summary .muted { font-weight: 500; overflow: hidden; text-overflow: elli
 /* the selected point of a line, and the handle for its own width */
 .gizmo .gz-sel { fill: var(--accent); stroke: #fff; stroke-width: 2.5; }
 .gizmo .gz-pw { fill: var(--panel); cursor: ew-resize; }
+
+/* node editor: typed-in settings, and dots coloured by what flows through them (surface types) */
+.ne-row input[type=text], .ne-row input[type=number], .ne-row input[type=color] { grid-column: 2 / 4; min-width: 0; width: 100%; height: 20px; }
+.ne-row input[type=color] { padding: 0 2px; }
+.ne-irow input[type=text], .ne-irow input[type=number], .ne-irow input[type=color] { grid-column: 2 / 4; min-width: 0; width: 100%; }
+.ne-port[data-t=c] { border-color: #e0a44a; } .ne-port[data-t=c].in.on { background: #e0a44a; }
+.ne-port[data-t=s] { border-color: #6fc48a; } .ne-port[data-t=s].in.on { background: #6fc48a; }
+.type-more { max-width: 96px; height: 28px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--panel-2); padding: 0 6px; outline: 0; color: var(--text); font: inherit; }
+.type-more:focus { border-color: var(--accent); }
+.ne-irow input[type=text], .ne-irow input[type=number], .ne-row input[type=text], .ne-row input[type=number] { border-radius: 5px; border: 1px solid var(--line-2); background: var(--panel-2); padding: 0 5px; outline: 0; color: var(--text); font: inherit; }
+.ne-irow input[type=text], .ne-irow input[type=number] { height: 24px; }
+.ne-row input[type=text], .ne-row input[type=number] { font-size: 11px; }
+.note.warn { color: var(--warn, #e0a44a); }
+.seg.wrap { flex-wrap: wrap; }
+.seg.wrap button { flex: 1 1 22%; }
+#shape-menu .menu-item small { white-space: normal; max-width: 300px; display: block; }

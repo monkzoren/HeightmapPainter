@@ -28,8 +28,9 @@ const res = await page.evaluate(() => {
   const ds = gl.getExtension('WEBGL_debug_shaders');
   const renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
   const S = window.S;
+  // the 2D and bake programs exist once per surface type: every built-in type is compiled
   const pairs = {
-    '2d': [S.VS_FULL, S.FS_2D], bake: [S.VS_FULL, S.FS_BAKE], '3d': [S.VS_3D, S.FS_3D],
+    ...S.SURFACE_VARIANTS, '3d': [S.VS_3D, S.FS_3D],
     water: [S.VS_WATER, S.FS_WATER], sky: [S.VS_FULL, S.FS_SKY],
   };
   const r = {};

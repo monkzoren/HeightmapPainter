@@ -8,19 +8,57 @@ import { load, store } from '../app';
 import type { Layer, Terrain } from '../core/terrain';
 import { PROFILES, geoOf, newShape, type ShapeGeo } from '../core/shapes';
 import { BLENDS } from '../core/terrain';
-import { PRESETS, defaultGen } from '../core/generate';
+import { PRESETS, algoOf, defaultGen } from '../core/generate';
 import { BELOW, cloneNodes, connect, consumers, dissolveNode, insertOnWire, isolate, liveNodes, nodeId, removeNodes, tidy, type NodeGraph, type UNode } from '../core/nodegraph';
 import { PROCESSES } from './dialogs';
 import { icon } from './icons';
 import { $, esc, h, makeMovable, toast } from './dom';
 
 interface Slider { k: string; label: string; min: number; max: number; step: number; fmt?: (v: number) => string }
-interface NodeDef {
+/** A setting typed in or picked: a name, a free number, a colour. */
+interface Field { k: string; label: string; kind: 'text' | 'number' | 'color'; tip?: string }
+export interface NodeDef {
   label: string; group: string; tip: string; inputs: string[]; sliders: Slider[]; selects?: { k: string; label: string; options: [string, string][] }[]; defaults: Record<string, any>;
+  fields?: Field[];
+  /** Not offered to add: the graph has exactly one. */
+  hidden?: boolean;
+  /** What each input takes and what the node gives, where a graph has more than one kind of value: shown as the colour of the dots. */
+  inTypes?: string[]; outType?: string;
   /** Sliders whose range follows the terrain (sizes in metres). */
   sized?: (t: Terrain) => Slider[];
   /** A line under the settings. */
   note?: string;
+}
+/**
+ * What the editor is editing. A layer's height graph is one; a surface type's graph is another
+ * (ui/surfnodes.ts). The editor only knows nodes, wires and settings: what they mean is the doc's.
+ */
+export interface GraphDoc {
+  /** Remembers the view by this. */
+  id: string;
+  defs: Record<string, NodeDef>;
+  /** The layer, for a height graph: previews and shape handles come from it. */
+  layer?: Layer;
+  title(): string;
+  name(): string;
+  /** False once what is being edited is gone: the editor closes. */
+  alive(app: App): boolean;
+  graph(): NodeGraph;
+  /** A change while it is being made; `commit` ends it as one undo step back to `before`. */
+  edit(next: NodeGraph): void;
+  commit(before: NodeGraph, label: string): void;
+  /** Nodes moved: nothing is worked out again. */
+  move(next: NodeGraph, before: NodeGraph, undoLabel?: string): void;
+  /** The result is one fixed node that cannot be deleted or copied (a surface type's Output). */
+  fixedOut?: boolean;
+  /** What is wrong with the graph, in words. */
+  problems?(): string[];
+  /** Refuses a connection: why, or '' if it is fine. */
+  refuse?(g: NodeGraph, from: string, to: string, port: number): string;
+  /** More settings, shown when no node is selected; fields with data-meta are handed to `meta`. */
+  panel?(): string;
+  meta?(key: string, value: string): void;
+  hint?: string;
 }
 const slidersOf = (d: NodeDef, t: Terrain | null): Slider[] => (d.sized && t ? [...d.sized(t), ...d.sliders] : d.sliders);
 const metres = (v: number) => `${Math.abs(v) >= 100 ? Math.round(v) : v.toFixed(1)} m`;
@@ -34,11 +72,11 @@ export const NODE_DEFS: Record<string, NodeDef> = {
   [BELOW]: { label: 'Terrain below', group: 'Sources', tip: 'Everything under this layer', inputs: [], sliders: [], defaults: {} },
   generate: {
     label: 'Generator', group: 'Sources', tip: 'A generated terrain', inputs: [], defaults: { ...defaultGen('hills', 1) },
-    selects: [{ k: 'preset', label: 'Kind', options: PRESETS.filter(p => p.id !== 'dunes' && p.id !== 'jebels').map(p => [p.id, p.label]) }],
+    selects: [{ k: 'preset', label: 'Kind', options: PRESETS.filter(p => algoOf(p.id) !== 'dunes' && p.id !== 'jebels').map(p => [p.id, p.label]) }],
     sliders: [
       { k: 'seed', label: 'Seed', min: 1, max: 99, step: 1 }, { k: 'scale', label: 'Scale', min: 0.5, max: 12, step: 0.1, fmt: v => v.toFixed(1) },
       { k: 'detail', label: 'Detail', min: 1, max: 9, step: 1 }, { k: 'roughness', label: 'Roughness', min: 0.2, max: 0.8, step: 0.01, fmt: f2 },
-      { k: 'height', label: 'Height', min: 0, max: 1, step: 0.01, fmt: f2 },
+      { k: 'height', label: 'Height', min: 0, max: 1, step: 0.01, fmt: f2 }, { k: 'erode', label: 'Weathering', min: 0, max: 1, step: 0.01, fmt: f2 },
     ],
   },
   noise: proc('noise', 'Change', 'Adds fractal detail', { selects: [{ k: 'kind', label: 'Type', options: [['fbm', 'Smooth'], ['ridged', 'Ridged'], ['billow', 'Billow']] }] }),
@@ -79,12 +117,12 @@ const wire = (a: Pt, b: Pt) => { const d = Math.max(40, Math.abs(b[0] - a[0]) / 
 const snap = (v: number) => Math.round(v / GRID) * GRID;
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const sel = (id: string) => `[data-n="${CSS.escape(id)}"]`;
-const labelOf = (n: UNode) => NODE_DEFS[n.op]?.label ?? n.op;
+const labelOf = (n: UNode) => defs()[n.op]?.label ?? n.op;
 
 /** The canvas is the world moved by (x, y) and scaled by k. */
 interface View { x: number; y: number; k: number }
 interface WireRef { to: string; port: number }
-interface Open { layer: Layer; shown: NodeGraph | null; sel: Set<string>; wire: WireRef | null; view: View; fitted: boolean }
+interface Open { doc: GraphDoc; shown: NodeGraph | null; sel: Set<string>; wire: WireRef | null; view: View; fitted: boolean }
 
 let open: Open | null = null;
 let A: App; // set when the editor opens
@@ -92,6 +130,8 @@ let A: App; // set when the editor opens
 const views = new Map<string, View>();
 /** Copied nodes: they can be pasted into any graph. */
 let clip: UNode[] = [];
+/** The kind of graph they were copied from: nodes of one kind mean nothing in another. */
+let clipDefs: Record<string, NodeDef> | null = null;
 let ui = { lib: true, insp: true, map: true, thumbs: true };
 /** The pointer over the canvas: where pasted and searched-for nodes go. */
 let last: { world: Pt; x: number; y: number } | null = null;
@@ -99,23 +139,28 @@ let space = false;
 
 const root = () => $('#node-editor');
 const q = <T extends Element = HTMLElement>(s: string) => root().querySelector<T>(s)!;
-const graph = () => open!.layer.graph!;
+const graph = () => open!.doc.graph();
+const defs = () => open!.doc.defs;
+/** The nodes that can be added. */
+const listed = () => Object.entries(defs()).filter(([, d]) => !d.hidden);
+const pasteable = () => (clipDefs === open?.doc.defs ? clip : []);
 const nodeOf = (id: string) => graph().nodes.find(n => n.id === id);
 
 export function nodeEditorOpen() { return !!open; }
 
 /** The shape node selected in the editor, if any: its handles are shown on the terrain. */
 export function selectedShapeNode(): { layer: Layer; node: UNode } | null {
-  if (!open || open.sel.size !== 1) return null;
-  const [id] = open.sel, n = open.layer.graph?.nodes.find(x => x.id === id);
-  return n?.op === 'shape' ? { layer: open.layer, node: n } : null;
+  const layer = open?.doc.layer;
+  if (!open || !layer || open.sel.size !== 1) return null;
+  const [id] = open.sel, n = layer.graph?.nodes.find(x => x.id === id);
+  return n?.op === 'shape' ? { layer, node: n } : null;
 }
 
 /** Moves or resizes a shape node from its handles on the terrain. Finish with app.commitGraph. */
 export function editShapeNode(app: App, layer: Layer, id: string, geo: ShapeGeo) {
   if (!layer.graph) return;
   const next = { ...layer.graph, nodes: layer.graph.nodes.map(n => (n.id === id ? { ...n, params: { ...geo } } : n)) };
-  if (open?.layer === layer) open.shown = next; // nothing in the editor shows the position: no redraw
+  if (open?.doc.layer === layer) open.shown = next; // nothing in the editor shows the position: no redraw
   app.editGraph(layer, next);
 }
 export function closeNodeEditor() {
@@ -128,10 +173,28 @@ export function closeNodeEditor() {
 /** Opens the editor for a node graph layer. */
 export function openNodeEditor(app: App, layer: Layer) {
   if (!layer.graph) return;
+  openGraphEditor(app, {
+    id: layer.id, defs: NODE_DEFS, layer,
+    title: () => `Nodes · ${layer.name}`, name: () => layer.name,
+    alive: a => !!a.t && a.t.layers.includes(layer) && !!layer.graph,
+    graph: () => layer.graph!,
+    edit: next => app.editGraph(layer, next),
+    commit: (before, label) => app.commitGraph(layer, before, label),
+    move: (next, before, undoLabel) => {
+      layer.graph = next;
+      if (undoLabel) app.pushOp(undoLabel, () => { layer.graph = before; }, () => { layer.graph = next; });
+      app.scheduleSave();
+    },
+  });
+}
+
+/** Opens the editor on any graph. */
+export function openGraphEditor(app: App, doc: GraphDoc) {
+  if (open) closeNodeEditor();
   A = app;
   ui = load('nodeEditorUi', ui);
-  const view = views.get(layer.id);
-  open = { layer, shown: null, sel: new Set(), wire: null, view: view ?? { x: 40, y: 40, k: 1 }, fitted: !!view };
+  const view = views.get(doc.id);
+  open = { doc, shown: null, sel: new Set(), wire: null, view: view ?? { x: 40, y: 40, k: 1 }, fitted: !!view };
   const el = root();
   el.innerHTML = shell();
   el.classList.add('show');
@@ -146,9 +209,10 @@ export function openNodeEditor(app: App, layer: Layer) {
 /** Keeps the editor in step with the document: redraws after undo, closes when its layer is gone. */
 export function syncNodeEditor(app: App) {
   if (!open) return;
-  const l = open.layer;
-  if (!app.t || !app.t.layers.includes(l) || !l.graph) { closeNodeEditor(); return; }
-  if (open.shown !== l.graph) render();
+  if (!open.doc.alive(app)) { closeNodeEditor(); return; }
+  if (open.shown !== graph()) render();
+  else q('.ne-title').textContent = open.doc.title(); // it may have been renamed
+  if (!open.sel.size && !open.wire && (open.doc.problems || open.doc.panel) && !root().querySelector('.ne-insp')?.contains(document.activeElement)) renderInspector(); // names and problems follow
   scheduleThumbs(); // the terrain below, a setting or a finished erosion may have changed what the nodes make
 }
 
@@ -182,7 +246,7 @@ function shell(): string {
 
 function renderLibrary() {
   const s = q<HTMLInputElement>('.ne-lib-q').value.trim().toLowerCase();
-  const hit = Object.entries(NODE_DEFS).filter(([, d]) => !s || `${d.label} ${d.group} ${d.tip}`.toLowerCase().includes(s));
+  const hit = listed().filter(([, d]) => !s || `${d.label} ${d.group} ${d.tip}`.toLowerCase().includes(s));
   const groups = [...new Set(hit.map(([, d]) => d.group))];
   q('.ne-lib-list').innerHTML = hit.length
     ? groups.map(gr => `<div class="menu-label">${gr}</div>${hit.filter(([, d]) => d.group === gr).map(([id, d]) => `<button class="ne-lib-item" data-lib="${id}" title="${esc(d.tip)}\nClick to add, or drag onto the canvas.">${esc(d.label)}</button>`).join('')}`).join('')
@@ -192,8 +256,8 @@ function renderLibrary() {
 function sizeOf(n: UNode): { w: number; h: number } {
   const b = root().querySelector<HTMLElement>(`.ne-nodes ${sel(n.id)}`);
   if (b?.offsetHeight) return { w: b.offsetWidth, h: b.offsetHeight };
-  const d = NODE_DEFS[n.op];
-  return { w: NW, h: HEAD + 6 + ROW * (d ? d.inputs.length + (d.selects?.length ?? 0) + slidersOf(d, A.t).length : 2) };
+  const d = defs()[n.op];
+  return { w: NW, h: HEAD + 6 + ROW * (d ? d.inputs.length + (d.selects?.length ?? 0) + (d.fields?.length ?? 0) + slidersOf(d, A.t).length : 2) };
 }
 function bounds(nodes: UNode[]): { x0: number; y0: number; x1: number; y1: number } | null {
   if (!nodes.length) return null;
@@ -212,7 +276,7 @@ function render() {
   // the field being typed in keeps the keyboard
   const focus = document.activeElement as HTMLElement | null, had = !!focus && el.contains(focus);
   const key = had && focus!.dataset.nk ? `${focus!.closest('.ne-insp') ? '.ne-insp' : `.ne-nodes ${sel((focus!.closest('[data-n]') as HTMLElement | null)?.dataset.n ?? '')}`} [data-nk="${focus!.dataset.nk}"]${focus!.matches('[type=number]') ? '[type=number]' : focus!.matches('[type=range]') ? '[type=range]' : ''}` : '';
-  q('.ne-title').textContent = `Nodes · ${st.layer.name}`;
+  q('.ne-title').textContent = st.doc.title();
   q('.ne-nodes').innerHTML = g.nodes.map(n => nodeHtml(n, g, live.has(n.id), st.sel.has(n.id), A.t)).join('');
   drawWires();
   renderInspector();
@@ -233,20 +297,28 @@ function drawWires(pos?: Pos, hide?: WireRef) {
 }
 
 function nodeHtml(n: UNode, g: NodeGraph, live: boolean, on: boolean, t: Terrain | null): string {
-  const d = NODE_DEFS[n.op], id = esc(n.id), box = `data-n="${id}" style="left:${n.x}px;top:${n.y}px;width:${NW}px"`;
+  const d = defs()[n.op], id = esc(n.id), fixed = !!open!.doc.fixedOut, box = `data-n="${id}" style="left:${n.x}px;top:${n.y}px;width:${NW}px"`;
   if (!d) return `<div class="ne-node unknown${on ? ' sel' : ''}" ${box}><div class="ne-head"><b>${esc(n.op)}</b></div><p class="muted small">This version does not know this node.</p></div>`;
   const result = g.out === n.id;
   return `<div class="ne-node${on ? ' sel' : ''}${live ? '' : ' idle'}${result ? ' result' : ''}" ${box}>
     <div class="ne-head" title="${esc(d.tip)}"><b>${esc(d.label)}</b>
-      <button class="ne-res${result ? ' on' : ''}" data-result="${id}" title="${result ? 'This node is the layer\'s result' : 'Make this node the layer\'s result'}">${result ? 'Result' : 'Set result'}</button>
-      <i class="ne-port out" data-out="${id}" title="Drag to an input to connect"></i></div>
-    ${d.inputs.map((name, k) => `<div class="ne-in"><i class="ne-port in${n.in[k] ? ' on' : ''}" data-in="${id}" data-port="${k}" title="${n.in[k] ? 'Drag away to disconnect, or onto another input to move the wire' : 'Drag to a node to connect'}"></i>${name}</div>`).join('')}
+      ${fixed ? '' : `<button class="ne-res${result ? ' on' : ''}" data-result="${id}" title="${result ? 'This node is the layer\'s result' : 'Make this node the layer\'s result'}">${result ? 'Result' : 'Set result'}</button>`}
+      ${fixed && result ? '' : `<i class="ne-port out" data-out="${id}" ${d.outType ? `data-t="${d.outType}"` : ''} title="Drag to an input to connect"></i>`}</div>
+    ${d.inputs.map((name, k) => `<div class="ne-in"><i class="ne-port in${n.in[k] ? ' on' : ''}" data-in="${id}" data-port="${k}" ${d.inTypes?.[k] ? `data-t="${d.inTypes[k]}"` : ''} title="${n.in[k] ? 'Drag away to disconnect, or onto another input to move the wire' : 'Drag to a node to connect'}"></i>${name}</div>`).join('')}
     ${(d.selects ?? []).map(s => `<label class="ne-row"><span>${s.label}</span><select data-nk="${s.k}">${s.options.map(([v, l]) => `<option value="${v}" ${String(n.params[s.k]) === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`).join('')}
     ${slidersOf(d, t).map(s => { const v = Number(n.params[s.k] ?? d.defaults[s.k]); return `<label class="ne-row" title="${s.label}"><span>${s.label}</span><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${v}" data-nk="${s.k}"><output data-ok="${s.k}">${(s.fmt ?? String)(v)}</output></label>`; }).join('')}
+    ${(d.fields ?? []).map(f => `<label class="ne-row" title="${esc(f.tip ?? f.label)}"><span>${f.label}</span>${fieldHtml(f, n, d)}</label>`).join('')}
     ${d.note ? `<p class="muted small">${d.note}</p>` : ''}
-    ${ui.thumbs && t ? thumbHtml(n.id, t, 'ne-thumb') : ''}
+    ${ui.thumbs && t && open!.doc.layer ? thumbHtml(n.id, t, 'ne-thumb') : ''}
   </div>`;
 }
+
+const fieldHtml = (f: Field, n: UNode, d: NodeDef) => {
+  const v = n.params[f.k] ?? d.defaults[f.k] ?? '';
+  return f.kind === 'color' ? `<input type="color" value="${/^#[0-9a-f]{6}$/i.test(v) ? v : '#808080'}" data-nk="${f.k}" aria-label="${f.label}">`
+    : f.kind === 'number' ? `<input type="number" step="any" value="${Number.isFinite(Number(v)) ? +Number(v).toFixed(6) : 0}" data-nk="${f.k}" aria-label="${f.label}">`
+      : `<input type="text" value="${esc(String(v))}" data-nk="${f.k}" spellcheck="false" aria-label="${f.label}">`;
+};
 
 // ------------------------------------------------------------------ previews
 /** Longest side of a preview, in samples. */
@@ -287,7 +359,7 @@ function blitThumbs(only?: string) {
 }
 /** Redraws every preview soon: a few times a second while a slider moves, and never for long at a time. */
 function scheduleThumbs() {
-  if (!open || (!ui.thumbs && !ui.insp)) return;
+  if (!open || !open.doc.layer || (!ui.thumbs && !ui.insp)) return;
   thumbQueue = []; // what is being drawn is out of date: start over
   if (thumbTimer) return;
   thumbTimer = window.setTimeout(() => {
@@ -302,13 +374,14 @@ function scheduleThumbs() {
 }
 function drawThumbs() {
   const t = A.t, start = performance.now();
-  if (!open || !t || !t.layers.includes(open.layer)) { thumbQueue = []; return; }
+  const layer = open?.doc.layer;
+  if (!open || !t || !layer || !t.layers.includes(layer)) { thumbQueue = []; return; }
   const [cols, rows] = thumbSize(t);
   while (thumbQueue.length) {
     const id = thumbQueue.shift()!, n = nodeOf(id);
     try {
-      const s = n ? t.nodeSamples(open.layer, id, cols, rows) : null;
-      if (s) { paintThumb(id, s, cols, rows, NODE_DEFS[n!.op]?.group === 'Masks'); blitThumbs(id); }
+      const s = n ? t.nodeSamples(layer, id, cols, rows) : null;
+      if (s) { paintThumb(id, s, cols, rows, defs()[n!.op]?.group === 'Masks'); blitThumbs(id); }
     } catch (e) { console.error(e); }
     // a node nothing has worked out yet can take a while: let the page breathe before the next
     if (thumbQueue.length && performance.now() - start > 12) { window.setTimeout(() => { if (thumbQueue.length) drawThumbs(); }, 0); return; }
@@ -323,7 +396,7 @@ function renderInspector() {
   if (st.wire) {
     const to = byId.get(st.wire.to)!, from = byId.get(to.in[st.wire.port] ?? '');
     el.innerHTML = `<div class="ne-ihead"><b>Connection</b></div>
-      <p class="muted small">${esc(from ? labelOf(from) : '?')} feeds <b>${esc(NODE_DEFS[to.op]?.inputs[st.wire.port] ?? 'an input')}</b> of ${esc(labelOf(to))}.</p>
+      <p class="muted small">${esc(from ? labelOf(from) : '?')} feeds <b>${esc(defs()[to.op]?.inputs[st.wire.port] ?? 'an input')}</b> of ${esc(labelOf(to))}.</p>
       <div class="ne-ibtns">${btn('del', 'trash', 'Delete connection')}</div>`;
     return;
   }
@@ -336,10 +409,13 @@ function renderInspector() {
   const n = st.sel.size ? byId.get([...st.sel][0]) : undefined;
   if (!n) {
     const res = byId.get(g.out ?? ''), unused = g.nodes.length - live.size;
-    el.innerHTML = `<div class="ne-ihead"><b>${esc(st.layer.name)}</b><span class="ne-chip">Graph</span></div>
+    const probs = st.doc.problems?.() ?? [];
+    el.innerHTML = `<div class="ne-ihead"><b>${esc(st.doc.name())}</b><span class="ne-chip">Graph</span></div>
       <p class="muted small">${g.nodes.length} node${g.nodes.length === 1 ? '' : 's'}${unused ? `, ${unused} not used by the result (shown faded)` : ''}.</p>
-      ${res ? `<div class="ne-irow"><span>Result</span><button class="ne-link" data-goto="${esc(res.id)}">${esc(labelOf(res))}</button></div>`
+      ${probs.map(p => `<p class="ne-warn small">${esc(p)}</p>`).join('')}
+      ${st.doc.fixedOut ? '' : res ? `<div class="ne-irow"><span>Result</span><button class="ne-link" data-goto="${esc(res.id)}">${esc(labelOf(res))}</button></div>`
         : '<p class="ne-warn small">No node is the result, so this layer changes nothing. Right-click a node and choose Set as result.</p>'}
+      ${st.doc.panel?.() ?? ''}
       <h4>Shortcuts</h4>
       <dl class="ne-keys"><dt><kbd>Tab</kbd></dt><dd>Search and add a node</dd><dt><kbd>Right-click</kbd></dt><dd>What can be done here</dd>
         <dt><kbd>Shift</kbd> click</dt><dd>Add to the selection</dd><dt><kbd>Ctrl</kbd> <kbd>C</kbd><kbd>X</kbd><kbd>V</kbd><kbd>D</kbd></dt><dd>Copy, cut, paste, duplicate</dd>
@@ -348,18 +424,19 @@ function renderInspector() {
     return;
   }
   el.dataset.n = n.id;
-  const d = NODE_DEFS[n.op], result = g.out === n.id, t = A.t;
+  const d = defs()[n.op], result = g.out === n.id, t = A.t, fixed = !!st.doc.fixedOut;
   if (!d) { el.innerHTML = `<div class="ne-ihead"><b>${esc(n.op)}</b></div><p class="muted small">This version does not know this node. It feeds nothing until it is opened in a version that does.</p><div class="ne-ibtns">${btn('del', 'trash', 'Delete')}</div>`; return; }
   el.innerHTML = `<div class="ne-ihead"><b>${esc(d.label)}</b><span class="ne-chip">${d.group}</span></div>
     <p class="muted small">${esc(d.tip)}</p>
-    ${t ? thumbHtml(n.id, t, 'ne-preview') : ''}
-    <p class="small ${result || live.has(n.id) ? 'muted' : 'ne-warn'}">${result ? 'This node is the layer\'s result.' : live.has(n.id) ? 'Feeds the result.' : 'Not used: nothing leads from it to the result.'}</p>
+    ${t && st.doc.layer ? thumbHtml(n.id, t, 'ne-preview') : ''}
+    <p class="small ${result || live.has(n.id) ? 'muted' : 'ne-warn'}">${result ? (fixed ? 'This is what the graph gives.' : 'This node is the layer\'s result.') : live.has(n.id) ? 'Feeds the result.' : 'Not used: nothing leads from it to the result.'}</p>
     ${d.inputs.length ? `<h4>Inputs</h4>${d.inputs.map((name, k) => { const s = byId.get(n.in[k] ?? ''); return `<div class="ne-irow"><span>${name}</span>${s ? `<button class="ne-link" data-goto="${esc(s.id)}" title="Select this node">${esc(labelOf(s))}</button><button class="mini" data-unplug="${k}" title="Disconnect">${icon('close', 12)}</button>` : '<i class="muted">not connected</i>'}</div>`; }).join('')}` : ''}
-    ${(d.selects?.length ?? 0) + slidersOf(d, A.t).length ? '<h4>Settings</h4>' : ''}
+    ${(d.selects?.length ?? 0) + (d.fields?.length ?? 0) + slidersOf(d, A.t).length ? '<h4>Settings</h4>' : ''}
     ${(d.selects ?? []).map(s => `<label class="ne-irow"><span>${s.label}</span><select data-nk="${s.k}">${s.options.map(([v, l]) => `<option value="${v}" ${String(n.params[s.k]) === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`).join('')}
     ${slidersOf(d, A.t).map(s => { const v = Number(n.params[s.k] ?? d.defaults[s.k]); return `<div class="ne-prow"><span>${s.label}</span><input type="number" min="${s.min}" max="${s.max}" step="${s.step}" value="${+v.toFixed(4)}" data-nk="${s.k}" aria-label="${s.label}"><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${v}" data-nk="${s.k}" aria-label="${s.label}"></div>`; }).join('')}
+    ${(d.fields ?? []).map(f => `<label class="ne-irow" title="${esc(f.tip ?? f.label)}"><span>${f.label}</span>${fieldHtml(f, n, d)}</label>`).join('')}
     ${d.note ? `<p class="muted small">${d.note}</p>` : ''}
-    <div class="ne-ibtns">${btn('result', 'target', 'Set as result', result)}${n.op === 'shape' || !Object.keys(d.defaults).length ? '' : btn('reset', 'refresh', 'Reset', false, 'Put every setting back to where it started')}${btn('dup', 'duplicate', 'Duplicate')}${btn('del', 'trash', 'Delete')}</div>`;
+    <div class="ne-ibtns">${fixed ? '' : btn('result', 'target', 'Set as result', result)}${n.op === 'shape' || !Object.keys(d.defaults).length ? '' : btn('reset', 'refresh', 'Reset', false, 'Put every setting back to where it started')}${fixed && result ? '' : btn('dup', 'duplicate', 'Duplicate') + btn('del', 'trash', 'Delete')}</div>`;
 }
 
 /** Buttons and counts that follow the selection and the panels. */
@@ -389,7 +466,7 @@ function applyView() {
   vp.style.backgroundSize = `${dots}px ${dots}px`;
   vp.style.backgroundPosition = `${v.x}px ${v.y}px`;
   q('.ne-zoom').textContent = `${Math.round(v.k * 100)}%`;
-  views.set(st.layer.id, v);
+  views.set(st.doc.id, v);
   drawMap();
 }
 /** Zooms to k, keeping the point (cx, cy) of the canvas where it is. */
@@ -488,7 +565,7 @@ function palette(x: number, y: number, filter: Filter, pick: (op: string) => voi
   closeMenus();
   const m = h(`<div class="menu open ne-menu ne-palette"><div class="ne-search">${icon('search', 14)}<input type="text" placeholder="Search nodes…" spellcheck="false" aria-label="Search nodes"></div><div class="ne-pal-list"></div></div>`);
   const input = m.querySelector('input')!, list = m.querySelector<HTMLElement>('.ne-pal-list')!;
-  const all = Object.entries(NODE_DEFS).filter(([, d]) => filter(d));
+  const all = listed().filter(([, d]) => filter(d));
   let hits = all, cur = 0;
   const choose = (op?: string) => { if (!op) return; closeMenus(); if (open) { root().focus({ preventScroll: true }); pick(op); } };
   const draw = () => {
@@ -514,9 +591,9 @@ function palette(x: number, y: number, filter: Filter, pick: (op: string) => voi
 
 /** Menu entries that add a node: a search, then every kind by group. */
 function addItems(x: number, y: number, filter: Filter, pick: (op: string) => void): MItem[] {
-  const defs = Object.entries(NODE_DEFS).filter(([, d]) => filter(d));
+  const ds = listed().filter(([, d]) => filter(d));
   return [{ label: 'Search…', ico: 'search', kbd: 'Tab', run: () => palette(x, y, filter, pick) },
-    ...[...new Set(defs.map(([, d]) => d.group))].map(gr => ({ label: gr, sub: defs.filter(([, d]) => d.group === gr).map(([id, d]) => ({ label: d.label, hint: d.tip, run: () => pick(id) })) }))];
+    ...[...new Set(ds.map(([, d]) => d.group))].map(gr => ({ label: gr, sub: ds.filter(([, d]) => d.group === gr).map(([id, d]) => ({ label: d.label, hint: d.tip, run: () => pick(id) })) }))];
 }
 
 // ------------------------------------------------------------------ edits
@@ -525,23 +602,28 @@ function apply(next: NodeGraph | null, label: string) {
   if (!open || !next) return;
   const before = graph();
   if (next === before) return;
-  A.editGraph(open.layer, next);
-  A.commitGraph(open.layer, before, label);
+  open.doc.edit(next);
+  open.doc.commit(before, label);
 }
+/** Connects two nodes if the graph allows it; null (and `refusal` says why, unless it is a loop) if not. */
+let refusal = '';
+function link(g: NodeGraph, from: string, to: string, port: number): NodeGraph | null {
+  refusal = open!.doc.refuse?.(g, from, to, port) ?? '';
+  return refusal ? null : connect(g, from, to, port);
+}
+/** The selection without the node that has to stay. */
+const free = (ids: Iterable<string>) => { const g = graph(); return [...ids].filter(id => !(open!.doc.fixedOut && id === g.out)); };
 /** Moves nodes: nothing in the terrain changes, so nothing is worked out again. */
 function relayout(next: NodeGraph, undoLabel?: string) {
-  const l = open!.layer, before = l.graph!;
-  l.graph = next;
-  if (undoLabel) A.pushOp(undoLabel, () => { l.graph = before; }, () => { l.graph = next; });
-  A.scheduleSave();
+  open!.doc.move(next, graph(), undoLabel);
   syncNodeEditor(A);
 }
 
 interface Link { from?: string; to?: WireRef; onWire?: WireRef }
 /** Adds a node at a place on the canvas, wired up as `link` says, and selects it. */
 function addNode(op: string, p: Pt, link: Link = {}) {
-  const def = NODE_DEFS[op], before = graph(), t = A.t!;
-  if (!def) return;
+  const def = defs()[op], before = graph(), t = A.t!;
+  if (!def || (def.hidden && before.nodes.some(n => n.op === op))) return;
   // a shape starts in the middle of the terrain, at a size that suits it
   const params = op === 'shape' ? { ...geoOf(newShape('plateau', (t.w - 1) * t.cell, (t.h - 1) * t.cell)) } : { ...def.defaults };
   let x = snap(p[0]), y = snap(p[1]);
@@ -557,14 +639,18 @@ function deleteSelection() {
   const st = open!, g = graph();
   if (st.wire) { const w = st.wire; st.wire = null; apply(connect(g, null, w.to, w.port), 'Disconnect'); return; }
   if (!st.sel.size) return;
-  const ids = [...st.sel];
+  const ids = free(st.sel);
+  if (!ids.length) { toast('The output is part of every graph: it stays'); return; }
   st.sel = new Set();
   apply(removeNodes(g, ids), ids.length > 1 ? `Delete ${ids.length} nodes` : 'Delete node');
 }
 function copySelection(): boolean {
   const st = open!;
   if (!st.sel.size) return false;
-  clip = graph().nodes.filter(n => st.sel.has(n.id)).map(n => structuredClone(n));
+  const ids = new Set(free(st.sel));
+  if (!ids.size) return false;
+  clip = graph().nodes.filter(n => ids.has(n.id)).map(n => structuredClone(n));
+  clipDefs = st.doc.defs;
   toast(clip.length > 1 ? `${clip.length} nodes copied` : 'Node copied');
   return true;
 }
@@ -574,18 +660,19 @@ function addCopies(ns: UNode[], label: string) {
   apply({ ...g, nodes: [...g.nodes, ...ns] }, label);
 }
 function paste(p?: Pt) {
+  const clip = pasteable();
   if (!clip.length) return;
   const have = new Set(graph().nodes.map(n => n.id)), [x, y] = p ?? last?.world ?? centre();
   const bx = Math.min(...clip.map(n => n.x)), by = Math.min(...clip.map(n => n.y));
   addCopies(cloneNodes(clip, snap(x - bx), snap(y - by), id => have.has(id)), clip.length > 1 ? 'Paste nodes' : 'Paste node');
 }
 function duplicateSelection() {
-  const st = open!, ns = graph().nodes.filter(n => st.sel.has(n.id));
+  const ids = new Set(free(open!.sel)), ns = graph().nodes.filter(n => ids.has(n.id));
   if (ns.length) addCopies(cloneNodes(ns, GRID * 3, GRID * 3), ns.length > 1 ? 'Duplicate nodes' : 'Duplicate node');
 }
-function setResult(id: string) { const g = graph(); if (g.out !== id) apply({ ...g, out: id }, 'Set result node'); }
+function setResult(id: string) { const g = graph(); if (!open!.doc.fixedOut && g.out !== id) apply({ ...g, out: id }, 'Set result node'); }
 function resetNode(id: string) {
-  const g = graph(), n = nodeOf(id), d = n && NODE_DEFS[n.op];
+  const g = graph(), n = nodeOf(id), d = n && defs()[n.op];
   if (n && d && n.op !== 'shape') apply({ ...g, nodes: g.nodes.map(x => (x.id === id ? { ...x, params: { ...d.defaults } } : x)) }, 'Reset node');
 }
 function tidyUp() { const g = graph(); relayout(tidy(g, sizeOf), 'Tidy up nodes'); fit(); }
@@ -602,7 +689,7 @@ function contextMenu(e: MouseEvent) {
   const inp = tg.closest('[data-in]') as HTMLElement | null, out = tg.closest('[data-out]') as HTMLElement | null;
   const wireEl = tg.closest('.ne-wire') as HTMLElement | null, box = tg.closest('.ne-node') as HTMLElement | null;
   if (inp) {
-    const to: WireRef = { to: inp.dataset.in!, port: Number(inp.dataset.port) }, n = nodeOf(to.to)!, name = NODE_DEFS[n.op]?.inputs[to.port] ?? 'input';
+    const to: WireRef = { to: inp.dataset.in!, port: Number(inp.dataset.port) }, n = nodeOf(to.to)!, name = defs()[n.op]?.inputs[to.port] ?? 'input';
     showMenu(x, y, [
       { label: 'Disconnect', ico: 'unlink', off: !n.in[to.port], run: () => apply(connect(graph(), null, to.to, to.port), 'Disconnect') }, null,
       { head: `Add a node into ${name}` }, ...addItems(x, y, any, op => addNode(op, [n.x - NW - 60, inPort(n, to.port)[1] - HEAD / 2], { to })),
@@ -613,7 +700,7 @@ function contextMenu(e: MouseEvent) {
     const id = out.dataset.out!, n = nodeOf(id)!, fed = consumers(g, id);
     showMenu(x, y, [
       { head: 'Add a node after this one' }, ...addItems(x, y, takesInput, op => addNode(op, [n.x + NW + 60, n.y], { from: id })), null,
-      { label: 'Set as result', ico: 'target', off: g.out === id, run: () => setResult(id) },
+      ...(st.doc.fixedOut ? [] : [{ label: 'Set as result', ico: 'target', off: g.out === id, run: () => setResult(id) }] as MItem[]),
       { label: fed.length > 1 ? `Disconnect ${fed.length} outputs` : 'Disconnect output', ico: 'unlink', off: !fed.length, run: () => { const cur = graph(); apply({ ...cur, nodes: cur.nodes.map(m => (m.in.includes(id) ? { ...m, in: m.in.map(v => (v === id ? null : v)) } : m)) }, 'Disconnect'); } },
     ]);
     return;
@@ -630,26 +717,26 @@ function contextMenu(e: MouseEvent) {
   if (box) {
     const id = box.dataset.n!;
     if (!st.sel.has(id) || st.wire) select([id]);
-    const many = st.sel.size > 1, n = nodeOf(id)!, d = NODE_DEFS[n.op], ids = [...st.sel];
+    const many = st.sel.size > 1, n = nodeOf(id)!, d = defs()[n.op], ids = [...st.sel], stays = !!st.doc.fixedOut && !many && g.out === id;
     const wired = g.nodes.some(m => m.in.some(v => v && st.sel.has(v) !== st.sel.has(m.id)));
     showMenu(x, y, [
-      ...(many ? [] : [{ label: 'Set as result', ico: 'target', off: g.out === id, run: () => setResult(id) }, null] as MItem[]),
-      { label: 'Duplicate', ico: 'duplicate', kbd: 'Ctrl+D', run: duplicateSelection },
-      { label: 'Copy', ico: 'copy', kbd: 'Ctrl+C', run: () => { copySelection(); } },
-      { label: 'Cut', ico: 'scissors', kbd: 'Ctrl+X', run: () => { if (copySelection()) deleteSelection(); } }, null,
+      ...(many || st.doc.fixedOut ? [] : [{ label: 'Set as result', ico: 'target', off: g.out === id, run: () => setResult(id) }, null] as MItem[]),
+      { label: 'Duplicate', ico: 'duplicate', kbd: 'Ctrl+D', off: stays, run: duplicateSelection },
+      { label: 'Copy', ico: 'copy', kbd: 'Ctrl+C', off: stays, run: () => { copySelection(); } },
+      { label: 'Cut', ico: 'scissors', kbd: 'Ctrl+X', off: stays, run: () => { if (copySelection()) deleteSelection(); } }, null,
       { label: many ? 'Disconnect from the rest' : 'Disconnect', ico: 'unlink', off: !wired, hint: 'Takes off every wire into and out of the selection', run: () => apply(isolate(graph(), ids), 'Disconnect') },
       ...(many || !d ? [] : [
-        { label: 'Remove, keep the wiring', ico: 'merge', off: !d.inputs.length, hint: 'Whatever this node fed is fed by its first input instead', run: () => { open!.sel = new Set(); apply(dissolveNode(graph(), id), 'Remove node'); } },
+        { label: 'Remove, keep the wiring', ico: 'merge', off: !d.inputs.length || stays, hint: 'Whatever this node fed is fed by its first input instead', run: () => { open!.sel = new Set(); apply(dissolveNode(graph(), id), 'Remove node'); } },
         { label: 'Reset settings', ico: 'refresh', off: n.op === 'shape' || !Object.keys(d.defaults).length, run: () => resetNode(id) },
       ] as MItem[]),
       { label: many ? 'Frame selection' : 'Frame', ico: 'frame', kbd: 'F', run: () => fit(open!.sel) }, null,
-      { label: many ? `Delete ${st.sel.size} nodes` : 'Delete', ico: 'trash', kbd: 'Del', danger: true, run: deleteSelection },
+      { label: many ? `Delete ${st.sel.size} nodes` : 'Delete', ico: 'trash', kbd: 'Del', danger: true, off: stays, run: deleteSelection },
     ]);
     return;
   }
   showMenu(x, y, [
     { head: 'Add a node' }, ...addItems(x, y, any, op => addNode(op, p)), null,
-    { label: clip.length > 1 ? `Paste ${clip.length} nodes` : 'Paste', ico: 'copy', kbd: 'Ctrl+V', off: !clip.length, run: () => paste(p) },
+    { label: pasteable().length > 1 ? `Paste ${pasteable().length} nodes` : 'Paste', ico: 'copy', kbd: 'Ctrl+V', off: !pasteable().length, run: () => paste(p) },
     { label: 'Select all', kbd: 'Ctrl+A', off: !g.nodes.length, run: () => select(graph().nodes.map(n => n.id)) }, null,
     { label: 'Frame everything', ico: 'frame', kbd: 'Home', off: !g.nodes.length, run: () => fit() },
     { label: 'Tidy up', ico: 'tidy', off: g.nodes.length < 2, hint: 'Lays the nodes out in columns, in the order they are worked out', run: tidyUp },
@@ -758,20 +845,22 @@ function bind(el: HTMLElement) {
     if (tg.classList.contains('ne-lib-q')) { renderLibrary(); return; }
     const id = (tg.closest('[data-n]') as HTMLElement | null)?.dataset.n, k = tg.dataset.nk;
     if (!id || !k || tg.type !== 'range') return;
-    const before = graph(), n = nodeOf(id)!, def = NODE_DEFS[n.op], d = def ? slidersOf(def, A.t).find(s => s.k === k) : undefined;
+    const before = graph(), n = nodeOf(id)!, def = defs()[n.op], d = def ? slidersOf(def, A.t).find(s => s.k === k) : undefined;
     sliderStart ??= before;
     const next = setParam(before, id, k, Number(tg.value));
     open.shown = next; // the slider under the pointer stays: no redraw
-    A.editGraph(open.layer, next);
+    open.doc.edit(next);
     el.querySelectorAll<HTMLInputElement>(`${sel(id)} [data-nk="${k}"]`).forEach(x => { if (x !== tg) x.value = tg.value; });
     el.querySelectorAll(`${sel(id)} output[data-ok="${k}"]`).forEach(o => { o.textContent = (d?.fmt ?? String)(Number(tg.value)); });
   });
   el.addEventListener('change', e => {
     if (!open) return;
     const tg = e.target as HTMLInputElement;
+    if (tg.dataset.meta) { open.doc.meta?.(tg.dataset.meta, tg.value); return; }
     const id = (tg.closest('[data-n]') as HTMLElement | null)?.dataset.n, k = tg.dataset.nk;
     if (!id || !k) return;
-    if (tg.tagName === 'SELECT') {
+    if (tg.type === 'text' || tg.type === 'color') apply(setParam(graph(), id, k, tg.value.trim()), 'Node setting');
+    else if (tg.tagName === 'SELECT') {
       const before = graph();
       // a generator's kind brings its own settings along
       const params = (n: UNode) => (n.op === 'generate' && k === 'preset' ? { ...defaultGen(tg.value as any, Number(n.params.seed) || 1) } : { ...n.params, [k]: tg.value });
@@ -779,8 +868,8 @@ function bind(el: HTMLElement) {
     } else if (tg.type === 'number') {
       const v = Number(tg.value);
       if (tg.value === '' || !Number.isFinite(v)) { open.shown = null; syncNodeEditor(A); return; }
-      apply(setParam(graph(), id, k, clamp(v, Number(tg.min), Number(tg.max))), 'Node setting');
-    } else if (sliderStart) { const before = sliderStart; sliderStart = null; open.shown = graph(); A.commitGraph(open.layer, before, 'Node setting'); }
+      apply(setParam(graph(), id, k, tg.min === '' ? v : clamp(v, Number(tg.min), Number(tg.max))), 'Node setting');
+    } else if (sliderStart) { const before = sliderStart; sliderStart = null; open.shown = graph(); open.doc.commit(before, 'Node setting'); }
   });
 
   // ---- keyboard: while the editor has it, keys are the editor's
@@ -887,21 +976,21 @@ function bind(el: HTMLElement) {
       const p = toWorld(ev), inside = !!under(ev, '.ne-view') && !under(ev, '.ne-map');
       const base = lift ? connect(g, null, lift.to, lift.port)! : g; // the picked-up wire has left its input
       const label = lift ? 'Move connection' : 'Connect nodes';
-      const finish = (next: NodeGraph | null) => { if (next) apply(next, label); else { A.toastLoop(); drawWires(); } };
+      const finish = (next: NodeGraph | null) => { if (next) apply(next, label); else { if (refusal) toast(refusal, 'err'); else A.toastLoop(); drawWires(); } };
       if ('from' in end) {
         const port = under(ev, '[data-in]'), box = under(ev, '.ne-node');
-        if (port) { finish(connect(base, end.from, port.dataset.in!, Number(port.dataset.port))); return; }
+        if (port) { finish(link(base, end.from, port.dataset.in!, Number(port.dataset.port))); return; }
         if (box && box.dataset.n !== end.from) {
           // onto a node: its first free input, or its first
-          const n = nodeOf(box.dataset.n!)!, free = n.in.findIndex(v => !v);
-          if (n.in.length) { finish(connect(base, end.from, n.id, free < 0 ? 0 : free)); return; }
+          const n = nodeOf(box.dataset.n!)!, spare = n.in.findIndex(v => !v);
+          if (n.in.length) { finish(link(base, end.from, n.id, spare < 0 ? 0 : spare)); return; }
         }
         if (lift) { apply(base, 'Disconnect'); return; }
         if (inside && !box) palette(ev.clientX, ev.clientY, takesInput, op => addNode(op, [p[0], p[1] - HEAD - ROW / 2], { from: end.from }));
         return;
       }
       const src = under(ev, '.ne-node');
-      if (src) { if (src.dataset.n !== end.into.to) finish(connect(base, src.dataset.n!, end.into.to, end.into.port)); return; }
+      if (src) { if (src.dataset.n !== end.into.to) finish(link(base, src.dataset.n!, end.into.to, end.into.port)); return; }
       if (inside) palette(ev.clientX, ev.clientY, any, op => addNode(op, [p[0] - NW, p[1] - HEAD / 2], { to: end.into }));
     });
   };
@@ -910,7 +999,7 @@ function bind(el: HTMLElement) {
   const dragLibrary = (e: PointerEvent, op: string) => {
     let ghost: HTMLElement | null = null;
     track(e, ev => {
-      if (!ghost) { ghost = h(`<div class="ne-ghost">${esc(NODE_DEFS[op].label)}</div>`); document.body.appendChild(ghost); }
+      if (!ghost) { ghost = h(`<div class="ne-ghost">${esc(defs()[op].label)}</div>`); document.body.appendChild(ghost); }
       ghost.style.left = `${ev.clientX + 10}px`; ghost.style.top = `${ev.clientY + 8}px`;
     }, (ev, moved) => {
       ghost?.remove();

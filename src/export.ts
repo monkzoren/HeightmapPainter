@@ -1,6 +1,7 @@
 // Export: heightmaps for engines, meshes, derived maps and the surface layers.
 
 import type { App } from './app';
+import { compileType } from './core/surftype';
 import { resample, type Terrain } from './core/terrain';
 import { encodeOBJ, encodePNG16, encodePNG8, encodeRaw16, encodeRaw32, normalMap, zipStore } from './io/formats';
 
@@ -120,11 +121,14 @@ export async function runExport(app: App, cfg: ExportConfig): Promise<string[]> 
       case 'satellite': await write(`${cfg.base}_Satellite.png`, await surfacePNG(app, 20, 3)); break;
       case 'splat': await write(`${cfg.base}_Splat.png`, await surfacePNG(app, 2, 3)); break;
       case 'index': await write(`${cfg.base}_Index.png`, await surfacePNG(app, 9, 1)); break;
-      case 'weights':
-        await write(`${cfg.base}_Weight_Silt.png`, await surfacePNG(app, 3, 1));
-        await write(`${cfg.base}_Weight_Debris.png`, await surfacePNG(app, 4, 1));
-        await write(`${cfg.base}_Weight_Bedrock.png`, await surfacePNG(app, 5, 1));
+      case 'weights': {
+        // the two old models keep the file names they always had; other surface types name their own weights
+        const st = app.surfType, wn = compileType(st).models.length ? ['Silt', 'Debris', 'Bedrock'] : st.weights.map(n => n.replace(/[^A-Za-z0-9]+/g, '_'));
+        await write(`${cfg.base}_Weight_${wn[0]}.png`, await surfacePNG(app, 3, 1));
+        await write(`${cfg.base}_Weight_${wn[1]}.png`, await surfacePNG(app, 4, 1));
+        await write(`${cfg.base}_Weight_${wn[2]}.png`, await surfacePNG(app, 5, 1));
         break;
+      }
       case 'houdini': await write(def.file(cfg.base), await houdiniZip(app, cfg.base)); break;
     }
   }

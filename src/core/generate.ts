@@ -33,6 +33,8 @@ export interface GenParams {
   cover?: number;
   /** Dunes: direction the wind blows from, degrees (0 = north). */
   windDir?: number;
+  /** Dunes: how much megadune lies under the small dunes. Set, the dunes are a dunescape in two sizes. */
+  mega?: number;
   /** World size and height range of the target terrain (dunes are simulated at true scale). */
   world?: number;
   range?: number;
@@ -44,7 +46,7 @@ export const PRESETS: { id: Preset; label: string; p: Partial<GenParams>; as?: P
   { id: 'mountains', label: 'Mountains', p: { scale: 1.8, detail: 8, roughness: 0.48, kind: 'ridged', warp: 0.5, falloff: 0, terraces: 0, base: 0.05, height: 0.7 } },
   { id: 'alps', label: 'Alpine peaks', p: { scale: 2.2, detail: 9, roughness: 0.5, kind: 'ridged', warp: 0.8, falloff: 0, terraces: 0, base: 0.02, height: 0.85 } },
   // dunes: scale = dune size, detail = maturity, roughness = sand supply, warp = wind spread (see duneTerrain)
-  { id: 'dunes', label: 'Dunes', p: { scale: 1, detail: 6, roughness: 0.55, kind: 'fbm', warp: 0.15, falloff: 0, terraces: 0, base: 0.05, height: 0.25, windDir: 300 } },
+  { id: 'dunes', label: 'Dunes', p: { scale: 1, detail: 6, roughness: 0.55, kind: 'fbm', warp: 0.15, falloff: 0, terraces: 0, base: 0.05, height: 0.25, windDir: 300, mega: 0.5 } },
   { id: 'jebels', label: 'Jebels (Wadi Rum)', p: { scale: 1.9, detail: 4, roughness: 0.75, kind: 'fbm', warp: 0.6, falloff: 0, terraces: 0, base: 0.05, height: 0.45, cover: 0.36, windDir: 350 } },
   { id: 'mesas', label: 'Desert mesas', p: { scale: 3.2, detail: 7, roughness: 0.5, kind: 'fbm', warp: 0.3, falloff: 0, terraces: 0, base: 0.05, height: 0.4 } },
   { id: 'canyons', label: 'Canyons', p: { scale: 2.5, detail: 7, roughness: 0.5, kind: 'billow', warp: 0.9, falloff: 0, terraces: 7, base: 0.1, height: 0.6 } },
@@ -65,11 +67,11 @@ export const PRESETS: { id: Preset; label: string; p: Partial<GenParams>; as?: P
   { id: 'badlands', label: 'Badlands', group: 'Drylands', tip: 'Soft banded rock cut into a maze of gullies and knife ridges',
     p: { scale: 3.5, detail: 9, roughness: 0.55, kind: 'fbm', warp: 0.5, falloff: 0, terraces: 0, base: 0.06, height: 0.35, erode: 1 } },
   { id: 'barchans', label: 'Barchan dunes', as: 'dunes', group: 'Drylands', tip: 'Separate crescent dunes marching over a bare floor: little sand, steady wind',
-    p: { scale: 1, detail: 7, roughness: 0.27, kind: 'fbm', warp: 0.1, falloff: 0, terraces: 0, base: 0.05, height: 0.25, windDir: 300 } },
+    p: { scale: 1, detail: 8, roughness: 0.27, kind: 'fbm', warp: 0.1, falloff: 0, terraces: 0, base: 0.05, height: 0.25, windDir: 300, mega: 0 } },
   { id: 'seif', label: 'Linear dunes', as: 'dunes', group: 'Drylands', tip: 'Long ridges along the wind, as in the Namib or the Simpson Desert: winds from two quarters',
-    p: { scale: 1.2, detail: 8, roughness: 0.5, kind: 'fbm', warp: 1.2, falloff: 0, terraces: 0, base: 0.05, height: 0.3, windDir: 300 } },
+    p: { scale: 1.2, detail: 8, roughness: 0.5, kind: 'fbm', warp: 1.2, falloff: 0, terraces: 0, base: 0.05, height: 0.3, windDir: 300, mega: 0.4 } },
   { id: 'erg', label: 'Sand sea', as: 'dunes', group: 'Drylands', tip: 'A full erg: large dunes shoulder to shoulder with no bare floor between them',
-    p: { scale: 1.8, detail: 9, roughness: 0.78, kind: 'fbm', warp: 0.4, falloff: 0, terraces: 0, base: 0.05, height: 0.35, windDir: 300 } },
+    p: { scale: 1, detail: 9, roughness: 0.78, kind: 'fbm', warp: 0.4, falloff: 0, terraces: 0, base: 0.05, height: 0.25, windDir: 300, mega: 1 } },
   { id: 'craters', label: 'Cratered plain', group: 'Other worlds', tip: 'Impact craters of every size, bowls with raised rims: the Moon, Mercury, old Martian highlands',
     p: { scale: 3, detail: 5, roughness: 0.45, kind: 'fbm', warp: 0.2, falloff: 0, terraces: 0, base: 0.2, height: 0.45, erode: 0 } },
   { id: 'flat', label: 'Flat', p: { base: 0.25, height: 0 } },
@@ -271,12 +273,63 @@ export const duneSettings = (p: GenParams) => ({
 });
 
 /**
+ * A dunescape in two sizes, both from the slab model and both sized in metres: small dunes
+ * (4 m cells: crests some 60–150 m apart, a few metres high) riding on megadunes (14 m cells:
+ * ridges some 400–700 m apart, tens of metres high), as in a real sand sea. The small dunes die out
+ * on the slip faces of the large ones, and both swell and fade across the map. Each size is a
+ * periodic tile laid over the world, bent by a slow warp so the repeat does not show.
+ *
+ * scale = dune size, detail = maturity, roughness = sand supply, warp = wind spread, mega = how
+ * much megadune there is under the small dunes.
+ */
+function dunescape(w: number, h: number, p: GenParams, prog?: (f: number) => void): Float32Array {
+  const L = Math.max(w, h), world = p.world ?? 2016, range = p.range ?? 512, px = world / L;
+  const sc = Math.max(0.25, p.scale), ds = duneSettings(p), mega = Math.max(0, p.mega ?? 0);
+  const quick = L <= 300, cap = L <= 128 ? 64 : quick ? 128 : 512;
+  const tile = (cell: number, most: number) => Math.min(most, Math.max(32, 1 << Math.ceil(Math.log2(world / cell))));
+  // the small dunes cannot be finer than the picture can show
+  const cA = Math.max(4 * sc, quick ? 0 : 1.5 * px), cB = Math.max(14 * sc, 3 * cA);
+  const nA = tile(cA, cap), nB = tile(cB, cap >> 1);
+  const sweeps = quick ? ds.sweeps * 0.6 : ds.sweeps;
+  const A = smoothWrap(duneField({ n: nA, sand: Math.min(ds.sand, mega > 0 ? 2.2 + ds.sand * 0.25 : ds.sand), sweeps: sweeps * 0.5, spread: ds.spread, seed: p.seed }, f => prog?.(f * 0.75)), nA, quick ? 2 : 0);
+  const B = mega > 0 ? smoothWrap(duneField({ n: nB, sand: ds.sand, sweeps: sweeps * 0.8, spread: ds.spread, seed: p.seed + 101 }, f => prog?.(0.75 + f * 0.15)), nB, 1) : null;
+  const dial = p.height / 0.25, kA = ((SLAB * cA) / range) * dial, kB = ((SLAB * cB) / range) * dial * mega * 0.78; // megadune faces lie a little under the angle of repose
+  const from = ((p.windDir ?? 300) * Math.PI) / 180, bx = -Math.sin(from), by = Math.cos(from);
+  // both sizes are kept under their own height, so no face is steeper than sand can stand
+  const oW = { octaves: 3, lacunarity: 2, gain: 0.5, seed: p.seed + 17, kind: 'fbm' as NoiseKind };
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const X = (x - w / 2) * px, Y = (y - h / 2) * px;          // metres from the middle
+      const u = X * bx + Y * by, v = -X * by + Y * bx;           // u runs downwind
+      // a slow bend of the crest lines, and where the sand is thick or thin
+      const wu = fractal(X / 1900 + 3, Y / 1900, oW) - 0.5, wv = fractal(X / 1900 - 7, Y / 1900 + 5, oW) - 0.5;
+      const thick = fractal(X / 2600 + 11, Y / 2600 - 2, oW);
+      let e = (fractal(X / 900, Y / 900, oW) - 0.5) * (5 / range), small = 0.35 + 0.6 * thick;
+      if (B) {
+        const ub = (u + wu * 420 * sc) / cB, vb = (v + wv * 420 * sc) / cB;
+        const b = Math.max(0, sampleWrap(B, nB, ub, vb));
+        const fall = sampleWrap(B, nB, ub - 0.5, vb) - sampleWrap(B, nB, ub + 0.5, vb); // slabs per cell, downwind
+        e += b * kB * (0.45 + 0.5 * thick);
+        small *= 1 - 0.85 * smoothstep(0.7, 1.5, fall) * Math.min(1, mega);
+      }
+      const ua = (u + wu * 110 * sc) / cA, va = (v + wv * 110 * sc) / cA;
+      e += Math.max(0, sampleWrap(A, nA, ua, va)) * kA * small;
+      out[y * w + x] = clamp(p.base + e, 0, 1);
+    }
+    if (prog && (y & 63) === 0) prog(0.9 + (0.1 * y) / h);
+  }
+  return out;
+}
+
+/**
  * Simulated dune field at true scale: the slab model runs on a periodic grid
  * whose cells are ~4 px × dune size, then is rotated to the wind direction
  * and sampled with a smooth cubic filter.
  */
 function duneTerrain(w: number, h: number, p: GenParams, prog?: (f: number) => void): Float32Array {
   const L = Math.max(w, h), world = p.world ?? 2016, range = p.range ?? 512;
+  if (p.mega !== undefined) return dunescape(w, h, p, prog);
   // dune size is set in metres (8 m simulation cells at size 1), so a preview and
   // the full-size terrain grow the same field; previews run at half resolution
   // up to 1024 cells, but never finer than ~2 px per cell of the output

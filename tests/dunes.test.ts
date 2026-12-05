@@ -50,3 +50,27 @@ describe('lightmap', () => {
     expect(L.data[(32 * 64 + 5) * 2 + 1]).toBeGreaterThan(240); // no occlusion far from the wall
   });
 });
+
+describe('dunescape', () => {
+  // crests along a line downwind: places where the ground stops rising and starts to fall
+  const crests = (d: Float32Array, n: number) => {
+    let c = 0;
+    for (let y = 4; y < n; y += 8) for (let x = 2; x < n - 2; x++) if (d[y * n + x] > d[y * n + x - 2] + 1e-4 && d[y * n + x] > d[y * n + x + 2] + 1e-4) c++;
+    return c;
+  };
+  it('a wider desert holds more dunes, of the same size', () => {
+    const p = { ...defaultGen('barchans', 3), range: 512 };
+    expect(crests(generate(160, 160, { ...p, world: 1600 }), 160)).toBeGreaterThan(crests(generate(160, 160, { ...p, world: 400 }), 160) * 2);
+  });
+  it('megadunes add relief under the small dunes', () => {
+    const p = { ...defaultGen('erg', 3), world: 1024, range: 512 };
+    const span = (d: Float32Array) => Math.max(...d) - Math.min(...d);
+    expect(span(generate(128, 128, p))).toBeGreaterThan(span(generate(128, 128, { ...p, mega: 0 })) * 1.5);
+  });
+  it('a dune layer saved before the dunescape is generated as it was', () => {
+    const { mega: _m, ...old } = defaultGen('dunes', 3);
+    const d = generate(64, 64, { ...old, world: 512, range: 128 });
+    expect(d).toEqual(generate(64, 64, { ...old, world: 512, range: 128 }));
+    expect(d).not.toEqual(generate(64, 64, { ...defaultGen('dunes', 3), world: 512, range: 128 }));
+  });
+});

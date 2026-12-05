@@ -10,7 +10,7 @@ import { fractal } from './noise';
 import type { Rect } from './terrain';
 
 export type Footprint = 'ellipse' | 'rect' | 'line' | 'poly';
-export type Profile = 'smooth' | 'linear' | 'round' | 'sharp';
+export type Profile = 'smooth' | 'linear' | 'round' | 'sharp' | 'cliff' | 'trough' | 'terraced';
 
 /** Where a shape is and how it fades. Distances in metres from the terrain's top-left corner. */
 export interface ShapeGeo {
@@ -141,6 +141,9 @@ export const PROFILES: { id: Profile; label: string; tip: string }[] = [
   { id: 'round', label: 'Round', tip: 'Dome: steep at the foot, flat on top' },
   { id: 'linear', label: 'Straight', tip: 'Even slope: cones, ramps, embankments' },
   { id: 'sharp', label: 'Sharp', tip: 'Gentle foot, steep near the top: peaks' },
+  { id: 'cliff', label: 'Cliff', tip: 'A wall at the edge and flat inside: mesas, gorges, slot canyons' },
+  { id: 'trough', label: 'Trough', tip: 'Steep sides curving into a broad floor: the U of a glacial valley or a fjord' },
+  { id: 'terraced', label: 'Terraced', tip: 'Cliffs and benches in steps: the walls of a great canyon' },
 ];
 
 export const SHAPE_PRESETS: { id: string; label: string; icon: string; tip: string; make: (size: number) => Partial<Shape> }[] = [
@@ -149,6 +152,14 @@ export const SHAPE_PRESETS: { id: string; label: string; icon: string; tip: stri
   { id: 'pit', label: 'Pit', icon: 'ellipse', tip: 'A hollow or crater floor', make: s => ({ kind: 'ellipse', rx: s * 0.05, ry: s * 0.05, falloff: s * 0.06, profile: 'round', mode: 'add', amount: -s * 0.025, rough: 0.1 }) },
   { id: 'ridge', label: 'Ridge', icon: 'line', tip: 'A ridge along a line you can bend or draw; a negative height makes a valley', make: s => ({ kind: 'line', rx: s * 0.01, falloff: s * 0.08, profile: 'sharp', mode: 'add', amount: s * 0.04, rough: 0.2 }) },
   { id: 'level', label: 'Levelled area', icon: 'rect', tip: 'Flattens the ground to one height: building sites, lake beds, roads', make: s => ({ kind: 'rect', rx: s * 0.08, ry: s * 0.06, falloff: s * 0.04, profile: 'smooth', mode: 'set', amount: 0, rough: 0 }) },
+  // landforms: lines you draw as a path, with the cross-section of the real thing
+  { id: 'canyon', label: 'Canyon', icon: 'line', tip: 'A great canyon along a path you draw: cliffs and benches stepping down to the river', make: s => ({ kind: 'line', rx: s * 0.004, falloff: s * 0.06, profile: 'terraced', mode: 'add', amount: -s * 0.05, rough: 0.35, roughScale: s * 0.02 }) },
+  { id: 'gorge', label: 'Gorge', icon: 'line', tip: 'A narrow slot with sheer walls', make: s => ({ kind: 'line', rx: s * 0.002, falloff: s * 0.012, profile: 'cliff', mode: 'add', amount: -s * 0.03, rough: 0.3, roughScale: s * 0.008 }) },
+  { id: 'fjord', label: 'Fjord', icon: 'line', tip: 'A deep glacial trough along a path you draw: steep sides, a broad floor. Run it in from the edge of the terrain', make: s => ({ kind: 'line', rx: s * 0.012, falloff: s * 0.035, profile: 'trough', mode: 'add', amount: -s * 0.07, rough: 0.2, roughScale: s * 0.03 }) },
+  { id: 'valley', label: 'River valley', icon: 'line', tip: 'A broad V-shaped valley', make: s => ({ kind: 'line', rx: s * 0.002, falloff: s * 0.09, profile: 'linear', mode: 'add', amount: -s * 0.025, rough: 0.25, roughScale: s * 0.04 }) },
+  { id: 'range', label: 'Mountain range', icon: 'line', tip: 'A high, ragged crest along a path you draw', make: s => ({ kind: 'line', rx: s * 0.004, falloff: s * 0.13, profile: 'sharp', mode: 'add', amount: s * 0.09, rough: 0.5, roughScale: s * 0.05 }) },
+  { id: 'mesa', label: 'Mesa', icon: 'ellipse', tip: 'A table mountain: flat on top, cliffs all round', make: s => ({ kind: 'ellipse', rx: s * 0.05, ry: s * 0.035, falloff: s * 0.02, profile: 'cliff', mode: 'add', amount: s * 0.03, rough: 0.4, roughScale: s * 0.02 }) },
+  { id: 'cone', label: 'Volcanic cone', icon: 'ellipse', tip: 'A steep cone; put a small Pit on its top for the crater', make: s => ({ kind: 'ellipse', rx: s * 0.004, ry: s * 0.004, falloff: s * 0.14, profile: 'sharp', mode: 'add', amount: s * 0.1, rough: 0.12 }) },
 ];
 
 /** A new shape in the middle of a terrain `w` × `h` metres. */
@@ -390,11 +401,14 @@ export function shapeBounds(s: ShapeGeo, cell: number, w: number, h: number): Re
   return x1 < x0 || y1 < y0 ? null : { x0, y0, x1, y1 };
 }
 
-const PROFILE_FN: Record<Profile, (s: number) => number> = {
+export const PROFILE_FN: Record<Profile, (s: number) => number> = {
   smooth: s => s * s * (3 - 2 * s),
   linear: s => s,
   round: s => Math.sqrt(1 - (1 - s) * (1 - s)),
   sharp: s => s * s,
+  cliff: s => { const t = Math.min(1, s / 0.3); return t * t * (3 - 2 * t); },
+  trough: s => 1 - (1 - s) * (1 - s) * (1 - s),
+  terraced: s => { const n = s * 4, f = n - Math.floor(n), t = Math.min(1, Math.max(0, (f - 0.5) / 0.4)); return Math.min(1, (Math.floor(n) + t * t * (3 - 2 * t)) / 4); },
 };
 
 /**

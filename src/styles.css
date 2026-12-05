@@ -965,3 +965,6 @@ details summary .muted { font-weight: 500; overflow: hidden; text-overflow: elli
 .ne-irow input[type=text], .ne-irow input[type=number] { height: 24px; }
 .ne-row input[type=text], .ne-row input[type=number] { font-size: 11px; }
 .note.warn { color: var(--warn, #e0a44a); }
+.seg.wrap { flex-wrap: wrap; }
+.seg.wrap button { flex: 1 1 22%; }
+#shape-menu .menu-item small { white-space: normal; max-width: 300px; display: block; }

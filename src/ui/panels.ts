@@ -115,7 +115,7 @@ function shapeProps(s: Shape, t: Terrain, a: Layer, app: App): string {
       const [min, max, step] = d.range(s, t), v = Math.max(min, s[d.k] as number);
       return `<label class="slider" title="${d.tip}"><span>${d.label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-sk="${d.k}"><output>${(d.fmt ?? metres)(v)}</output></label>`;
     }).join('')}
-    <div class="seg" title="How the shape fades across its falloff">
+    <div class="seg wrap" title="How the shape fades across its falloff">
       ${PROFILES.map(p => `<button data-sprofile="${p.id}" class="${s.profile === p.id ? 'on' : ''}" title="${p.tip}">${p.label}</button>`).join('')}
     </div></div>`)}
     ${fold(app, 'biome', true, `Biome and surface${a.biome || own ? ` <span class="muted small">· ${[a.biome ? 'biome' : '', own ? esc(own.name) : ''].filter(Boolean).join(', ')}</span>` : ''}`, `<div class="fold-body">

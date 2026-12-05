@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { Terrain } from '../src/core/terrain';
 import { Evaluator } from '../src/core/graph';
 import { OPS, stackGraph } from '../src/core/ops';
-import { MIN_BIOME_BLEND, NO_SCALES, SPAN_STEPS, insidePath, pathCentre, biomeGeo, biomeShares, fadeAt, moveShape, newShape, pathNearest, pathScales, pointScales, setPointScale, withPointScales, shapeBounds, shapeField, shapePath, simplifyStroke, geoOf, type Shape } from '../src/core/shapes';
+import { MIN_BIOME_BLEND, NO_SCALES, SPAN_STEPS, insidePath, pathCentre, biomeGeo, biomeShares, fadeAt, moveShape, newShape, pathNearest, pathScales, pointScales, setPointScale, withPointScales, shapeBounds, shapeField, shapePath, simplifyStroke, geoOf, PROFILES, PROFILE_FN, SHAPE_PRESETS, type Shape } from '../src/core/shapes';
 
 const W = 200, H = 160;
 const terrain = () => { const t = new Terrain(W, H); t.worldSize = 199 * 5; t.heightRange = 100; return t; }; // 5 m per texel
@@ -417,5 +417,35 @@ describe('drawn outlines', () => {
     expect(at(t, 400, 400)).toBeCloseTo(0.5);
     expect(at(t, 620, 280)).toBeLessThan(0.3);
     expect(at(t, 900, 100)).toBeCloseTo(0.1);
+  });
+});
+
+describe('landform shapes', () => {
+  it('every profile rises from the edge to the footprint without stepping back', () => {
+    for (const p of PROFILES) {
+      const f = PROFILE_FN[p.id];
+      expect(f(0), p.id).toBeCloseTo(0, 6);
+      expect(f(1), p.id).toBeCloseTo(1, 6);
+      for (let i = 1; i <= 200; i++) expect(f(i / 200), p.id).toBeGreaterThanOrEqual(f((i - 1) / 200) - 1e-9);
+    }
+    // a cliff is nearly full height a third of the way in; terraces have flats between their steps
+    expect(PROFILE_FN.cliff(0.35)).toBe(1);
+    expect(PROFILE_FN.terraced(0.3)).toBeCloseTo(PROFILE_FN.terraced(0.35), 6);
+  });
+
+  it('every preset makes a shape of its kind, the carved ones below the ground', () => {
+    for (const p of SHAPE_PRESETS) {
+      const s = newShape(p.id, 4000, 4000);
+      expect(PROFILES.some(x => x.id === s.profile), p.id).toBe(true);
+      expect(Number.isFinite(s.amount) && s.falloff > 0, p.id).toBe(true);
+    }
+    for (const id of ['canyon', 'gorge', 'fjord', 'valley']) { const s = newShape(id, 4000, 4000); expect(s.kind).toBe('line'); expect(s.amount).toBeLessThan(0); }
+    // a canyon cut into flat ground: deepest along the line, untouched far from it, with benches on the way down
+    const s = newShape('canyon', 4000, 4000), c = { w: 201, h: 201, cell: 20, range: 1000 };
+    const f = shapeField({ ...geoOf(s), rough: 0 }, c);
+    expect(f[100 * 201 + 100]).toBe(1);
+    expect(f[5 * 201 + 100]).toBe(0);
+    const col = Array.from({ length: 14 }, (_v, k) => f[(100 - k) * 201 + 100]);
+    expect(new Set(col.map(v => v.toFixed(2))).size).toBeLessThan(col.length); // some neighbours are level: a bench
   });
 });

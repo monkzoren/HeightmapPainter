@@ -8,7 +8,7 @@ import { load, store } from '../app';
 import type { Layer, Terrain } from '../core/terrain';
 import { PROFILES, geoOf, newShape, type ShapeGeo } from '../core/shapes';
 import { BLENDS } from '../core/terrain';
-import { PRESETS, defaultGen } from '../core/generate';
+import { PRESETS, algoOf, defaultGen } from '../core/generate';
 import { BELOW, cloneNodes, connect, consumers, dissolveNode, insertOnWire, isolate, liveNodes, nodeId, removeNodes, tidy, type NodeGraph, type UNode } from '../core/nodegraph';
 import { PROCESSES } from './dialogs';
 import { icon } from './icons';
@@ -72,11 +72,11 @@ export const NODE_DEFS: Record<string, NodeDef> = {
   [BELOW]: { label: 'Terrain below', group: 'Sources', tip: 'Everything under this layer', inputs: [], sliders: [], defaults: {} },
   generate: {
     label: 'Generator', group: 'Sources', tip: 'A generated terrain', inputs: [], defaults: { ...defaultGen('hills', 1) },
-    selects: [{ k: 'preset', label: 'Kind', options: PRESETS.filter(p => p.id !== 'dunes' && p.id !== 'jebels').map(p => [p.id, p.label]) }],
+    selects: [{ k: 'preset', label: 'Kind', options: PRESETS.filter(p => algoOf(p.id) !== 'dunes' && p.id !== 'jebels').map(p => [p.id, p.label]) }],
     sliders: [
       { k: 'seed', label: 'Seed', min: 1, max: 99, step: 1 }, { k: 'scale', label: 'Scale', min: 0.5, max: 12, step: 0.1, fmt: v => v.toFixed(1) },
       { k: 'detail', label: 'Detail', min: 1, max: 9, step: 1 }, { k: 'roughness', label: 'Roughness', min: 0.2, max: 0.8, step: 0.01, fmt: f2 },
-      { k: 'height', label: 'Height', min: 0, max: 1, step: 0.01, fmt: f2 },
+      { k: 'height', label: 'Height', min: 0, max: 1, step: 0.01, fmt: f2 }, { k: 'erode', label: 'Weathering', min: 0, max: 1, step: 0.01, fmt: f2 },
     ],
   },
   noise: proc('noise', 'Change', 'Adds fractal detail', { selects: [{ k: 'kind', label: 'Type', options: [['fbm', 'Smooth'], ['ridged', 'Ridged'], ['billow', 'Billow']] }] }),

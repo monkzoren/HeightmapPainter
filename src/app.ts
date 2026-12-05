@@ -1928,7 +1928,7 @@ function shell(app: App): string {
           <header><h3 class="fold-h" data-card="layers" title="Click to fold or unfold the layers">Layers <span class="fold-sub" id="layers-sub"></span></h3>
             <div class="hdr-actions">
               <button class="mini" data-lact="add" title="New sculpt layer (${MOD}+Shift+N)">${icon('plus', 15)}</button>
-              <button class="mini" data-lact="shape" title="Add a shape: hill, plateau, pit, ridge, levelled area">${icon('ellipse', 15)}</button>
+              <button class="mini" data-lact="shape" title="Add a shape: hill, plateau, pit, ridge, levelled area, canyon, gorge, fjord, valley, mountain range, mesa, volcanic cone">${icon('ellipse', 15)}</button>
               <button class="mini" data-lact="dup" title="Duplicate layer (${MOD}+J)">${icon('duplicate', 15)}</button>
               <button class="mini" data-lact="merge" title="Merge down">${icon('merge', 15)}</button>
               <button class="mini danger" data-lact="del" title="Delete layer">${icon('trash', 15)}</button>

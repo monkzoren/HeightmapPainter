@@ -1,6 +1,6 @@
 import { App, MOD, load, store } from '../app';
 import { Terrain, SIZE_PRESETS, isProcedural, resample, type Blend, type Layer } from '../core/terrain';
-import { PRESETS as GEN_PRESETS, defaultGen, type GenParams, type Preset } from '../core/generate';
+import { PRESETS as GEN_PRESETS, algoOf, defaultGen, type GenParams, type Preset } from '../core/generate';
 import { DEFAULT_HYDRAULIC } from '../core/filters';
 import { decodeBrowser, decodePNG, decodeRaw16, decodeRaw32, decodeTIFF, guessRawSize, type HeightImage } from '../io/formats';
 import { thumbnail } from '../project';
@@ -63,7 +63,7 @@ export function openNewTerrain(app: App, asLayer = false) {
   const m = modal(`
     <header><h2>${asLayer ? 'Add generated layer' : 'New terrain'}</h2><button class="icon-btn" data-act="close">${icon('close')}</button></header>
     <div class="gen">
-      <div class="gen-presets">${GEN_PRESETS.map(p => `<button class="preset${p.id === g.preset ? ' on' : ''}" data-preset="${p.id}"><canvas width="96" height="96"></canvas><span>${p.label}</span></button>`).join('')}</div>
+      <div class="gen-presets">${GEN_PRESETS.map(p => `<button class="preset${p.id === g.preset ? ' on' : ''}" data-preset="${p.id}" title="${esc(p.tip ?? p.label)}"><canvas width="96" height="96"></canvas><span>${p.label}</span></button>`).join('')}</div>
       <div class="gen-main">
         <div class="gen-preview"><canvas id="gen-big" width="256" height="256"></canvas><button class="mini dice" data-act="dice" title="New seed">${icon('dice', 16)}</button></div>
         <div class="gen-params">
@@ -85,7 +85,7 @@ export function openNewTerrain(app: App, asLayer = false) {
     </footer>`, 'wide');
   const el = m.el;
   const renderSliders = () => {
-    el.querySelector('#gen-sliders')!.innerHTML = g.preset === 'jebels'
+    el.querySelector('#gen-sliders')!.innerHTML = algoOf(g.preset) === 'jebels'
       ? slider('cover', 'Rock cover', 0.05, 0.9, 0.01, pct) +
         slider('scale', 'Massif size', 1, 12, 0.1, v => `${(1.5 * v / 4).toFixed(1)} km`) +
         slider('windDir', 'Grain direction', 0, 179, 1, v => `${v}°`) +
@@ -94,7 +94,7 @@ export function openNewTerrain(app: App, asLayer = false) {
         slider('warp', 'Ragged edges', 0, 2, 0.01, v => v.toFixed(2)) +
         slider('base', 'Valley floor', 0, 1, 0.01, pct) +
         slider('height', 'Wall height', 0.05, 1, 0.01, v => `${Math.round(v * range)} m`)
-      : g.preset === 'dunes'
+      : algoOf(g.preset) === 'dunes'
       ? slider('windDir', 'Wind from', 0, 359, 1, v => `${v}°`) +
         slider('scale', 'Dune size', 0.5, 3, 0.05, v => v.toFixed(2)) +
         slider('roughness', 'Sand supply', 0.2, 0.8, 0.01, v => (v < 0.35 ? 'barchans ' : v < 0.5 ? 'patchy ' : 'sand sea ') + v.toFixed(2)) +
@@ -108,9 +108,10 @@ export function openNewTerrain(app: App, asLayer = false) {
         slider('warp', 'Warp', 0, 2, 0.01, v => v.toFixed(2)) +
         slider('falloff', 'Island falloff', 0, 0.5, 0.01, v => (v ? v.toFixed(2) : 'off')) +
         slider('terraces', 'Terraces', 0, 24, 1, v => (v ? String(v) : 'off')) +
+        slider('erode', 'Weathering', 0, 1, 0.01, v => (v ? v.toFixed(2) : 'off')) +
         slider('base', 'Base height', 0, 1, 0.01, pct) +
         slider('height', 'Height', 0, 1, 0.01, pct);
-    el.querySelector<HTMLElement>('#gen-kind')!.closest('.srow')!.toggleAttribute('hidden', g.preset === 'dunes' || g.preset === 'jebels');
+    el.querySelector<HTMLElement>('#gen-kind')!.closest('.srow')!.toggleAttribute('hidden', algoOf(g.preset) === 'dunes' || algoOf(g.preset) === 'jebels');
   };
   renderSliders();
 
@@ -168,7 +169,7 @@ export function openNewTerrain(app: App, asLayer = false) {
       if (!asLayer) { store('genSize', size); store('genWorld', worldSize); store('genRange', range); }
       m.close();
       const W = asLayer ? t!.w : size, H = asLayer ? t!.h : size;
-      const data = await app.runTerrainJob({ cmd: 'generate', w: W, h: H, params: { ...g, world: worldSize, range } }, g.preset === 'dunes' ? 'Simulating wind-blown sand' : 'Generating terrain');
+      const data = await app.runTerrainJob({ cmd: 'generate', w: W, h: H, params: { ...g, world: worldSize, range } }, algoOf(g.preset) === 'dunes' ? 'Simulating wind-blown sand' : 'Generating terrain');
       if (!data) return;
       const label = GEN_PRESETS.find(p => p.id === g.preset)!.label;
       if (asLayer) {

@@ -51,19 +51,19 @@ export const PRESETS: { id: Preset; label: string; p: Partial<GenParams>; as?: P
   { id: 'islands', label: 'Island', p: { scale: 2.2, detail: 8, roughness: 0.5, kind: 'fbm', warp: 0.7, falloff: 0.32, terraces: 0, base: 0, height: 0.7 } },
   // ---- landforms: each is shaped after a kind of place, then worn by rain and scree
   { id: 'glacial', label: 'Glaciated alps', group: 'Mountains', tip: 'Sharp ridges and horns over U-shaped glacial valleys, worn by rain',
-    p: { scale: 2, detail: 9, roughness: 0.5, kind: 'ridged', warp: 0.8, falloff: 0, terraces: 0, base: 0.03, height: 0.9, erode: 0.5 } },
+    p: { scale: 1.5, detail: 10, roughness: 0.54, kind: 'ridged', warp: 0.8, falloff: 0, terraces: 0, base: 0.03, height: 0.9, erode: 0.6 } },
   { id: 'rounded', label: 'Rounded ranges', group: 'Mountains', tip: 'Old, soft mountains: domed summits and branching valleys, as in Korea, southern China or the Appalachians',
-    p: { scale: 2.6, detail: 6, roughness: 0.4, kind: 'fbm', warp: 0.6, falloff: 0, terraces: 0, base: 0.05, height: 0.5, erode: 0.7 } },
+    p: { scale: 2.4, detail: 7, roughness: 0.42, kind: 'fbm', warp: 0.6, falloff: 0, terraces: 0, base: 0.05, height: 0.5, erode: 0.8 } },
   { id: 'karst', label: 'Karst towers', group: 'Mountains', tip: 'Steep limestone towers standing on a plain, as around Guilin or Ha Long',
     p: { scale: 3, detail: 5, roughness: 0.5, kind: 'fbm', warp: 0.5, falloff: 0, terraces: 0, base: 0.06, height: 0.45, erode: 0.15 } },
   { id: 'volcano', label: 'Volcano', group: 'Mountains', tip: 'A cone with a summit crater and gullied flanks',
     p: { scale: 1, detail: 7, roughness: 0.5, kind: 'fbm', warp: 0.35, falloff: 0, terraces: 0, base: 0.04, height: 0.85, erode: 0.35 } },
   { id: 'fjords', label: 'Fjords', group: 'Coasts', tip: 'Mountains cut by deep, steep-walled glacial troughs that open to a flat sea in the west',
-    p: { scale: 2, detail: 8, roughness: 0.5, kind: 'ridged', warp: 0.7, falloff: 0, terraces: 0, base: 0.04, height: 0.8, erode: 0.35 } },
+    p: { scale: 1.3, detail: 9, roughness: 0.53, kind: 'ridged', warp: 0.7, falloff: 0, terraces: 0, base: 0.04, height: 0.8, erode: 0.5 } },
   { id: 'plateau', label: 'Canyon country', group: 'Drylands', tip: 'A high plateau cut by a branching canyon with stepped walls, as on the Colorado Plateau',
-    p: { scale: 1.6, detail: 7, roughness: 0.5, kind: 'fbm', warp: 0.8, falloff: 0, terraces: 6, base: 0.05, height: 0.6, erode: 0.3 } },
+    p: { scale: 1.3, detail: 8, roughness: 0.5, kind: 'fbm', warp: 0.8, falloff: 0, terraces: 6, base: 0.05, height: 0.6, erode: 0.5 } },
   { id: 'badlands', label: 'Badlands', group: 'Drylands', tip: 'Soft banded rock cut into a maze of gullies and knife ridges',
-    p: { scale: 3, detail: 8, roughness: 0.52, kind: 'fbm', warp: 0.5, falloff: 0, terraces: 0, base: 0.06, height: 0.35, erode: 1 } },
+    p: { scale: 3.5, detail: 9, roughness: 0.55, kind: 'fbm', warp: 0.5, falloff: 0, terraces: 0, base: 0.06, height: 0.35, erode: 1 } },
   { id: 'barchans', label: 'Barchan dunes', as: 'dunes', group: 'Drylands', tip: 'Separate crescent dunes marching over a bare floor: little sand, steady wind',
     p: { scale: 1, detail: 7, roughness: 0.27, kind: 'fbm', warp: 0.1, falloff: 0, terraces: 0, base: 0.05, height: 0.25, windDir: 300 } },
   { id: 'seif', label: 'Linear dunes', as: 'dunes', group: 'Drylands', tip: 'Long ridges along the wind, as in the Namib or the Simpson Desert: winds from two quarters',
@@ -74,6 +74,9 @@ export const PRESETS: { id: Preset; label: string; p: Partial<GenParams>; as?: P
     p: { scale: 3, detail: 5, roughness: 0.45, kind: 'fbm', warp: 0.2, falloff: 0, terraces: 0, base: 0.2, height: 0.45, erode: 0 } },
   { id: 'flat', label: 'Flat', p: { base: 0.25, height: 0 } },
 ];
+
+/** How strongly each landform is broken into spurs and side ridges. Being listed here also makes it one that is sized in metres. */
+const SPURS: Partial<Record<Preset, number>> = { glacial: 1, fjords: 0.9, rounded: 0.55, karst: 0, plateau: 0.3, badlands: 0.8, volcano: 0.25, craters: 0.12 };
 
 /** The generator a preset runs. */
 export const algoOf = (id: Preset): Preset => PRESETS.find(p => p.id === id)?.as ?? id;
@@ -117,10 +120,15 @@ export function generate(w: number, h: number, p: GenParams, prog?: (f: number) 
   const L = Math.max(w, h);
   const o = { octaves: Math.max(1, Math.round(p.detail)), lacunarity: 2.03, gain: p.roughness, seed: p.seed, kind: p.kind };
   const ow = { octaves: 4, lacunarity: 2, gain: 0.5, seed: p.seed + 101, kind: 'fbm' as NoiseKind };
+  // The landforms are sized in metres: `scale` is how many of their largest shapes fit in 4 km,
+  // so a wider terrain shows more of them (a 16 km map of karst has sixteen times the towers of a
+  // 4 km one), not the same few stretched. The presets from before keep their shapes per map.
+  const spur = SPURS[algo] ?? 0, km = algo in SPURS ? (p.world ?? 4032) / 4032 : 1;
+  const od = { octaves: 5, lacunarity: 2.07, gain: 0.55, seed: p.seed + 211, kind: (algo === 'rounded' ? 'billow' : 'ridged') as NoiseKind };
   let mn = Infinity, mx = -Infinity;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      let u = (x / L) * p.scale, v = (y / L) * p.scale;
+      let u = (x / L) * p.scale * km, v = (y / L) * p.scale * km;
       if (p.warp > 0) {
         const wx = fractal(u * 0.7, v * 0.7, ow) - 0.5, wy = fractal(u * 0.7 + 19.1, v * 0.7 - 7.7, ow) - 0.5;
         u += wx * p.warp * 0.9; v += wy * p.warp * 0.9;
@@ -183,7 +191,7 @@ export function generate(w: number, h: number, p: GenParams, prog?: (f: number) 
           break;
         }
         case 'volcano': {
-          const size = 0.46 / Math.max(0.4, p.scale), wob = fractal(nx * 3 + 4, ny * 3 - 2, ow) - 0.5, wob2 = fractal(nx * 3 - 9, ny * 3 + 6, ow) - 0.5;
+          const size = 0.46 / (Math.max(0.4, p.scale) * km), wob = fractal(nx * 3 * km + 4, ny * 3 * km - 2, ow) - 0.5, wob2 = fractal(nx * 3 * km - 9, ny * 3 * km + 6, ow) - 0.5;
           const dx = nx - 0.5 + wob * 0.12 * p.warp, dy = ny - 0.5 + wob2 * 0.12 * p.warp, d = Math.hypot(dx, dy) / size, a = Math.atan2(dy, dx);
           const cone = Math.pow(Math.max(0, 1 - d), 1.7) + 0.12 * Math.exp(-d * d * 1.5);
           const rim = 0.11, lip = Math.pow(1 - rim, 1.7) + 0.12 * Math.exp(-rim * rim * 1.5);
@@ -191,7 +199,7 @@ export function generate(w: number, h: number, p: GenParams, prog?: (f: number) 
           // gullies run straight down the flanks; a few low spatter cones stand at its foot
           const gully = fractal(a * 5.5, d * 1.2, { ...o, kind: 'ridged', octaves: 4 });
           e = body * (1 - 0.14 * gully * smoothstep(rim, rim + 0.2, d)) + 0.05 * fractal(u * 2, v * 2, o) * (0.3 + 0.7 * smoothstep(0.5, 1.1, d))
-            + 0.07 * smoothstep(0.72, 0.8, fractal(nx * 7 + 3, ny * 7, ow)) * smoothstep(0.5, 0.8, d) * (1 - smoothstep(1, 1.3, d));
+            + 0.07 * smoothstep(0.72, 0.8, fractal(nx * 7 * km + 3, ny * 7 * km, ow)) * smoothstep(0.5, 0.8, d) * (1 - smoothstep(1, 1.3, d));
           break;
         }
         case 'craters':
@@ -211,6 +219,12 @@ export function generate(w: number, h: number, p: GenParams, prog?: (f: number) 
         default:
           e = fractal(u, v, o);
           if (p.kind === 'ridged') e = Math.pow(e, 1.25);
+      }
+      if (spur > 0) {
+        // spurs and side ridges at two finer sizes, on the high ground: what a slope is made of when seen from far off
+        const rel = smoothstep(0.02, 0.5, e);
+        e += spur * rel * (0.17 * (fractal(u * 3.7 + 31, v * 3.7 - 17, od) - 0.5) + 0.07 * (fractal(u * 11.3 - 5, v * 11.3 + 9, od) - 0.5));
+        if (algo === 'fjords') e = Math.max(e, 0);
       }
       out[y * w + x] = e;
       if (e < mn) mn = e;
@@ -237,7 +251,8 @@ export function generate(w: number, h: number, p: GenParams, prog?: (f: number) 
     }
   }
   if (wear <= 0 || L < 48) return out;
-  // weathering at true scale: rain cuts gullies and spreads fans, then loose rock settles
+  // weathering at true scale: rain cuts gullies and spreads fans, then loose rock settles.
+  // (Rain on coarser copies first, for trunk valleys, was tried: it buried the valleys in flat fill.)
   const c = { w, h, cell: (p.world ?? 4032) / (L - 1), range: p.range ?? 600 };
   let worn = hydraulic(out, c, { ...DEFAULT_HYDRAULIC, density: 0.25 + 0.75 * wear, lifetime: 70, capacity: 0.7, erosion: 0.15 + 0.3 * wear, radius: 1, seed: p.seed },
     (_l, f) => prog?.(shapeEnd + (0.92 - shapeEnd) * f));

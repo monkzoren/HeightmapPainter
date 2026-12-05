@@ -260,3 +260,22 @@ describe('landform generators', () => {
     expect(mx - mn).toBeGreaterThan(0.2);
   });
 });
+
+describe('landforms at world scale', () => {
+  // how many times a row crosses its own mean: a count of features across the map
+  const crossings = (d: Float32Array, n: number) => {
+    let c = 0;
+    for (let y = 0; y < n; y += 8) { let m = 0; for (let x = 0; x < n; x++) m += d[y * n + x] / n; for (let x = 1; x < n; x++) if ((d[y * n + x] > m) !== (d[y * n + x - 1] > m)) c++; }
+    return c;
+  };
+  it('a wider world shows more features, not the same ones stretched', () => {
+    for (const id of ['karst', 'craters', 'rounded'] as const) {
+      const p = { ...defaultGen(id, 3), erode: 0, range: 1000 };
+      expect(crossings(generate(128, 128, { ...p, world: 16000 }), 128), id).toBeGreaterThan(crossings(generate(128, 128, { ...p, world: 4000 }), 128) * 1.6);
+    }
+  });
+  it('the presets from before do not depend on the world size', () => {
+    const p = defaultGen('alps', 3);
+    expect(generate(64, 64, { ...p, world: 16000 })).toEqual(generate(64, 64, { ...p, world: 2000 }));
+  });
+});

@@ -16,7 +16,8 @@ const flat = (s: Shape) => s.mode === 'add' && s.amount === 0;
 
 /** A heavy job on its way to the worker, with the terrain it is for. */
 interface HeavyWork { t: Terrain; job: HeavyJob & { token: number } }
-import { DEFAULT_SURFACE, maskAreas, maskSize, newSurface, previewSim, resizeMask, stampMask, type SurfaceData, type SurfaceLayer, type SurfaceSettings } from './core/surface';
+import { DEFAULT_SURFACE, maskAreas, maskSize, newSurface, normaliseLook, previewSim, resizeMask, stampMask, type SurfaceData, type SurfaceLayer, type SurfaceSettings } from './core/surface';
+import { typeOf, type SurfaceType } from './core/surftype';
 import { smoothstep } from './core/noise';
 import { zoneStats, initialSlots, correctSlots, zoneError, MAIN_ZONES, type ZoneStats } from './core/calibrate';
 import { Renderer, DISPLAYS, type Display } from './render/renderer';
@@ -90,7 +91,7 @@ export class App {
   surfTool: Tool = 'silt';
   brush: BrushSettings = { ...load('brush', DEFAULT_BRUSH), target: -1 };
   paintBrush: PaintBrush = load('paintBrush', { size: 24, hardness: 0.3, flow: 0.6 });
-  S: SurfaceSettings = load('surface', DEFAULT_SURFACE);
+  S: SurfaceSettings = normaliseLook(load('surface', DEFAULT_SURFACE));
   surf = {
     data: null as SurfaceData | null, stale: false, running: false, ms: 0,
     P: null as Uint8ClampedArray | null, W: 0, H: 0, paintDirty: false,
@@ -164,6 +165,7 @@ export class App {
     this.applyView(v);
     this.r.surface = this.S;
     this.r.onDraw = () => this.updateZoomLabel();
+    this.r.onTypeError = (type, why) => toast(`The surface type "${type.name}" could not be compiled and is shown as Sediment: ${why.slice(0, 160)}`, 'err');
     this.hist.onChange = () => this.refreshChrome();
 
     this.library = new Library(this);
@@ -649,7 +651,7 @@ export class App {
       const target = zoneStats(cx.getImageData(0, 0, W, H).data, sd, n);
       const found = Object.values(target).filter(Boolean).length;
       if (found < 3) { toast('Not enough rock and sand in the reference to calibrate from', 'err'); return; }
-      this.S.model = 'desert';
+      this.S.model = 'desert'; this.S.type = 'desert';
       let slots = initialSlots(target, [...this.S.colors, ...this.S.tints], this.r.sun.elevation);
       let prev: { slots: string[]; rendered: ZoneStats } | undefined;
       const apply = (sl: string[]) => { this.S.colors = sl.slice(0, 5); this.S.tints = sl.slice(5, 7); this.r.surfaceChanged(); };
@@ -768,6 +770,8 @@ export class App {
   get surfLayer(): SurfaceLayer | undefined { return this.surfaces.find(s => s.id === this.surfId); }
   /** The look being edited: the selected surface's, or the base's. */
   get look(): SurfaceSettings { return (this.surfLayer?.look ?? this.S) as SurfaceSettings; }
+  /** The base surface's type: what the exports and the Unreal link call the weights, masks and index slots. */
+  get surfType(): SurfaceType { return typeOf(this.S); }
   /** The shape layers, bottom to top: what a surface can take its area from. */
   get shapeLayers(): Layer[] { return this.t?.layers.filter(l => l.shape) ?? []; }
 

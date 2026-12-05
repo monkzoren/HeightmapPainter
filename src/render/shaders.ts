@@ -2,6 +2,8 @@
 // look. The surface code is the original Sediment & Albedo Painter shader,
 // wrapped in a function so the 2D view, the 3D bake and the exports share it.
 
+import { SURFACE_TYPES, compileType, type Compiled } from '../core/surftype';
+
 export const VS_FULL = `#version 300 es
 in vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
 
@@ -83,8 +85,11 @@ vec3 overlays(vec3 c, vec2 s, float h){
 }
 `;
 
-// ---------------------------------------------------------------- surface (port)
-const SURFACE = `
+// ---------------------------------------------------------------- surface
+// The surface code comes in pieces, put together for one surface type at a time (surfaceSource):
+// what every type shares, the two ready-made models (only where the type uses them), the code
+// compiled from the type's node graph (core/surftype.ts), and the part that picks an output.
+const SURF_HEAD = `
 uniform sampler2D uA, uB, uP, uRef, uC, uD, uE;
 uniform sampler2D uQ, uO;      // read from Unreal: paint (same channels as uP), colour ramps (sRGB, premultiplied)
 // surface paint: what was painted here, or read from Unreal paint layers
@@ -110,6 +115,18 @@ uniform int uNoUnroll;
 float fbm(vec2 p){ float a = .5, s = 0.; for(int i=0;i<5+uNoUnroll;i++){ s += a*vnoise(p); p = p*2.03 + vec2(17.1, 9.2); a *= .5; } return s/.96875; }
 float shapeM(float x){ return smoothstep(0., 1., (x - .5) * uContrast + .5); }
 
+uniform sampler2D uF;
+uniform float uWorld;
+// 0 below a, 1 above b, smooth in between; with a above b it falls instead
+float rangeM(float x, float a, float b){ float e = max(abs(b - a), 1e-5), t = clamp((x - min(a, b)) / e, 0., 1.); t = t * t * (3. - 2. * t); return a <= b ? t : 1. - t; }
+// What a surface type gives for one place: linear colour, masks (three of its own and the third weight),
+// the three weights, the index slot, and the place its colour was read at.
+struct Surf { vec3 lin; vec4 masks; vec3 w; float idx; vec2 uv; };
+Surf surf0(){ return Surf(vec3(.5), vec4(0., 0., 0., 1.), vec3(0., 0., 1.), 0., vec2(0.)); }
+#define SURF0 surf0()
+`;
+
+const SURF_DESERT = `
 // ---------------------------------------------------------------- Desert model
 // Desert model, measured on Sentinel-2 L2A reflectance over the Copernicus DEM of Wadi Rum:
 // colour is driven by the signed distance to the rock outline (F.a, metres / 100).
@@ -117,9 +134,6 @@ float shapeM(float x){ return smoothstep(0., 1., (x - .5) * uContrast + .5); }
 // broad patches with pale wind sheets; a faint debris halo and pale fallen blocks sit at the
 // foot; rock is pale with dark varnished walls, a slightly darker rim and dark joint cracks.
 // Slots: C0 rock varnish, C1 rock pale, C2 debris, C3 orange sand, C4 red sand, T0 pale sheets and wadis, T1 brown rock.
-uniform sampler2D uF;
-uniform int uModel;
-uniform float uWorld;
 float jointLines(vec2 m, float ang, float sp, float wdt, float seed, float px){
   vec2 d = vec2(cos(ang), sin(ang));
   float u = dot(m, d) / sp + (fbm(m / 350. + seed) - .5) * 1.6;
@@ -181,53 +195,22 @@ vec3 desert(vec2 uv, out vec4 w, out float idx){
   return lin;
 }
 
-// ---------------------------------------------------------------- surfaces over the base
-// Each surface over the base is drawn in a pass of its own with its own look, and laid over the
-// result so far through its mask.
-uniform sampler2D uMk;     // the surface's mask: R area of its shapes, G painted in, B painted out
-uniform float uLayer;      // 1 while such a surface is drawn
-uniform vec4 uMkSet;       // whole terrain, opacity, break-up of the limits, show the mask
-uniform vec4 uMkH, uMkS;   // height (0..1) and slope (0..1 = 90 degrees) limits: from, to, half the fade, on
-float layerMask(vec2 uv){
-  vec4 M = texture(uMk, uv);
-  float m = max(max(M.r, M.g), uMkSet.x) * (1. - M.b);
-  if (uMkH.w + uMkS.w > .5) {
-    float n = (fbm(uv * vec2(uAspect, 1.) * uWorld / 120. + 61.) - .5) * 2. * uMkSet.z;
-    if (uMkH.w > .5) {
-      float h = Hs(uv * uTex - .5) + n * .04, e = uMkH.z + 1e-4;
-      m *= smoothstep(uMkH.x - e, uMkH.x + e, h) * (1. - smoothstep(uMkH.y - e, uMkH.y + e, h));
-    }
-    if (uMkS.w > .5) {
-      float sl = texture(uA, uv).g + n * .08, e = uMkS.z + 1e-4;
-      m *= smoothstep(uMkS.x - e, uMkS.x + e, sl) * (1. - smoothstep(uMkS.y - e, uMkS.y + e, sl));
-    }
-  }
-  return m * uMkSet.y;
+Surf desertS(vec2 uv, bool col){
+  vec4 dw; float di;
+  vec3 dl = desert(uv, dw, di);
+  return Surf(dl, dw, vec3(dw.r + dw.b, dw.g, dw.a), di, uv);
 }
-const vec3 MASK_TINT = vec3(.16, .55, 1.);
+`;
 
-// sel: 1 albedo, 2 splat, 3/4/5 weights, 6 masks RGBA, 7 sim B raw, 8 sim C raw, 9 index/4, 10 wind view, 11 index colours
-vec4 surface(vec2 uv, int sel){
+const SURF_SEDIMENT = `
+// The Sediment model: the original painter. col false: only the masks, weights and index are wanted.
+Surf sedimentS(vec2 uv, bool col){
   vec2 np = uv * vec2(uAspect, 1.) * uJitScale;
   vec2 warp = (vec2(fbm(np), fbm(np + vec2(31.7, -12.3))) - .5) * uJitAmp * 14. / uWork;
   float grain = fbm(np * 3.1 + 5.);
   vec2 wuv = clamp(uv + warp, 0., 1.);
   vec4 A = texture(uA, wuv), B = texture(uB, wuv), P = paintAt(wuv);
   vec4 Cw = texture(uC, wuv);
-  if (sel == 7) return texture(uB, uv);
-  if (sel == 8) return texture(uC, uv);
-  if (uModel == 1 && sel != 10) {
-    vec4 dw; float di;
-    vec3 dl = desert(uv, dw, di);
-    if (sel == 6) return dw;
-    if (sel == 2) return vec4(dw.rgb, 1.);
-    if (sel == 3) return vec4(vec3(dw.r + dw.b), 1.);
-    if (sel == 4) return vec4(vec3(dw.g), 1.);
-    if (sel == 5) return vec4(vec3(dw.a), 1.);
-    if (sel == 9) return vec4(vec3(di / 4.), 1.);
-    if (sel == 11) return vec4(toSRGB(di < .5 ? uC0 : di < 1.5 ? uC1 : di < 2.5 ? uC2 : di < 3.5 ? uC3 : uC4), 1.);
-    return ramped(dl, uv);
-  }
 
   float slope = A.g;
   float flatM = 1. - smoothstep(uSlopeCut - .04, uSlopeCut + .04, slope);
@@ -252,21 +235,14 @@ vec4 surface(vec2 uv, int sel){
   silt = clamp(silt, 0., 1.); debris = clamp(debris, 0., 1.); flow = clamp(flow, 0., 1.);
 
   float wS = silt, wD = debris * (1. - silt), wR = 1. - wS - wD;
-  if (sel == 6) return vec4(silt, debris, flow, wR);
-  if (sel == 2) return vec4(silt, debris, flow, 1.);
-  if (sel == 3) return vec4(vec3(wS), 1.);
-  if (sel == 4) return vec4(vec3(wD), 1.);
-  if (sel == 5) return vec4(vec3(wR), 1.);
-  if (sel == 10) return vec4(vec3(Cw.g * 1.4, slope * .9, Cw.r * 1.6) * mix(1., .45, step(.02, Cw.b)), 1.);
-
   float steep = smoothstep(uSlopeCut - .14, uSlopeCut + .14, slope);
   float wet = max(waterSilt, flow);
   float idx = steep > .5 ? 0. : 1.;
   if (debris > .5) idx = 2.;
   if (wet > .5) idx = 3.;
   if (windSand > .5) idx = 4.;
-  if (sel == 9) return vec4(vec3(idx / 4.), 1.);
-  if (sel == 11) return vec4(toSRGB(idx < .5 ? uC0 : idx < 1.5 ? uC1 : idx < 2.5 ? uC2 : idx < 3.5 ? uC3 : uC4), 1.);
+  Surf s = Surf(vec3(0.), vec4(silt, debris, flow, wR), vec3(wS, wD, wR), idx, wuv);
+  if (!col) return s;
 
   vec4 D = texture(uD, wuv);
   vec4 E = texture(uE, wuv);
@@ -302,14 +278,71 @@ vec4 surface(vec2 uv, int sel){
   float fine = vnoise(sq * .5) * .6 + hash(floor(sq)) * .4;
   lin *= 1. + (fine - .5) * uSpeck * .22;
   lin *= 1. - uSpeck * .55 * step(.992, hash(floor(sq * .5) + 11.3)) * (.3 + .7 * steep + .7 * cor);
-  return ramped(lin, wuv);
+  s.lin = lin;
+  return s;
 }
 `;
 
+const SURF_TAIL = `
+// ---------------------------------------------------------------- surfaces over the base
+// Each surface over the base is drawn in a pass of its own with its own look, and laid over the
+// result so far through its mask.
+uniform sampler2D uMk;     // the surface's mask: R area of its shapes, G painted in, B painted out
+uniform float uLayer;      // 1 while such a surface is drawn
+uniform vec4 uMkSet;       // whole terrain, opacity, break-up of the limits, show the mask
+uniform vec4 uMkH, uMkS;   // height (0..1) and slope (0..1 = 90 degrees) limits: from, to, half the fade, on
+float layerMask(vec2 uv){
+  vec4 M = texture(uMk, uv);
+  float m = max(max(M.r, M.g), uMkSet.x) * (1. - M.b);
+  if (uMkH.w + uMkS.w > .5) {
+    float n = (fbm(uv * vec2(uAspect, 1.) * uWorld / 120. + 61.) - .5) * 2. * uMkSet.z;
+    if (uMkH.w > .5) {
+      float h = Hs(uv * uTex - .5) + n * .04, e = uMkH.z + 1e-4;
+      m *= smoothstep(uMkH.x - e, uMkH.x + e, h) * (1. - smoothstep(uMkH.y - e, uMkH.y + e, h));
+    }
+    if (uMkS.w > .5) {
+      float sl = texture(uA, uv).g + n * .08, e = uMkS.z + 1e-4;
+      m *= smoothstep(uMkS.x - e, uMkS.x + e, sl) * (1. - smoothstep(uMkS.y - e, uMkS.y + e, sl));
+    }
+  }
+  return m * uMkSet.y;
+}
+const vec3 MASK_TINT = vec3(.16, .55, 1.);
+
+
+// sel: 1 albedo, 2 splat, 3/4/5 weights, 6 masks RGBA, 7 sim B raw, 8 sim C raw, 9 index/4, 10 wind view, 11 index colours
+// uC0..uC4 hold the colours of the five index slots for whatever type is drawn.
+vec4 surface(vec2 uv, int sel){
+  if (sel == 7) return texture(uB, uv);
+  if (sel == 8) return texture(uC, uv);
+  if (sel == 10) {
+    vec2 np = uv * vec2(uAspect, 1.) * uJitScale;
+    vec2 wuv = clamp(uv + (vec2(fbm(np), fbm(np + vec2(31.7, -12.3))) - .5) * uJitAmp * 14. / uWork, 0., 1.);
+    vec4 Cw = texture(uC, wuv);
+    return vec4(vec3(Cw.g * 1.4, texture(uA, wuv).g * .9, Cw.r * 1.6) * mix(1., .45, step(.02, Cw.b)), 1.);
+  }
+  Surf s = typeS(uv, sel == 1 || sel > 11);
+  if (sel == 6) return s.masks;
+  if (sel == 2) return vec4(s.masks.rgb, 1.);
+  if (sel == 3) return vec4(vec3(s.w.r), 1.);
+  if (sel == 4) return vec4(vec3(s.w.g), 1.);
+  if (sel == 5) return vec4(vec3(s.w.b), 1.);
+  if (sel == 9) return vec4(vec3(s.idx / 4.), 1.);
+  if (sel == 11) return vec4(toSRGB(s.idx < .5 ? uC0 : s.idx < 1.5 ? uC1 : s.idx < 2.5 ? uC2 : s.idx < 3.5 ? uC3 : uC4), 1.);
+  return ramped(s.lin, s.uv);
+}
+`;
+
+/** The surface part of a fragment shader, for one compiled surface type. */
+export function surfaceSource(c: Compiled): string {
+  return SURF_HEAD + (c.models.includes('desert') ? SURF_DESERT : '') + (c.models.includes('sediment') ? SURF_SEDIMENT : '') + '\n' + c.glsl + '\n' + SURF_TAIL;
+}
+
 // ---------------------------------------------------------------- 2D view + exports
-export const FS_2D = `#version 300 es
+/** The 2D view and the exports, for one surface type. */
+export const fs2D = (c: Compiled) => `#version 300 es
 ${COMMON}
-${SURFACE}
+${surfaceSource(c)}
 uniform vec2 uOrigin;      // screen px of texel (0,0) corner
 uniform float uZoom;       // screen px per texel
 uniform float uViewH, uRowOff, uWipe;
@@ -393,9 +426,9 @@ void main(){
 }`;
 
 // Bakes the active surface look into a texture for the 3D view.
-export const FS_BAKE = `#version 300 es
+export const fsBake = (c: Compiled) => `#version 300 es
 ${COMMON}
-${SURFACE}
+${surfaceSource(c)}
 uniform vec2 uOut;
 uniform int uSel;
 out vec4 o;
@@ -409,6 +442,12 @@ void main(){
     o.a = m;
   }
 }`;
+
+/** Every built-in surface type's two programs, by name: what tools/shader-check compiles. */
+export const SURFACE_VARIANTS: Record<string, [string, string]> = Object.fromEntries(SURFACE_TYPES.flatMap(t => {
+  const c = compileType(t);
+  return [[`2d:${t.id}`, [VS_FULL, fs2D(c)]], [`bake:${t.id}`, [VS_FULL, fsBake(c)]]] as [string, [string, string]][];
+}));
 
 // ---------------------------------------------------------------- 3D
 export const VS_3D = `#version 300 es

@@ -9,7 +9,7 @@
 // Only layers whose version changed since the last save are rewritten.
 
 import { Terrain, isProcedural, type Layer } from './core/terrain';
-import { DEFAULT_SURFACE, newSurface, type SurfaceLayer, type SurfaceSettings } from './core/surface';
+import { DEFAULT_SURFACE, newSurface, normaliseLook, type SurfaceLayer, type SurfaceSettings } from './core/surface';
 import { gunzip, gzip } from './io/formats';
 import type { Platform, ProjectMeta } from './platform';
 
@@ -111,13 +111,13 @@ export async function loadProject(p: Platform, id: string, prog?: (f: number) =>
     }
   }
   // surfaces: settings a newer version added get their defaults; a missing or odd mask starts empty
-  const list = (f.surfaces ?? []).map(s => ({ ...newSurface(s.name, {}), ...s })), masks = new Map<string, Mask>();
+  const list = (f.surfaces ?? []).map(s => { const x = { ...newSurface(s.name, {}), ...s }; normaliseLook(x.look); return x; }), masks = new Map<string, Mask>();
   if (f.surfaceMask) for (const s of list) {
     const buf = await p.readProjectFile(id, `surface-${s.id}.u8.gz`);
     const M = buf ? new Uint8Array(await gunzip(buf)) : null;
     if (M && M.length === f.surfaceMask.W * f.surfaceMask.H * 4) masks.set(s.id, { M, ...f.surfaceMask });
   }
-  return { t, surface: { ...DEFAULT_SURFACE, ...f.surface }, view: f.view, paint, surfaces: { list, masks } };
+  return { t, surface: normaliseLook({ ...DEFAULT_SURFACE, ...f.surface }), view: f.view, paint, surfaces: { list, masks } };
 }
 
 /** Small hillshaded thumbnail straight from the composite. */

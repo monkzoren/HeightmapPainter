@@ -3,7 +3,8 @@
 
 import { Terrain, type Rect } from '../core/terrain';
 import { hexLin, limitUniform, type SurfaceData, type SurfaceSettings } from '../core/surface';
-import { FS_2D, FS_3D, FS_BAKE, FS_SKY, FS_WATER, SKY_HORIZON_SRGB, VS_3D, VS_FULL, VS_WATER } from './shaders';
+import { fs2D, fsBake, FS_3D, FS_SKY, FS_WATER, SKY_HORIZON_SRGB, VS_3D, VS_FULL, VS_WATER } from './shaders';
+import { compileType, slotColours, typeOf, type Compiled, type SurfaceType } from '../core/surftype';
 import { invert, lookAt, mul, perspective, transform } from './math';
 
 export type Display = 'height' | 'shaded' | 'slope' | 'elevation' | 'satellite' | 'albedo' | 'splat' | 'wind' | 'index' | 'compare';
@@ -61,7 +62,29 @@ export class Renderer {
   hasRef = false;
   onDraw: () => void = () => {};
 
-  private p2d!: Prog; private p3d!: Prog; private pBake!: Prog; private pWater!: Prog; private pSky!: Prog;
+  private p3d!: Prog; private pWater!: Prog; private pSky!: Prog;
+  /** Surface types that are not built in (a project's own). */
+  types: SurfaceType[] = [];
+  /** Told when a surface type's shader does not compile; the surface is then drawn with the Sediment type. */
+  onTypeError: (type: SurfaceType, why: string) => void = () => {};
+  // The 2D and bake programs exist once per surface type: the type's node graph is part of the shader.
+  private variants = new Map<string, { p2d: Prog; bake: Prog; c: Compiled } | null>();
+  /** The programs for a look's surface type, made when first needed. */
+  private variant(S: SurfaceSettings | null | undefined): { p2d: Prog; bake: Prog; c: Compiled } {
+    const type = typeOf(S, this.types), c = compileType(type);
+    let v = this.variants.get(c.key);
+    if (v === undefined) {
+      try { v = { p2d: this.program(`2D ${type.id}`, VS_FULL, fs2D(c)), bake: this.program(`bake ${type.id}`, VS_FULL, fsBake(c)), c }; }
+      catch (e: any) {
+        if (type.id === 'sediment') throw e;
+        v = null;
+        console.error(e);
+        this.onTypeError(type, String(e?.message ?? e));
+      }
+      this.variants.set(c.key, v);
+    }
+    return v ?? this.variant({ type: 'sediment', model: 'sediment' } as SurfaceSettings);
+  }
   private texH!: WebGLTexture;
   private tex: Record<'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'P' | 'Q' | 'O' | 'Ref' | 'Alb' | 'Light' | 'Zero', WebGLTexture> = {} as any;
   hasLight = false;
@@ -124,8 +147,7 @@ export class Renderer {
 
   private init() {
     const gl = this.gl;
-    this.p2d = this.program('2D', VS_FULL, FS_2D);
-    this.pBake = this.program('bake', VS_FULL, FS_BAKE);
+    this.variant(null); // the Sediment type: a context that cannot compile it cannot run the app
     this.p3d = this.program('3D', VS_3D, FS_3D);
     this.pWater = this.program('water', VS_WATER, FS_WATER);
     this.pSky = this.program('sky', VS_FULL, FS_SKY);
@@ -508,7 +530,17 @@ export class Renderer {
     gl.uniform1f(u.uSiltAmt, S.siltAmt); gl.uniform1f(u.uPondAmt, S.pondAmt); gl.uniform1f(u.uDebrisAmt, S.debrisAmt);
     gl.uniform1f(u.uFlowAmt, S.flowAmt); gl.uniform1f(u.uFlowThr, S.flowThr); gl.uniform1f(u.uContrast, S.contrast);
     gl.uniform1f(u.uSlopeCut, S.slopeCut / 90); gl.uniform1f(u.uJitScale, S.jitScale); gl.uniform1f(u.uJitAmp, S.jitAmp);
-    ['uC0', 'uC1', 'uC2', 'uC3', 'uC4'].forEach((n, i) => gl.uniform3fv(u[n], hexLin(S.colors[i])));
+    // uC0..uC4: a ready-made model's own five colours, which are also its index slots; else the type's slot colours
+    const type = typeOf(S, this.types), c = compileType(type);
+    const slots = c.models.length ? S.colors : slotColours(type, S);
+    ['uC0', 'uC1', 'uC2', 'uC3', 'uC4'].forEach((n, i) => gl.uniform3fv(u[n], hexLin(slots[i])));
+    // the settings the type's graph declares
+    for (const un of c.uniforms) {
+      const v = S.params?.[un.key] ?? un.def;
+      if (!u[un.name]) continue;
+      if (un.kind === 'f') gl.uniform1f(u[un.name], typeof v === 'number' && Number.isFinite(v) ? v : (un.def as number));
+      else gl.uniform3fv(u[un.name], hexLin(typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v) ? v : (un.def as string)));
+    }
     ['uT0', 'uT1'].forEach((n, i) => gl.uniform3fv(u[n], hexLin(S.tints[i])));
     gl.uniform2f(u.uWork, this.work.W, this.work.H);
     gl.uniform1f(u.uAspect, t.w / t.h);
@@ -519,7 +551,6 @@ export class Renderer {
     gl.uniform1f(u.uStrata, S.strata); gl.uniform1f(u.uStrataScale, S.strataScale); gl.uniform1f(u.uBleach, S.bleach);
     gl.uniform1f(u.uTrunk, S.trunk); gl.uniform1f(u.uChanDark, S.chanDark); gl.uniform1f(u.uCorridor, S.corridor);
     gl.uniform1f(u.uSpeck, S.speck); gl.uniform1f(u.uSheet, S.sheet);
-    gl.uniform1i(u.uModel, S.model === 'desert' ? 1 : 0);
     gl.uniform1f(u.uWorld, t.worldSize);
   }
 
@@ -548,35 +579,44 @@ export class Renderer {
   }
 
   private render2D(w: number, h: number, bg: number[]) {
-    const gl = this.gl, p = this.p2d, u = p.u;
+    const gl = this.gl;
     gl.disable(gl.DEPTH_TEST);
-    gl.useProgram(p.p);
     gl.bindVertexArray(this.vao2d);
-    this.common(p);
+    // everything but the surface's own settings, for whichever type's program draws
+    const setup = (p: Prog) => {
+      const u = p.u;
+      gl.useProgram(p.p);
+      this.common(p);
+      gl.uniform1i(u.uExport, 0);
+      gl.uniform1i(u.uMode, MODE[this.display]);
+      gl.uniform1f(u.uViewH, h);
+      gl.uniform1f(u.uRowOff, 0);
+      gl.uniform1f(u.uWipe, (this.surface?.wipe ?? 0.5) * w);
+      gl.uniform2f(u.uOrigin, this.view.panX, this.view.panY);
+      gl.uniform1f(u.uZoom, this.view.zoom);
+      gl.uniform3fv(u.uBg, bg);
+    };
+    const p = this.variant(this.surface).p2d;
+    setup(p);
     this.surfaceUniforms(p);
-    gl.uniform1i(u.uExport, 0);
-    gl.uniform1i(u.uMode, MODE[this.display]);
-    gl.uniform1f(u.uViewH, h);
-    gl.uniform1f(u.uRowOff, 0);
-    gl.uniform1f(u.uWipe, (this.surface?.wipe ?? 0.5) * w);
-    gl.uniform2f(u.uOrigin, this.view.panX, this.view.panY);
-    gl.uniform1f(u.uZoom, this.view.zoom);
-    gl.uniform3fv(u.uBg, bg);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    if (this.hasSurface) this.drawPasses(p, BAKE_SEL[this.display] ?? 0);
+    if (this.hasSurface) this.drawPasses('p2d', BAKE_SEL[this.display] ?? 0, setup);
     gl.bindVertexArray(null);
   }
 
   /**
-   * Lays the surfaces over the base that was just drawn with the same program, blended by their
-   * masks. `sel`: the surface render being shown (0 = none, nothing to do).
+   * Lays the surfaces over the base that was just drawn, each with the program of its own type,
+   * blended by their masks. `sel`: the surface render being shown (0 = none, nothing to do).
+   * `setup` makes a program current and sets all but the surface's settings.
    */
-  private drawPasses(p: Prog, sel: number) {
+  private drawPasses(kind: 'p2d' | 'bake', sel: number, setup: (p: Prog) => void) {
     const gl = this.gl;
     if (!sel || SHARED_SEL.has(sel) || !this.passes.length) return;
     gl.enable(gl.BLEND);
     gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
     for (const pass of this.passes) {
+      const p = this.variant(pass.look)[kind];
+      setup(p);
       this.surfaceUniforms(p, pass);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
@@ -596,18 +636,21 @@ export class Renderer {
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.tex.Alb, 0);
       this.albedoSize = { w: bw, h: bh };
     }
-    const p = this.pBake;
+    const p = this.variant(this.surface).bake;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.albedoFbo);
     gl.viewport(0, 0, bw, bh);
     gl.disable(gl.DEPTH_TEST);
-    gl.useProgram(p.p);
     gl.bindVertexArray(this.vao2d);
-    this.common(p);
+    const setup = (q: Prog) => {
+      gl.useProgram(q.p);
+      this.common(q);
+      gl.uniform2f(q.u.uOut, bw, bh);
+      gl.uniform1i(q.u.uSel, sel);
+    };
+    setup(p);
     this.surfaceUniforms(p);
-    gl.uniform2f(p.u.uOut, bw, bh);
-    gl.uniform1i(p.u.uSel, sel);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    this.drawPasses(p, sel);
+    this.drawPasses('bake', sel, setup);
     gl.bindVertexArray(null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.albedoDirty = false;
@@ -709,21 +752,22 @@ export class Renderer {
     const free = () => { for (const x of tg) { gl.deleteFramebuffer(x.fbo); gl.deleteTexture(x.tex); } };
     if (tg.some(x => !x.ok)) { gl.bindFramebuffer(gl.FRAMEBUFFER, null); free(); throw new Error(`Could not allocate an export buffer ${W} px wide`); }
     const px = canFloat ? new Float32Array(W * strip * 4) : new Uint8Array(W * strip * 4);
-    const p = this.p2d;
     try {
       gl.disable(gl.DEPTH_TEST);
       gl.disable(gl.BLEND);
       for (let y0 = 0; y0 < H; y0 += strip) {
         const rows = Math.min(strip, H - y0);
-        gl.useProgram(p.p);
         gl.bindVertexArray(this.vao2d);
-        this.common(p);
-        gl.uniform1i(p.u.uExport, sel);
-        gl.uniform1f(p.u.uRowOff, y0);
         gl.viewport(0, 0, W, rows);
         let cur = 0;
         for (let k = 0; k <= passes.length; k++) {
           if (k) cur ^= 1;
+          // each surface with the program of its own type
+          const p = this.variant(k ? passes[k - 1].look : this.surface).p2d;
+          gl.useProgram(p.p);
+          this.common(p);
+          gl.uniform1i(p.u.uExport, sel);
+          gl.uniform1f(p.u.uRowOff, y0);
           this.surfaceUniforms(p, k ? passes[k - 1] : undefined, k ? tg[cur ^ 1].tex : null, true);
           gl.bindFramebuffer(gl.FRAMEBUFFER, tg[cur].fbo);
           gl.drawArrays(gl.TRIANGLES, 0, 3);

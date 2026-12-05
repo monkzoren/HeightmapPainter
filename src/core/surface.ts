@@ -13,8 +13,12 @@ export interface SurfaceSettings {
   colors: string[]; tints: string[];
   macro: number; macroBroad: number; relief: number; strata: number; strataScale: number; bleach: number; sheet: number; chanDark: number; corridor: number; trunk: number; speck: number;
   wipe: number; slopeAware: boolean;
-  /** 'sediment': the original painter's model; 'desert': rock / sand model for arid landscapes. */
+  /** 'sediment': the original painter's model; 'desert': rock / sand model for arid landscapes. Kept in step with `type` for the two types that are these models. */
   model: 'sediment' | 'desert';
+  /** The surface type (core/surftype.ts): the node graph that makes the colour and the layers. Absent (older projects): the type named by `model`. */
+  type?: string;
+  /** Values of the settings a surface type's graph declares (its Slider and Colour nodes), by key. A missing one has the node's default. */
+  params?: Record<string, number | string>;
 }
 
 export const DEFAULT_SURFACE: SurfaceSettings = {
@@ -146,26 +150,38 @@ const DUNE_BASE: Partial<SurfaceSettings> = {
   sheet: 0.3, chanDark: 0.15, corridor: 0.1, trunk: 0.15, speck: 0.08,
 };
 export const LOOKS: { id: string; label: string; patch: Partial<SurfaceSettings> }[] = [
-  { id: 'sahara', label: 'Sahara', patch: { ...DUNE_BASE, model: 'desert', colors: ['#9a6a45', '#c98f57', '#a4825f', '#d2b38a', '#cf9558'], tints: ['#c8773d', '#a98d72'] } },
-  { id: 'namib', label: 'Namib', patch: { ...DUNE_BASE, model: 'desert', colors: ['#7d4b31', '#b8653a', '#7c6150', '#cdb89c', '#bf6d3f'], tints: ['#b0512a', '#94796b'] } },
+  { id: 'sahara', label: 'Sahara', patch: { ...DUNE_BASE, model: 'desert', type: 'desert', colors: ['#9a6a45', '#c98f57', '#a4825f', '#d2b38a', '#cf9558'], tints: ['#c8773d', '#a98d72'] } },
+  { id: 'namib', label: 'Namib', patch: { ...DUNE_BASE, model: 'desert', type: 'desert', colors: ['#7d4b31', '#b8653a', '#7c6150', '#cdb89c', '#bf6d3f'], tints: ['#b0512a', '#94796b'] } },
   // Wadi Rum: albedo measured on Sentinel-2 L2A reflectance (July 2026) over the Copernicus
   // DEM, by distance from the rock outline (see docs/colour-from-data.md)
   {
     id: 'wadirum', label: 'Wadi Rum', patch: {
-      model: 'desert', windDir: 25, windStr: 0.35, macro: 1, macroBroad: 0.6, debrisAmt: 1, flowAmt: 0.2, flowThr: 0.8,
+      model: 'desert', type: 'desert', windDir: 25, windStr: 0.35, macro: 1, macroBroad: 0.6, debrisAmt: 1, flowAmt: 0.2, flowThr: 0.8,
       sheet: 0.5, bleach: 0, strata: 0.7, strataScale: 10, speck: 0.25,
       colors: ['#614227', '#b39373', '#7c5938', '#8d5e3a', '#894612'], tints: ['#996942', '#7c5d3f'],
     },
   },
-  { id: 'arabia', label: "Rub' al Khali", patch: { ...DUNE_BASE, model: 'desert', colors: ['#94704f', '#c99a6d', '#a08a6c', '#d8c7a8', '#cfa071'], tints: ['#c3834d', '#ab987f'] } },
+  { id: 'arabia', label: "Rub' al Khali", patch: { ...DUNE_BASE, model: 'desert', type: 'desert', colors: ['#94704f', '#c99a6d', '#a08a6c', '#d8c7a8', '#cfa071'], tints: ['#c3834d', '#ab987f'] } },
   {
     id: 'painter', label: 'Painter default', patch: {
-      model: 'sediment', colors: DEFAULT_COLORS.slice(), tints: DEFAULT_TINTS.slice(), slopeCut: 2, windStr: 1, siltAmt: 1, pondAmt: 0.65, debrisAmt: 0.71, flowAmt: 1,
+      model: 'sediment', type: 'sediment', colors: DEFAULT_COLORS.slice(), tints: DEFAULT_TINTS.slice(), slopeCut: 2, windStr: 1, siltAmt: 1, pondAmt: 0.65, debrisAmt: 0.71, flowAmt: 1,
       flowThr: 0.61, contrast: 1, jitScale: 116, jitAmp: 0.37, macro: 1.04, macroBroad: 0.5, relief: 0.17, strata: 0.95, strataScale: 4,
       bleach: 0.37, sheet: 1.5, chanDark: 0.49, corridor: 1.35, trunk: 1, speck: 0,
     },
   },
+  // a type made of small nodes: its colours and sliders are the graph's own (see core/surftype.ts)
+  { id: 'alpine', label: 'Alpine', patch: { type: 'alpine', params: {} } },
 ];
+
+/**
+ * Brings a look from an older project up to date: its surface type is the one its colour model
+ * names. Without this a surface over the base would take the base's type.
+ */
+export function normaliseLook<T extends Partial<SurfaceSettings>>(l: T): T {
+  if (!l.type && l.model) l.type = l.model;
+  if (l.type) l.params ??= {};
+  return l;
+}
 
 // ---------------------------------------------------------------- surfaces
 // A terrain has one base surface (the settings above, covering everything) and any number of
@@ -176,14 +192,14 @@ export const LOOKS: { id: string; label: string; patch: Partial<SurfaceSettings>
 
 /** The settings a surface has of its own: colours, colour model and everything that only changes how the analysis is coloured. */
 export const LOOK_KEYS: (keyof SurfaceSettings)[] = [
-  ...SURFACE_SECTIONS.flatMap(s => s.sliders).filter(s => s.kind === 'live').map(s => s.key), 'colors', 'tints', 'model',
+  ...SURFACE_SECTIONS.flatMap(s => s.sliders).filter(s => s.kind === 'live').map(s => s.key), 'colors', 'tints', 'model', 'type', 'params',
 ];
 export type SurfaceLook = Partial<SurfaceSettings>;
 
 /** A copy of the look in some settings (or of a patch: keys it does not have are left out). */
 export function lookOf(S: Partial<SurfaceSettings>): SurfaceLook {
   const out: any = {};
-  for (const k of LOOK_KEYS) if (S[k] !== undefined) out[k] = Array.isArray(S[k]) ? (S[k] as string[]).slice() : S[k];
+  for (const k of LOOK_KEYS) if (S[k] !== undefined) out[k] = Array.isArray(S[k]) ? (S[k] as string[]).slice() : k === 'params' ? { ...S.params } : S[k];
   return out;
 }
 
@@ -209,7 +225,7 @@ let surfSeq = 0;
 export function newSurface(name: string, from: Partial<SurfaceSettings>, o: Partial<SurfaceLayer> = {}): SurfaceLayer {
   return {
     id: `s${Date.now().toString(36)}${(surfSeq++).toString(36)}${Math.random().toString(36).slice(2, 6)}`, name, visible: true, opacity: 1,
-    cover: 'areas', areas: [], painted: false, height: null, slope: null, soft: 0.3, rough: 0.4, look: lookOf(from), ...o,
+    cover: 'areas', areas: [], painted: false, height: null, slope: null, soft: 0.3, rough: 0.4, look: normaliseLook(lookOf(from)), ...o,
   };
 }
 

@@ -2,7 +2,8 @@ import type { App } from '../app';
 import { BLENDS, type Layer, type LayerKind, type Terrain } from '../core/terrain';
 import { armDraw, drawArmed, pointAt, selectPoint, selectedPoint } from './gizmo';
 import { MIN_BIOME_BLEND, NO_SCALES, PROFILES, PT_HEIGHT, PT_WIDTH, SHAPE_FX, SHAPE_PRESETS, linePoints, newBiome, pointScales, setPointScale, withPointScales, type Biome, type Shape } from '../core/shapes';
-import { DEFAULT_SURFACE, LAYER_NAMES, DESERT_NAMES, TINT_NAMES, LOOKS, LOOK_KEYS, SURFACE_SECTIONS, lookOf, matchColours, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceLayer, type SurfaceSettings } from '../core/surface';
+import { DEFAULT_SURFACE, LOOKS, LOOK_KEYS, SURFACE_SECTIONS, lookOf, matchColours, normaliseLook, DEFAULT_COLORS, DEFAULT_TINTS, type SurfaceLayer, type SurfaceSettings } from '../core/surface';
+import { SURFACE_TYPES, colourValue, compileType, controlsOf, setColour, setSlider, setType, sliderValue, typeOf } from '../core/surftype';
 import { icon } from './icons';
 import { openResize, PROCESSES } from './dialogs';
 import { $, esc, popup, toast } from './dom';
@@ -426,11 +427,19 @@ export function renderInspector(el: HTMLElement, app: App) {
   // L: the look being edited (the selected surface's, or the base's). The simulation and the wind direction are S, shared by all
   const S = app.S, sd = app.surf, L = app.look, sl = app.surfLayer;
   const status = surfaceStatus(app);
-  const sections = SURFACE_SECTIONS.map((sec, i) => fold(app, `s:${sec.title}`, i !== 2 && i !== 3, sec.title, `
+  // The analysis (simulation, wind) is the same for every surface type. Everything else is the
+  // type's own: its colours and slider sections are read off its node graph.
+  const type = typeOf(L), ctl = controlsOf(type), usesModel = compileType(type).models.length > 0;
+  const analysis = SURFACE_SECTIONS.filter(sec => sec.title === 'Simulation' || sec.title === 'Wind').map(sec => fold(app, `s:${sec.title}`, true, sec.title, `
       ${sec.title === 'Simulation' ? `<label class="srow"><span>Resolution</span><select data-k="res">${[512, 1024, 2048, 4096].map(r => `<option value="${r}" ${S.res === r ? 'selected' : ''}>${r} px${r === 4096 ? ' (slow)' : ''}</option>`).join('')}</select></label>` : ''}
-      ${sec.sliders.map(s => `<label class="srow" title="${esc(s.tip ?? s.label)}"><span>${s.label}</span><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${(s.kind === 'live' ? L : S)[s.key]}" data-k="${s.key}" data-kind="${s.kind}"><output>${(s.fmt ?? String)((s.kind === 'live' ? L : S)[s.key] as number)}</output></label>`).join('')}
+      ${sec.sliders.filter(s => s.kind !== 'live' || usesModel).map(s => `<label class="srow" title="${esc(s.tip ?? s.label)}"><span>${s.label}</span><input type="range" min="${s.min}" max="${s.max}" step="${s.step}" value="${(s.kind === 'live' ? L : S)[s.key]}" data-k="${s.key}" data-kind="${s.kind}"><output>${(s.fmt ?? String)((s.kind === 'live' ? L : S)[s.key] as number)}</output></label>`).join('')}
       ${sec.note ? `<p class="note">${sec.note}</p>` : ''}
-      ${sl && (sec.title === 'Simulation' || sec.title === 'Wind') ? `<p class="note">${sec.title === 'Wind' ? 'Strength is this surface\'s own; the rest of the wind' : 'The simulation'} is shared by all surfaces.</p>` : ''}`)).join('');
+      ${sl ? `<p class="note">${sec.title === 'Wind' ? (usesModel ? 'Strength is this surface\'s own; the rest of the wind' : 'The wind') : 'The simulation'} is shared by all surfaces.</p>` : ''}`)).join('');
+  const own = ctl.sections.map(sec => fold(app, `s:${sec.title}`, sec.title !== 'Masks' && sec.title !== 'Richness', sec.title, `
+      ${sec.sliders.map(c => { const v = sliderValue(L, c); return `<label class="srow" title="${esc(c.tip)}"><span>${esc(c.label)}</span><input type="range" min="${c.min}" max="${c.max}" step="${c.step}" value="${v}" ${c.store === 'params' ? `data-param="${esc(c.key)}"` : `data-k="${c.key}" data-kind="live"`}><output>${esc(c.fmt(v))}</output></label>`; }).join('')}
+      ${sec.note ? `<p class="note">${sec.note}</p>` : ''}`)).join('');
+  const sections = analysis + own;
+  const swatch = (c: (typeof ctl.colours)[number]) => `<label><input type="color" value="${colourValue(L, c)}" ${c.store === 'params' ? `data-pcolor="${esc(c.key)}"` : c.store === 'colors' ? `data-color="${c.key}"` : `data-tint="${c.key}"`}><span>${esc(c.label)}</span></label>`;
   el.innerHTML = `
     <header><h3 class="fold-h" data-card="inspector" title="Click to fold or unfold">${icon('silt', 15)} Surface${sl ? ` <span class="fold-sub">· ${esc(sl.name)}</span>` : ''}</h3><button class="pill-btn primary" data-act="analyse" ${sd.running ? 'disabled' : ''}>${icon('play', 13)} ${sd.data ? 'Re-run' : 'Analyse'}</button></header>
     <p class="status" id="surface-status">${status}</p>
@@ -439,13 +448,13 @@ export function renderInspector(el: HTMLElement, app: App) {
       ${sl ? surfaceProps(app, sl) : ''}
       ${fold(app, 's:colours', true, `Layer colours${app.surfaces.length ? ` <span class="muted small">· ${sl ? esc(sl.name) : 'Base'}</span>` : ''}`, `
         <div class="looks">${LOOKS.map(l => `<button class="chip" data-look="${l.id}" title="Apply the ${esc(l.label)} look">${esc(l.label)}</button>`).join('')}</div>
-        <div class="srow"><span>Colour model</span><div class="seg" id="model-seg">${(['desert', 'sediment'] as const).map(m => `<button data-model="${m}" class="${L.model === m ? 'on' : ''}" title="${m === 'desert' ? 'Rock and sand: varnished walls, two-tone sand, scree, wadis' : 'The original sediment & albedo painter'}">${m === 'desert' ? 'Desert' : 'Sediment'}</button>`).join('')}</div></div>
-        <div class="swatch-grid">${(L.model === 'desert' ? DESERT_NAMES : LAYER_NAMES).map((n, i) => `<label><input type="color" value="${L.colors[i]}" data-color="${i}"><span>${i} ${n}</span></label>`).join('')}</div>
-        <div class="swatch-grid two">${TINT_NAMES[L.model].map((n, i) => `<label><input type="color" value="${L.tints[i]}" data-tint="${i}"><span>${n}</span></label>`).join('')}</div>
+        <label class="srow" title="${esc(type.tip)}"><span>Surface type</span><select data-stype>${SURFACE_TYPES.map(x => `<option value="${x.id}" title="${esc(x.tip)}" ${x.id === type.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
+        <div class="swatch-grid">${ctl.colours.filter(c => c.store !== 'tints').map(swatch).join('')}</div>
+        ${ctl.colours.some(c => c.store === 'tints') ? `<div class="swatch-grid two">${ctl.colours.filter(c => c.store === 'tints').map(swatch).join('')}</div>` : ''}
         <div class="row">
           <button class="pill-btn" data-act="ref">${icon('image', 14)} ${app.r.hasRef ? 'Change reference' : 'Reference image…'}</button>
-          <button class="pill-btn" data-act="calibrate" ${sd.refBitmap && sd.data?.F && !sd.calibrating ? '' : 'disabled'} title="Desert model: measure rock, sand ramps and open sand in a reference photo of this same area (north up, same extent) and fit the colours so the Satellite view matches it. Set the sun to the photo's sun first.">${sd.calibrating ? 'Calibrating…' : 'Calibrate'}</button>
-          <button class="pill-btn" data-act="match" ${sd.refPixels ? '' : 'disabled'} title="Quick match: take colours from the reference image's brightness bands (any image, no alignment needed)">Match</button>
+          <button class="pill-btn" data-act="calibrate" ${sd.refBitmap && sd.data?.F && !sd.calibrating && usesModel ? '' : 'disabled'} title="Desert model: measure rock, sand ramps and open sand in a reference photo of this same area (north up, same extent) and fit the colours so the Satellite view matches it. Set the sun to the photo's sun first.">${sd.calibrating ? 'Calibrating…' : 'Calibrate'}</button>
+          <button class="pill-btn" data-act="match" ${sd.refPixels && usesModel ? '' : 'disabled'} title="Quick match: take colours from the reference image's brightness bands (any image, no alignment needed)">Match</button>
           <button class="pill-btn" data-act="resetColours">Reset</button>
         </div>
         ${app.r.display === 'compare' ? `<label class="srow"><span>Wipe</span><input type="range" min="0" max="1" step="0.001" value="${S.wipe}" data-k="wipe" data-kind="live"><output>${pct(S.wipe)}</output></label>` : ''}`)}
@@ -458,7 +467,7 @@ export function renderInspector(el: HTMLElement, app: App) {
           <button class="pill-btn" data-act="loadLook">${icon('folder', 14)} Load look…</button>
           <button class="pill-btn" data-act="resetLook">Reset all</button>
         </div>
-        <p class="note">Index map = topmost layer present: 0 bedrock (steep), 1 flat rock, 2 debris, 3 water-laid silt and runoff, 4 wind sand.</p>`)}
+        <p class="note">Index map = topmost layer present: ${type.slots.map((n, i) => `${i} ${esc(n.toLowerCase())}`).join(', ')}. Weights: ${type.weights.map(esc).join(', ')}.</p>`)}
     </div>`;
 }
 
@@ -535,6 +544,13 @@ export function bindInspector(el: HTMLElement, app: App) {
       return;
     }
     if (k === 'res') { app.S.res = Number(inp.value); app.surfaceSettingChanged('sim'); app.refreshPanels(); return; }
+    if (inp.dataset.stype !== undefined) {
+      // another type: its settings start at the graph's own defaults
+      setType(app.look, inp.value);
+      app.surfaceSettingChanged('live');
+      app.refreshPanels();
+      return;
+    }
     if (k === 'slopeAware') { app.S.slopeAware = inp.checked; app.surfaceSettingChanged('live'); return; }
   });
   // the selected surface: where it shows
@@ -566,6 +582,19 @@ export function bindInspector(el: HTMLElement, app: App) {
   });
   el.addEventListener('input', e => {
     const inp = e.target as HTMLInputElement;
+    // a setting of the surface type's own graph (a Slider or Colour node)
+    if (inp.dataset.pcolor !== undefined || inp.dataset.param !== undefined) {
+      const ctl = controlsOf(typeOf(app.look));
+      if (inp.dataset.pcolor !== undefined) {
+        const c = ctl.colours.find(x => x.store === 'params' && x.key === inp.dataset.pcolor);
+        if (c) setColour(app.look, c, inp.value);
+      } else {
+        const c = ctl.sections.flatMap(x => x.sliders).find(x => x.store === 'params' && x.key === inp.dataset.param);
+        if (c) { setSlider(app.look, c, Number(inp.value)); const out = inp.parentElement!.querySelector('output'); if (out) out.textContent = c.fmt(Number(inp.value)); }
+      }
+      app.surfaceSettingChanged('live', inp.type === 'range');
+      return;
+    }
     if (inp.dataset.color) { app.look.colors[Number(inp.dataset.color)] = inp.value; app.surfaceSettingChanged('live'); return; }
     if (inp.dataset.tint) { app.look.tints[Number(inp.dataset.tint)] = inp.value; app.surfaceSettingChanged('live'); return; }
     const k = inp.dataset.k as keyof SurfaceSettings | undefined, kind = inp.dataset.kind as 'sim' | 'wind' | 'live' | undefined;
@@ -596,8 +625,6 @@ export function bindInspector(el: HTMLElement, app: App) {
     if (cover && sl) { if (sl.cover !== cover) app.setSurfaceProps(sl, { cover }, 'Where the surface shows'); return; }
     const area = (tg.closest('[data-area]') as HTMLElement | null)?.dataset.area;
     if (area && sl) { app.setSurfaceProps(sl, { areas: sl.areas.includes(area) ? sl.areas.filter(x => x !== area) : [...sl.areas, area] }, 'Surface area'); return; }
-    const mdl = (e.target as HTMLElement).closest('[data-model]') as HTMLElement | null;
-    if (mdl) { app.look.model = mdl.dataset.model as 'desert' | 'sediment'; app.surfaceSettingChanged('live'); app.refreshPanels(); return; }
     const look = (e.target as HTMLElement).closest('[data-look]') as HTMLElement | null;
     if (look) {
       const l = LOOKS.find(x => x.id === look.dataset.look)!;
@@ -653,12 +680,14 @@ export function bindInspector(el: HTMLElement, app: App) {
       }
       case 'resetColours':
         app.look.colors = DEFAULT_COLORS.slice(); app.look.tints = DEFAULT_TINTS.slice();
+        // the type's own colours go back to the ones its graph has
+        for (const c of controlsOf(typeOf(app.look)).colours) if (c.store === 'params') setColour(app.look, c, c.def);
         app.surfaceSettingChanged('live'); app.refreshPanels();
         break;
       case 'resetLook': {
-        if (sl) { Object.assign(sl.look, lookOf(DEFAULT_SURFACE)); app.surfaceSettingChanged('live'); app.refreshPanels(); break; }
+        if (sl) { Object.assign(sl.look, lookOf(DEFAULT_SURFACE)); setType(sl.look, 'sediment'); sl.look.params = {}; app.surfaceSettingChanged('live'); app.refreshPanels(); break; }
         const keepRes = app.S.res;
-        Object.assign(app.S, JSON.parse(JSON.stringify(DEFAULT_SURFACE)), { res: keepRes });
+        Object.assign(app.S, JSON.parse(JSON.stringify(DEFAULT_SURFACE)), { res: keepRes, type: 'sediment', params: {} });
         app.surfaceSettingChanged('sim'); app.requestWind(); app.refreshPanels();
         break;
       }
@@ -682,6 +711,13 @@ export function bindInspector(el: HTMLElement, app: App) {
             if (Array.isArray(d)) { if (Array.isArray(v) && v.length === d.length && v.every((c: string) => /^#[0-9a-f]{6}$/i.test(c))) (into as any)[k] = v.slice(); }
             else if (typeof v === typeof d && (typeof v !== 'number' || isFinite(v))) (into as any)[k] = v;
           }
+          // the surface type and its own settings; a file from before there were types names a colour model
+          if (typeof src.type === 'string') into.type = src.type; else if (src.model === 'desert' || src.model === 'sediment') into.type = src.model;
+          if (src.params && typeof src.params === 'object' && !Array.isArray(src.params)) {
+            into.params = {};
+            for (const [pk, pv] of Object.entries(src.params)) if ((typeof pv === 'number' && isFinite(pv)) || (typeof pv === 'string' && /^#[0-9a-f]{6}$/i.test(pv))) into.params[pk] = pv;
+          }
+          normaliseLook(into);
           const after = JSON.stringify([app.S.res, app.S.smooth, app.S.droplets, app.S.capacity, app.S.lifetime, app.S.seed, app.S.convergence]);
           app.surfaceSettingChanged(before !== after ? 'sim' : 'live');
           app.requestWind();

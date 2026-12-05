@@ -121,10 +121,22 @@ export function normaliseWeights(maps: Uint8Array[]): Uint8Array[] {
 
 /** Our three weight outputs, per colour model. */
 export function weightNames(model: Model): [string, string, string] {
-  return model === 'desert' ? ['Sand', 'Debris', 'Rock'] : ['Silt', 'Debris', 'Bedrock'];
+  return names(model).weights;
 }
 
-type Model = 'desert' | 'sediment';
+/**
+ * What a surface type calls its outputs (core/surftype.ts): its three weights, the single masks
+ * worth sending (channel, name, what it is) and its five index slots. `paint`: 'desert' where the
+ * paint channels go by the Desert model's names.
+ */
+export interface SurfaceNames { weights: [string, string, string]; masks: [number, string, string][]; slots: string[]; paint?: 'desert' }
+/** A surface type, or the name of one of the two types that are the old colour models. */
+type Model = 'desert' | 'sediment' | SurfaceNames;
+const OLD: Record<'desert' | 'sediment', SurfaceNames> = {
+  desert: { weights: ['Sand', 'Debris', 'Rock'], masks: [[0, 'Dune sand', 'Sand outside the wadis'], [2, 'Wadi floors', 'Sand on the wadi floors']], slots: ['Rock walls', 'Rock tops', 'Debris', 'Orange sand', 'Red sand'], paint: 'desert' },
+  sediment: { weights: ['Silt', 'Debris', 'Bedrock'], masks: [[2, 'Flow', 'Runoff channels'], [1, 'Debris (whole)', 'Debris, also where silt covers it']], slots: ['Bedrock', 'Flat rock', 'Debris', 'Silt', 'Sand'] },
+};
+const names = (m: Model): SurfaceNames => (typeof m === 'string' ? OLD[m] : m);
 
 /**
  * Something the app can send as a paint layer. `sel` is the surface render it is read from and
@@ -142,11 +154,7 @@ export interface MapRow { src: string; layer: string }
  *  - Colour layers: the five colour slots of the index map, one-hot; together they add up to 1.
  */
 export function sources(model: Model, biomes: { id: string; name: string }[] = []): Source[] {
-  const w = weightNames(model);
-  const masks: [number, string, string][] = model === 'desert'
-    ? [[0, 'Dune sand', 'Sand outside the wadis'], [2, 'Wadi floors', 'Sand on the wadi floors']]
-    : [[2, 'Flow', 'Runoff channels'], [1, 'Debris (whole)', 'Debris, also where silt covers it']];
-  const slots = model === 'desert' ? ['Rock walls', 'Rock tops', 'Debris', 'Orange sand', 'Red sand'] : ['Bedrock', 'Flat rock', 'Debris', 'Silt', 'Sand'];
+  const { weights: w, masks, slots } = names(model);
   return [
     ...w.map((label, k): Source => ({ id: `w${k}`, label, group: 'Weights', sel: 3 + k, ch: 0, tip: 'Blended weight; the three weights add up to 1' })),
     ...masks.map(([ch, label, tip]): Source => ({ id: `m${ch}`, label, group: 'Masks', sel: 6, ch, tip })),
@@ -254,7 +262,7 @@ export const DEFAULT_RULE: ReadRule = { use: '', lo: 0, hi: 1, from: '#6b4a2e', 
 
 /** The ways a read layer can drive the colour, named for the colour model. */
 export function readUses(model: Model): { id: ReadUse; label: string; tip: string }[] {
-  const d = model === 'desert';
+  const d = names(model).paint === 'desert';
   return [
     { id: 'silt', label: d ? 'Sand' : 'Silt (sediment)', tip: d ? 'Coloured as sand, also over rock' : 'Coloured as water-laid silt' },
     { id: 'debris', label: 'Debris', tip: 'Coloured as debris / scree' },

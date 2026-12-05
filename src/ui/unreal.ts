@@ -102,7 +102,7 @@ export function openUnreal(app: App) {
   // ---------------------------------------------------------------- Read tab
   const readTab = () => {
     const s = L.status!, busy = !!L.busy, layers = L.layers;
-    const uses = readUses(app.S.model), pct = (v: number) => Math.round(v * 100);
+    const uses = readUses(app.surfType), pct = (v: number) => Math.round(v * 100);
     const row = (name: string) => {
       const r = L.rule(name), n = esc(name);
       return `<span class="ue-name" title="${n}">${n}</span><span class="muted">→</span>
@@ -140,7 +140,7 @@ export function openUnreal(app: App) {
 
   // ---------------------------------------------------------------- Send tab
   const sendTab = () => {
-    const layers = L.layers, srcs = sources(app.S.model, app.biomeNames), groups = [...new Set(srcs.map(x => x.group))];
+    const layers = L.layers, srcs = sources(app.surfType, app.biomeNames), groups = [...new Set(srcs.map(x => x.group))];
     const srcOpts = (sel: string) => (srcs.some(x => x.id === sel) ? '' : '<option value="" selected>Choose…</option>') + groups.map(g =>
       `<optgroup label="${g}">${srcs.filter(x => x.group === g).map(x => `<option value="${x.id}" title="${esc(x.tip)}" ${x.id === sel ? 'selected' : ''}>${KIND[x.group]} · ${esc(x.label)}</option>`).join('')}</optgroup>`).join('');
     const layerOpts = (sel: string) => `<option value="">Don't send</option>` + layers.map(l =>
@@ -160,7 +160,7 @@ export function openUnreal(app: App) {
         <button class="pill-btn" data-act="addmap">${icon('plus', 14)} Add a layer</button>
         <label class="check" title="So that all the layers add up to 1"><input type="checkbox" id="ue-clear" ${L.cfg.clearOthers ? 'checked' : ''}> Set the other paint layers to 0</label>
       </div>
-      ${mapOverlaps(L.cfg.map, app.S.model, app.biomeNames) ? '<p class="note">These sources overlap, so the layers add up to more than 1. That suits layers without weight blending; for weight-blended layers send only Weights, or only Colour layers. Final colour channels are meant for three layers without weight blending that a material puts back together as RGB.</p>' : ''}
+      ${mapOverlaps(L.cfg.map, app.surfType, app.biomeNames) ? '<p class="note">These sources overlap, so the layers add up to more than 1. That suits layers without weight blending; for weight-blended layers send only Weights, or only Colour layers. Final colour channels are meant for three layers without weight blending that a material puts back together as RGB.</p>' : ''}
       ${layers.some(l => !l.hasInfo) ? `<p class="note">Layers marked "no layer info" need a layer info asset first: in Landscape mode → Paint, press + next to the layer${L.pieces.length > 1 ? ', on every landscape of this project' : ''}.</p>` : ''}
       <h4>Textures <span class="muted small">→ /Game/HeightmapPainter/</span></h4>
       <div class="ue-tex">${TEXTURES.map(tx => `<label class="check" title="${esc(tx.tip)}"><input type="checkbox" data-tex="${tx.id}" ${L.cfg.textures.includes(tx.id) ? 'checked' : ''}> ${tx.label}</label>`).join('')}</div>
@@ -263,7 +263,7 @@ export function openUnreal(app: App) {
       case 'tick-none': L.cfg.tiles = []; L.save(); render(); break;
       case 'addmap': {
         // next source that is not in the list yet
-        const free = sources(app.S.model, app.biomeNames).find(x => !L.cfg.map.some(r => r.src === x.id));
+        const free = sources(app.surfType, app.biomeNames).find(x => !L.cfg.map.some(r => r.src === x.id));
         L.cfg.map.push({ src: free?.id ?? 'w0', layer: '' });
         L.save(); render(); break;
       }

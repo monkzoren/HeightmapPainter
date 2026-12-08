@@ -75,6 +75,10 @@ describe('unreal link', () => {
     expect(sources('sediment').filter(x => x.group === 'Final colour').map(x => [x.id, x.label, x.sel, x.ch])).toEqual([['c0', 'Red', 1, 0], ['c1', 'Green', 1, 1], ['c2', 'Blue', 1, 2]]);
     expect(sources('desert').filter(x => x.group === 'Lit colour').map(x => x.sel)).toEqual([20, 20, 20]);
     expect(mapOverlaps([{ src: 'c0', layer: 'a' }, { src: 'c1', layer: 'b' }, { src: 'c2', layer: 'c' }], 'sediment')).toBe(true); // a colour does not add up to 1
+    // the index map in one layer: a source of its own, and not something that adds up to 1
+    expect(sources('sediment').filter(x => x.group === 'Index map').map(x => x.id)).toEqual(['ix']);
+    expect(mapProblem([{ src: 'ix', layer: 'Grass' }], ['Grass'].map(name => ({ name, hasInfo: true })), 'sediment')).toBe('');
+    expect(mapOverlaps([{ src: 'ix', layer: 'Grass' }], 'sediment')).toBe(true);
     expect(Array.from(srgbToLinear8(new Uint8Array([0, 128, 188, 255])))).toEqual([0, 55, 128, 255]);
     // layers named like colour channels start out mapped to the final colour
     const rgbLayers = ['RGBMask_R', 'RGBMask_G', 'RGBMask_B', 'Other'].map(name => ({ name, hasInfo: true }));

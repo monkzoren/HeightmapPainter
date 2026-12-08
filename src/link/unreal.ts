@@ -632,8 +632,9 @@ export class UnrealLink {
           const maps = await this.render(sel, chans);
           for (const s of want) if (s.sel === sel && isColourGroup(s.group)) data.set(s.id, srgbToLinear8(maps[chans.indexOf(s.ch)]));
         }
-        if (want.some(s => s.index !== undefined)) {
+        if (want.some(s => s.index !== undefined || s.group === 'Index map')) {
           const [idx] = await this.render(9, [0]);
+          if (want.some(s => s.id === 'ix')) data.set('ix', idx);
           for (const s of want) if (s.index !== undefined && !data.has(s.id)) data.set(s.id, indexMask(idx, s.index));
         }
         if (want.some(s => s.group === 'Biomes')) {

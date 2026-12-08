@@ -9,7 +9,7 @@ import { TEXTURES, type TextureKind, type TileRow } from '../link/unreal';
 import { APP_EDIT_LAYER, INDEX_SLOTS, gridRectFor, mapOverlaps, readUses, sources, type ReadUse } from '../link/protocol';
 
 /** Shown before a source's name, so "Weight · Debris" and "Colour layer · Debris" read apart when the list is closed. */
-const KIND = { Weights: 'Weight', Masks: 'Mask', 'Colour layers': 'Colour layer', Biomes: 'Biome', 'Final colour': 'Final colour', 'Lit colour': 'Lit colour' } as const;
+const KIND = { Weights: 'Weight', Masks: 'Mask', 'Colour layers': 'Colour layer', 'Index map': 'One layer', Biomes: 'Biome', 'Final colour': 'Final colour', 'Lit colour': 'Lit colour' } as const;
 
 type Tab = 'land' | 'read' | 'send';
 // kept while the app runs, so the dialog reopens where it was

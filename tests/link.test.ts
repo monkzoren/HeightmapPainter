@@ -122,6 +122,18 @@ describe('unreal link', () => {
     const r = composeRead([{ data: w, rule: rule({ use: 'ramp', from: '#000000', to: '#ff8000', opacity: 0.5 }) }], 4).colour;
     expect(Array.from(r.subarray(0, 4))).toEqual([0, 0, 0, 0]);
     expect(Array.from(r.subarray(12, 16))).toEqual([128, 64, 0, 128]);
+    // a colour kept in three layers comes back as the colour of the surface: linear in, sRGB out, opaque
+    const lin = new Uint8Array([0, 55, 128, 255]), zero = new Uint8Array(4);
+    const c3 = composeRead([{ data: lin, rule: rule({ use: 'red' }) }, { data: zero, rule: rule({ use: 'green' }) }, { data: lin, rule: rule({ use: 'blue' }) }], 4).colour;
+    expect(Array.from(c3.subarray(4, 8))).toEqual([128, 0, 128, 255]);
+    expect(Array.from(c3.subarray(12, 16))).toEqual([255, 0, 255, 255]);
+    // red alone still gives a colour (the others count as 0)
+    expect(Array.from(composeRead([{ data: lin, rule: rule({ use: 'red' }) }], 4).colour.subarray(12, 16))).toEqual([255, 0, 0, 255]);
+    // an index layer: slot ÷ 4 in, the colour of that slot out
+    const ix = new Uint8Array([0, 64, 191, 255]), sl = ['#ff0000', '#00ff00', '#0000ff', '#ffff00', '#ffffff'];
+    const ci = composeRead([{ data: ix, rule: rule({ use: 'index', slots: sl }) }], 4).colour;
+    expect([0, 4, 8, 12].map(i => Array.from(ci.subarray(i, i + 3)))).toEqual([[255, 0, 0], [0, 255, 0], [255, 255, 0], [255, 255, 255]]);
+    expect(composeRead([{ data: ix, rule: rule({ use: 'index', slots: sl }) }], 4).paint.some(v => v > 0)).toBe(false);
     // biomes share each texel, so their colours are summed by weight whatever their order
     const half = new Uint8Array([128]);
     const red = rule({ use: 'ramp', from: '#ff0000', to: '#ff0000', shared: true }), blue = rule({ use: 'ramp', from: '#0000ff', to: '#0000ff', shared: true });

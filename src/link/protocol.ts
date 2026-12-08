@@ -245,7 +245,7 @@ export function fitMap(map: MapRow[], layers: UeLayer[], guess: boolean): MapRow
 }
 
 /** What a paint layer read from Unreal does in the app ('' = not read). */
-export type ReadUse = '' | 'silt' | 'debris' | 'flow' | 'rock' | 'ramp';
+export type ReadUse = '' | 'silt' | 'debris' | 'flow' | 'rock' | 'ramp' | 'red' | 'green' | 'blue' | 'index';
 /**
  * How one Unreal paint layer is used. `lo`..`hi` (0..1) is the curve: weights at or below `lo`
  * count as nothing, at or above `hi` as full. A ramp also has its two colours and an opacity.
@@ -257,7 +257,14 @@ export interface ReadRule {
    * weight instead of laid one over the other, so the blend does not depend on their order.
    */
   shared?: boolean;
+  /** For an index layer: the colour of each slot, in order. The layer holds slot ÷ (slots − 1). */
+  slots?: string[];
 }
+/** The colours an index layer starts with, when the surface has none to give. */
+export const INDEX_SLOTS = ['#6f6a64', '#9a8f7e', '#8a7a66', '#c9b48e', '#d9a56a'];
+/** Which slot a weight of an index layer is: the app writes slot ÷ (slots − 1). */
+export const slotOf = (weight: number, slots: number) => Math.min(slots - 1, Math.max(0, Math.round((weight / 255) * (slots - 1))));
+const linToSrgb = (v: number) => (v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055);
 export const DEFAULT_RULE: ReadRule = { use: '', lo: 0, hi: 1, from: '#6b4a2e', to: '#e8d9b0', opacity: 1 };
 
 /** The ways a read layer can drive the colour, named for the colour model. */
@@ -269,6 +276,10 @@ export function readUses(model: Model): { id: ReadUse; label: string; tip: strin
     { id: 'flow', label: d ? 'Wadi (water)' : 'Flow (water)', tip: d ? 'Coloured as a wadi floor' : 'Coloured as a runoff channel' },
     { id: 'rock', label: d ? 'Rock' : 'Bare rock', tip: d ? 'Coloured as rock' : 'Bare rock: no silt, debris or flow from the simulation' },
     { id: 'ramp', label: 'Colour ramp', tip: 'Its own gradient over the albedo: the first colour where the layer starts, the second where it is full' },
+    { id: 'red', label: 'Colour: red', tip: 'The red of a colour kept in three paint layers (as Final colour is sent). Read red, green and blue together: they become the colour of the surface' },
+    { id: 'green', label: 'Colour: green', tip: 'The green of a colour kept in three paint layers' },
+    { id: 'blue', label: 'Colour: blue', tip: 'The blue of a colour kept in three paint layers' },
+    { id: 'index', label: 'Index map', tip: 'A layer that holds which colour slot each place is, as slot ÷ 4 (as the index map is sent): every slot gets its own colour' },
   ];
 }
 
@@ -277,16 +288,44 @@ const CHANNEL: Record<string, number> = { silt: 0, debris: 1, flow: 2, rock: 3 }
 /**
  * Layers read from Unreal → what the surface shader takes: `paint` in the channels of the
  * surface paint (silt, debris, flow, bare rock; the strongest layer wins per channel), and
- * `colour`, the ramps blended in order (sRGB, premultiplied alpha).
+ * `colour`, what is laid over the albedo (sRGB, premultiplied alpha): first a colour read from
+ * three layers (red, green, blue; linear values, as Final colour is sent), then index layers in
+ * the colours of their slots, then the ramps in order.
  */
 export function composeRead(layers: { data: Uint8Array; rule: ReadRule }[], n: number): { paint: Uint8Array; colour: Uint8Array } {
   const paint = new Uint8Array(n * 4), colour = new Uint8Array(n * 4), acc = new Float32Array(n * 4);
   let ramps = false;
-  for (const { data, rule } of layers) {
-    if (!rule.use) continue;
+  const curve = (rule: ReadRule) => {
     // the curve, as a table over the 256 weights
     const lut = new Float32Array(256), span = Math.max(1 / 255, rule.hi - rule.lo);
     for (let v = 0; v < 256; v++) lut[v] = Math.min(1, Math.max(0, (v / 255 - rule.lo) / span));
+    return lut;
+  };
+  // a colour in three layers: whichever of the three are read, the others count as 0
+  const rgb = (['red', 'green', 'blue'] as const).map(u => layers.find(l => l.rule.use === u));
+  if (rgb.some(Boolean)) {
+    ramps = true;
+    const al = Math.max(...rgb.map(l => l?.rule.opacity ?? 0));
+    rgb.forEach((l, c) => {
+      if (!l) return;
+      const lut = curve(l.rule).map(linToSrgb);
+      for (let i = 0; i < n; i++) acc[i * 4 + c] = lut[l.data[i]] * al;
+    });
+    for (let i = 0; i < n; i++) acc[i * 4 + 3] = al;
+  }
+  for (const { data, rule } of layers) {
+    if (rule.use !== 'index') continue;
+    ramps = true;
+    const cols = (rule.slots?.length ? rule.slots : INDEX_SLOTS).map(hexRGB), al = rule.opacity;
+    for (let i = 0; i < n; i++) {
+      const col = cols[slotOf(data[i], cols.length)], j = i * 4;
+      for (let c = 0; c < 3; c++) acc[j + c] = acc[j + c] * (1 - al) + col[c] * al;
+      acc[j + 3] = acc[j + 3] * (1 - al) + al;
+    }
+  }
+  for (const { data, rule } of layers) {
+    if (!rule.use || rule.use === 'red' || rule.use === 'green' || rule.use === 'blue' || rule.use === 'index') continue;
+    const lut = curve(rule);
     if (rule.use !== 'ramp') {
       const c = CHANNEL[rule.use];
       for (let i = 0; i < n; i++) { const v = Math.round(lut[data[i]] * 255); if (v > paint[i * 4 + c]) paint[i * 4 + c] = v; }

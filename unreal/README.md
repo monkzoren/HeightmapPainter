@@ -41,6 +41,8 @@ The link starts with the editor on `127.0.0.1:30090`. You can change the port or
 6. Optional: under **Read from Unreal**, use paint layers you already have in Unreal to colour the surface in the app. For each layer choose what it colours as:
    - **Silt / Sand, Debris, Flow / Wadi (water), Rock:** the layer acts like surface paint of that kind, so the app colours it with its own model and it also shows up in the weights you send.
    - **Colour ramp:** the layer gets its own gradient over the albedo, from the first colour where the layer starts to the second where it is full.
+   - **Colour: red / green / blue:** a colour kept in three paint layers, as **Final colour** is sent. Read the three together and they become the colour of the surface in the app. The values are taken as linear.
+   - **Index map:** a paint layer that holds which colour slot each place is, as slot ÷ 4 (0, 25 %, 50 %, 75 %, 100 % for slots 0 to 4, as the index map is sent). Every slot is shown in its own colour; they start as the colours of the surface and can be changed in the row.
    - **Curve from … to …** sets which weights count as nothing and as full, for a harder or softer edge.
    - Layers are read when you choose a use, when you press **Read layers**, and with every pull. They are not saved in the project: they are read again from Unreal.
    - A layer cannot be both read and sent back.

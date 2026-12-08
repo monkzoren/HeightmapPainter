@@ -27,6 +27,7 @@ import type { TerrainJob } from './workers/terrain.worker';
 import type { Platform, ProjectMeta } from './platform';
 import { saveProject, loadProject, metaOf, thumbnail, canvasBlob, type SavedView } from './project';
 import { icon } from './ui/icons';
+import { fmtLength, likeness, niceLength, orbitMetresPerPx } from './core/scale';
 import { $, $$, esc, toast, popup } from './ui/dom';
 import { renderLayers, bindLayers, renderInspector, bindInspector, renderCtxbar, bindCtxbar, surfaceStatus } from './ui/panels';
 import { Library } from './ui/library';
@@ -165,7 +166,7 @@ export class App {
     const v = load<Partial<SavedView>>('view', {});
     this.applyView(v);
     this.r.surface = this.S;
-    this.r.onDraw = () => this.updateZoomLabel();
+    this.r.onDraw = () => { this.updateZoomLabel(); this.updateScale(); };
     this.r.onTypeError = (type, why) => toast(`The surface type "${type.name}" could not be compiled and is shown as Sediment: ${why.slice(0, 160)}`, 'err');
     this.hist.onChange = () => this.refreshChrome();
 
@@ -1255,6 +1256,7 @@ export class App {
 
   refreshViewbar() {
     $$('.dim-seg button').forEach(b => b.classList.toggle('on', (b.dataset.dim === '3d') === this.r.is3D));
+    $('#btn-eye').classList.toggle('on', this.r.is3D && this.r.walk);
     $('#display-label').textContent = DISPLAYS.find(d => d.id === this.r.display)!.label;
   }
 
@@ -1263,12 +1265,59 @@ export class App {
     if (z) z.textContent = this.r.is3D ? '3D' : `${Math.round(this.r.view.zoom / (devicePixelRatio || 1) * 100)}%`;
   }
 
+  /**
+   * True size: a scale bar for the middle of the view, the size of the whole map, and in 3D a
+   * pole of a round height standing where the view is centred, with something of that height.
+   */
+  updateScale() {
+    const el = document.getElementById('scale'), t = this.t, r = this.r;
+    if (!el) return;
+    el.hidden = !t;
+    if (!t) return;
+    const walk = r.is3D && r.walk, h = r.canvas.clientHeight;
+    const mpp = r.is3D ? orbitMetresPerPx(r.cam.dist, Renderer.FOV, h) : t.cell / Math.max(1e-6, r.pxPerTexel());
+    const len = niceLength(mpp * 140), bar = el.querySelector<HTMLElement>('.scale-bar')!;
+    bar.hidden = walk || !len;
+    if (len) { $('#scale-len').style.width = `${len / mpp}px`; $('#scale-label').textContent = fmtLength(len); }
+    const relief = Math.max(0, r.maxH - r.minH) * t.heightRange;
+    $('#scale-map').textContent = walk
+      ? `Eye level, ${Renderer.EYE} m above the ground · map ${fmtLength((t.w - 1) * t.cell)} wide`
+      : `Map ${fmtLength((t.w - 1) * t.cell)} × ${fmtLength((t.h - 1) * t.cell)} · ${fmtLength(relief)} from lowest to highest${r.is3D && Math.abs(r.exaggeration - 1) > 0.01 ? ` · heights drawn × ${r.exaggeration.toFixed(2)}` : ''}`;
+    const pole = el.querySelector<SVGSVGElement>('#scale-pole')!;
+    const box = r.canvas.getBoundingClientRect();
+    let shown = false;
+    if (r.is3D && !walk) {
+      const tall = niceLength(mpp * 110), y0 = r.groundAt(r.cam.tx, r.cam.tz);
+      const a = r.projectWorld(r.cam.tx, y0, r.cam.tz), b = r.projectWorld(r.cam.tx, y0 + tall * r.exaggeration, r.cam.tz);
+      if (a && b && tall) {
+        const ln = pole.querySelector('line')!, tx = pole.querySelector('text')!;
+        ln.setAttribute('x1', String(a[0] - box.left)); ln.setAttribute('y1', String(a[1] - box.top));
+        ln.setAttribute('x2', String(b[0] - box.left)); ln.setAttribute('y2', String(b[1] - box.top));
+        tx.setAttribute('x', String(b[0] - box.left + 7)); tx.setAttribute('y', String(b[1] - box.top + 4));
+        tx.textContent = `${fmtLength(tall)} · ${likeness(tall)}`;
+        shown = true;
+      }
+    }
+    pole.style.display = shown ? '' : 'none';
+  }
+
+  /** Eye level on or off: the camera stands where the orbit view was centred. */
+  setWalk(on: boolean) {
+    if (!this.t) return;
+    if (on && !this.r.is3D) this.set3D(true);
+    this.r.walk = on;
+    if (on) this.r.look = 0;
+    this.refreshViewbar();
+    $('#hint').innerHTML = this.hintFor();
+    this.r.draw();
+  }
+
   hintFor(): string {
     if (!this.t) return '';
     const k = (s: string) => `<kbd>${s}</kbd>`;
-    const nav = this.r.is3D ? `${k('Space')}/middle-drag orbit · right-drag pan · wheel zoom` : `${k('Space')}-drag pan · wheel zoom`;
+    const nav = this.r.is3D && this.r.walk ? `${k('Space')}/middle-drag look round · right-drag or wheel walk · ${k('E')} leaves eye level` : this.r.is3D ? `${k('Space')}/middle-drag orbit · right-drag pan · wheel zoom` : `${k('Space')}-drag pan · wheel zoom`;
     switch (this.tool) {
-      case 'hand': return this.r.is3D ? 'Drag to orbit · right-drag pan · wheel zoom' : 'Drag to pan · wheel zoom';
+      case 'hand': return this.r.is3D && this.r.walk ? `Drag to look round · right-drag or wheel walks · ${k('E')} leaves eye level` : this.r.is3D ? 'Drag to orbit · right-drag pan · wheel zoom' : 'Drag to pan · wheel zoom';
       case 'raise': return `Paint to raise · ${k('Alt')} lowers · ${k('[')} ${k(']')} size · ${k('1')}–${k('0')} strength · ${nav}`;
       case 'flatten': return `Levels to the height where you start · ${k('Alt')}+click picks a height · ${nav}`;
       case 'noise': return `Paint fractal detail · ${k('Alt')} subtracts · ${nav}`;
@@ -1314,6 +1363,7 @@ export class App {
   set3D(on: boolean) {
     if (this.r.is3D === on) return;
     this.r.is3D = on;
+    if (!on) this.r.walk = false;
     if (on && this.t && this.r.cam.dist <= 1) this.r.fit();
     this.refreshViewbar();
     this.refreshTools();
@@ -1527,6 +1577,7 @@ export class App {
     });
     $$('.ws-seg button').forEach(b => b.addEventListener('click', () => this.setWorkspace(b.dataset.ws as Workspace)));
     $$('.dim-seg button').forEach(b => b.addEventListener('click', () => this.set3D(b.dataset.dim === '3d')));
+    $('#btn-eye').addEventListener('click', () => this.setWalk(!(this.r.is3D && this.r.walk)));
     $('#btn-undo').addEventListener('click', () => this.undo());
     $('#btn-redo').addEventListener('click', () => this.redo());
     $('#btn-new').addEventListener('click', () => openNewTerrain(this));
@@ -1720,6 +1771,7 @@ export class App {
       }
       if (e.key === 'Tab') { e.preventDefault(); this.toggleFocusMode(); return; }
       if (e.key === '`' || e.code === 'Backquote') { this.set3D(!this.r.is3D); return; }
+      if (e.code === 'KeyE' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) { this.setWalk(!(this.r.is3D && this.r.walk)); return; }
       if (e.key === '[' || e.key === ']' || e.code === 'BracketLeft' || e.code === 'BracketRight') {
         const up = e.key === ']' || e.code === 'BracketRight';
         if (e.shiftKey) {
@@ -1910,11 +1962,13 @@ function shell(app: App): string {
         </div>
         <div class="job" id="job"><span id="job-label"></span><div class="job-track"><div id="job-bar"></div></div><button id="job-cancel" class="mini" title="Cancel">${icon('close', 14)}</button></div>
         <div class="surface-pill" id="surface-pill">${icon('info', 15)}<span id="surface-pill-label"></span><button class="pill-btn primary" id="surface-pill-btn">Analyse</button></div>
+        <div class="scale" id="scale"><svg id="scale-pole"><line/><text></text></svg><div class="scale-bar"><i id="scale-len"></i><span id="scale-label"></span></div><span id="scale-map"></span></div>
         <div class="statusline"><span class="hint" id="hint"></span><span class="readout" id="readout"></span></div>
         <div class="zoom viewbar">
           <button id="btn-display" class="vb-text" title="Display mode (Shift+1…9)">${icon('image', 15)}<span id="display-label">Shaded</span>${icon('chevronDown', 12)}</button>
           <button id="btn-overlays" title="Overlays, sun and 3D height">${icon('sun', 15)}</button>
           <div class="seg dim-seg" title="2D / 3D (\`)"><button data-dim="2d">2D</button><button data-dim="3d">3D</button></div>
+          <button id="btn-eye" title="Eye level: stand on the ground where the view is centred, 1.8 m up, and see the terrain at the size a player will (E)">${icon('eye', 15)}</button>
           <span class="vsep"></span>
           <button id="zoom-out" title="Zoom out (${MOD}+−)">${icon('minus', 16)}</button>
           <button id="zoom-val" title="Fit (${MOD}+0)">100%</button>

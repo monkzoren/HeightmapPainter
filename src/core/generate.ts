@@ -41,6 +41,12 @@ export interface GenParams {
 }
 
 /** `as`: the generator a preset is a setting of (the three dune presets are one simulation). `group`: where it is listed. */
+/** How large the real thing is: the terrain (width, height range, metres) that holds a preset at true size. */
+export const REAL_SIZE: Partial<Record<Preset, [number, number]>> = {
+  hills: [4000, 300], mountains: [12000, 2000], alps: [12000, 2500], mesas: [6000, 400], canyons: [8000, 1000], islands: [8000, 800], jebels: [8000, 800],
+  glacial: [12000, 2400], rounded: [12000, 1200], karst: [4000, 400], volcano: [12000, 2400], fjords: [16000, 1800], plateau: [16000, 1600], badlands: [3000, 200], craters: [8000, 800],
+};
+
 export const PRESETS: { id: Preset; label: string; p: Partial<GenParams>; as?: Preset; group?: string; tip?: string }[] = [
   { id: 'hills', label: 'Rolling hills', p: { scale: 3, detail: 6, roughness: 0.45, kind: 'fbm', warp: 0.4, falloff: 0, terraces: 0, base: 0.1, height: 0.35 } },
   { id: 'mountains', label: 'Mountains', p: { scale: 1.8, detail: 8, roughness: 0.48, kind: 'ridged', warp: 0.5, falloff: 0, terraces: 0, base: 0.05, height: 0.7 } },
@@ -111,6 +117,15 @@ function craters(u: number, v: number, seed: number, layers: number): number {
 export function defaultGen(preset: Preset = 'hills', seed = 1): GenParams {
   const base: GenParams = { preset, seed, scale: 3, detail: 6, roughness: 0.5, kind: 'fbm', warp: 0.4, falloff: 0, terraces: 0, base: 0.1, height: 0.5, erode: 0 };
   return { ...base, ...PRESETS.find(p => p.id === preset)!.p, preset, seed };
+}
+
+/** How large a preset's shapes come out on a terrain: its largest shapes across, and its relief, in metres. */
+export function landformSize(p: GenParams, world: number, range: number): { across: number | null; relief: number } {
+  const algo = algoOf(p.preset), relief = Math.max(0, p.height) * range;
+  if (p.preset === 'flat') return { across: null, relief: 0 };
+  if (algo === 'dunes') return { across: null, relief };
+  if (algo === 'jebels') return { across: 1500 * Math.max(0.2, p.scale / 4), relief };
+  return { across: (algo in SPURS ? 4032 : world) / Math.max(0.05, p.scale), relief };
 }
 
 export function generate(w: number, h: number, p: GenParams, prog?: (f: number) => void): Float32Array {

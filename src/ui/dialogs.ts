@@ -1,6 +1,7 @@
 import { App, MOD, load, store } from '../app';
 import { Terrain, SIZE_PRESETS, isProcedural, resample, type Blend, type Layer } from '../core/terrain';
-import { PRESETS as GEN_PRESETS, algoOf, defaultGen, type GenParams, type Preset } from '../core/generate';
+import { PRESETS as GEN_PRESETS, REAL_SIZE, algoOf, defaultGen, landformSize, type GenParams, type Preset } from '../core/generate';
+import { fmtLength, likeness } from '../core/scale';
 import { DEFAULT_HYDRAULIC } from '../core/filters';
 import { decodeBrowser, decodePNG, decodeRaw16, decodeRaw32, decodeTIFF, guessRawSize, type HeightImage } from '../io/formats';
 import { thumbnail } from '../project';
@@ -73,6 +74,7 @@ export function openNewTerrain(app: App, asLayer = false) {
           <label class="srow"><span>Height range</span><input type="number" min="1" data-k="range" value="${range}"><i>m</i></label>`}
           <div class="srow"><span>Noise</span><div class="seg" id="gen-kind">${(['fbm', 'ridged', 'billow'] as const).map(k => `<button data-kind="${k}" class="${g.kind === k ? 'on' : ''}">${k === 'fbm' ? 'Smooth' : k === 'ridged' ? 'Ridged' : 'Billow'}</button>`).join('')}</div></div>
           <div id="gen-sliders"></div>
+          <p class="gen-size" id="gen-size"></p>
           <label class="srow"><span>Seed</span><input type="number" data-g="seed" value="${g.seed}"></label>
         </div>
       </div>
@@ -113,7 +115,21 @@ export function openNewTerrain(app: App, asLayer = false) {
         slider('height', 'Height', 0, 1, 0.01, pct);
     el.querySelector<HTMLElement>('#gen-kind')!.closest('.srow')!.toggleAttribute('hidden', algoOf(g.preset) === 'dunes' || algoOf(g.preset) === 'jebels');
   };
+  // true size: how large this comes out on this terrain, and how large the real thing is
+  const sizeNote = () => {
+    const out = el.querySelector<HTMLElement>('#gen-size')!, s = landformSize(g, worldSize, range), real = REAL_SIZE[g.preset];
+    const px = worldSize / Math.max(1, size - 1);
+    let html = s.relief > 0 ? `On this terrain: ${s.across ? `largest shapes about <b>${fmtLength(s.across)}</b> across, ` : ''}up to <b>${fmtLength(s.relief)}</b> high (${likeness(s.relief)}), ${fmtLength(px)} per pixel.` : '';
+    const small = !!real && s.relief > 0 && (worldSize < real[0] * 0.6 || s.relief < real[1] * g.height * 0.6);
+    if (real && small) {
+      html += ` The real thing is about <b>${fmtLength(real[0])}</b> wide with <b>${fmtLength(real[1])}</b> of height: here it is a small one.`;
+      html += asLayer ? '' : ` <button class="mini" data-act="realsize" title="Set the world size and height range to hold this landform at its true size">Use real size</button>`;
+    }
+    out.innerHTML = html;
+    out.classList.toggle('warn', !!small);
+  };
   renderSliders();
+  sizeNote();
 
   // live previews
   let seq = 0, timer = 0;
@@ -151,6 +167,7 @@ export function openNewTerrain(app: App, asLayer = false) {
       const nm = el.querySelector<HTMLInputElement>('#gen-name');
       if (nm && GEN_PRESETS.some(p => p.label === nm.value || !nm.value)) nm.value = GEN_PRESETS.find(p => p.id === id)!.label;
       renderSliders();
+      sizeNote();
       refresh();
       return;
     }
@@ -159,6 +176,16 @@ export function openNewTerrain(app: App, asLayer = false) {
     const bl = tg.closest('[data-blend]') as HTMLElement | null;
     if (bl) { blend = bl.dataset.blend as Blend; el.querySelectorAll('[data-blend]').forEach(x => x.classList.toggle('on', x === bl)); return; }
     const act = (tg.closest('[data-act]') as HTMLElement | null)?.dataset.act;
+    if (act === 'realsize') {
+      const real = REAL_SIZE[g.preset];
+      if (real) {
+        [worldSize, range] = real;
+        el.querySelector<HTMLInputElement>('[data-k=world]')!.value = String(worldSize);
+        el.querySelector<HTMLInputElement>('[data-k=range]')!.value = String(range);
+        renderSliders(); sizeNote(); refresh();
+      }
+      return;
+    }
     if (act === 'dice') {
       g.seed = Math.floor(Math.random() * 99999) + 1;
       el.querySelector<HTMLInputElement>('[data-g=seed]')!.value = String(g.seed);
@@ -201,10 +228,11 @@ export function openNewTerrain(app: App, asLayer = false) {
     }
     if (inp.dataset.k === 'world') { worldSize = Number(inp.value) || worldSize; refresh(); }
     if (inp.dataset.k === 'range') { range = Number(inp.value) || range; refresh(); }
+    sizeNote();
   });
   el.addEventListener('change', e => {
     const inp = e.target as HTMLSelectElement;
-    if (inp.dataset.k === 'size') size = Number(inp.value);
+    if (inp.dataset.k === 'size') { size = Number(inp.value); sizeNote(); }
   });
 }
 

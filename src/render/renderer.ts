@@ -46,6 +46,12 @@ export class Renderer {
   t: Terrain | null = null;
   view = { zoom: 1, panX: 0, panY: 0 };
   cam = { yaw: -0.6, pitch: 0.55, dist: 1, tx: 0, ty: 0, tz: 0 };
+  /** Eye level: the camera stands on the ground where the orbit view was looking, 1.8 m up. */
+  walk = false;
+  /** How far up or down the eye-level camera looks, radians. */
+  look = 0;
+  static readonly FOV = (45 * Math.PI) / 180;
+  static readonly EYE = 1.8;
   is3D = false;
   display: Display = 'shaded';
   overlays: Overlays = { contours: 0, clip: true, water: false, waterLevel: 0.2 };
@@ -350,6 +356,7 @@ export class Renderer {
   }
 
   zoomAt(clientX: number, clientY: number, factor: number) {
+    if (this.is3D && this.walk) { this.stride(0, (factor > 1 ? 1 : -1) * Math.max(4, (this.t?.worldSize ?? 1000) / 250)); return; }
     if (this.is3D) {
       this.cam.dist = Math.min(this.t ? this.t.worldSize * 8 : 1e6, Math.max(1, this.cam.dist / factor));
       this.draw();
@@ -364,8 +371,33 @@ export class Renderer {
     this.draw();
   }
 
+  /** Eye level: moves over the ground, `side` metres to the right and `ahead` metres forward. */
+  stride(side: number, ahead: number) {
+    const t = this.t;
+    if (!t) return;
+    const cy = Math.cos(this.cam.yaw), sy = Math.sin(this.cam.yaw), hx = this.worldW() / 2, hz = this.worldH() / 2;
+    this.cam.tx = Math.min(hx, Math.max(-hx, this.cam.tx + side * cy - ahead * sy));
+    this.cam.tz = Math.min(hz, Math.max(-hz, this.cam.tz - side * sy - ahead * cy));
+    this.draw();
+  }
+
+  /** Height of the ground at a place in the 3D view, metres as drawn. */
+  groundAt(x: number, z: number): number {
+    const t = this.t!;
+    return t.sample((x / this.worldW() + 0.5) * (t.w - 1), (z / this.worldH() + 0.5) * (t.h - 1)) * t.heightRange * this.exaggeration;
+  }
+
+  /** A place in the 3D view → pointer position, or null when it is behind the camera. */
+  projectWorld(x: number, y: number, z: number): [number, number] | null {
+    if (!this.vp) return null;
+    const r = this.canvas.getBoundingClientRect(), p = transform(this.vp, [x, y, z, 1]);
+    if (p[3] <= 1e-6) return null;
+    return [r.left + (p[0] / p[3] * 0.5 + 0.5) * r.width, r.top + (0.5 - p[1] / p[3] * 0.5) * r.height];
+  }
+
   pan(dx: number, dy: number) {
     const dpr = devicePixelRatio || 1;
+    if (this.is3D && this.walk) { this.stride(-dx * 0.25, dy * 0.25); return; }
     if (this.is3D) {
       const s = this.cam.dist * 0.0016;
       const cy = Math.cos(this.cam.yaw), sy = Math.sin(this.cam.yaw);
@@ -379,6 +411,12 @@ export class Renderer {
   }
 
   orbit(dx: number, dy: number) {
+    if (this.walk) {
+      this.cam.yaw += dx * 0.004;
+      this.look = Math.min(1.3, Math.max(-1.3, this.look + dy * 0.004));
+      this.draw();
+      return;
+    }
     this.cam.yaw += dx * 0.006;
     this.cam.pitch = Math.min(1.5, Math.max(0.05, this.cam.pitch + dy * 0.006));
     this.draw();
@@ -670,14 +708,17 @@ export class Renderer {
     const useAlb = this.bakeAlbedo();
     gl.viewport(0, 0, w, h);
     const c = this.cam, sx = this.worldW(), sz = this.worldH(), hm = t.heightRange * this.exaggeration;
-    const eye = [
+    const walk = this.walk;
+    const eye = walk ? [c.tx, this.groundAt(c.tx, c.tz) + Renderer.EYE, c.tz] : [
       c.tx + c.dist * Math.cos(c.pitch) * Math.sin(c.yaw),
       c.ty + c.dist * Math.sin(c.pitch),
       c.tz + c.dist * Math.cos(c.pitch) * Math.cos(c.yaw),
     ];
     this.eye = eye;
-    const proj = perspective((45 * Math.PI) / 180, w / h, Math.max(0.5, c.dist * 0.01), c.dist * 4 + t.worldSize * 4);
-    const vp = mul(proj, lookAt(eye, [c.tx, c.ty, c.tz], [0, 1, 0]));
+    // at eye level the camera looks the way the orbit camera did, from the ground
+    const at = walk ? [eye[0] - Math.cos(this.look) * Math.sin(c.yaw), eye[1] + Math.sin(this.look), eye[2] - Math.cos(this.look) * Math.cos(c.yaw)] : [c.tx, c.ty, c.tz];
+    const proj = perspective(walk ? (60 * Math.PI) / 180 : Renderer.FOV, w / h, walk ? 0.3 : Math.max(0.5, c.dist * 0.01), c.dist * 4 + t.worldSize * 4);
+    const vp = mul(proj, lookAt(eye, at, [0, 1, 0]));
     this.vp = vp;
 
     // sky first (no depth), then the terrain fogs into the horizon haze
@@ -712,7 +753,7 @@ export class Renderer {
     gl.uniform1i(u.uGridH, this.grid.h);
     gl.uniform3fv(u.uEye, eye);
     gl.uniform3fv(u.uBg, bg);
-    gl.uniform1f(u.uFogDist, c.dist * 1.2);
+    gl.uniform1f(u.uFogDist, walk ? t.worldSize * 1.5 : c.dist * 1.2);
     gl.drawElements(gl.TRIANGLES, this.grid.count, gl.UNSIGNED_INT, 0);
 
     if (this.overlays.water) {

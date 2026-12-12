@@ -1,4 +1,4 @@
-Heightmap Painter 0.5.3
+Heightmap Painter 0.5.4
 
 ## Downloads
 - **Windows:** `HeightmapPainter-portable.exe` (just run it), or the `-setup.exe` / `.msi` installer. Uses the WebView2 runtime that ships with Windows 10/11.
@@ -7,6 +7,11 @@ Heightmap Painter 0.5.3
 - **Unreal Engine 5.2 plugin:** `HeightmapPainterLink-plugin.zip` (source; unzip into your project's `Plugins` folder, replacing the old one, see [unreal/README.md](https://github.com/monkzoren/HeightmapPainter/blob/main/unreal/README.md))
 
 Builds are not code-signed yet: on Windows choose **More info → Run anyway** at the SmartScreen prompt; on macOS right-click → Open.
+
+## New in 0.5.4
+- **True size:** a terrain orbited from far off has nothing in it to measure against, so it reads larger than it is, and then looks small in the game engine. The view now says how large things are. A **scale bar** and the size of the whole map are always shown, and in 3D a **height pole** stands where the view is centred, with something of that height next to it (a house, a 30-storey tower, the Eiffel Tower). **Eye level** (the eye button, or **E**) stands the camera on the ground 1.8 m up, where the view was centred: drag to look round, right-drag or wheel to walk. It is the terrain as a player will see it. The **New terrain** dialog says how wide and how high the chosen landform comes out on your terrain, how many metres a pixel is, and when the real thing is much larger: **Use real size** sets the world size and height range that hold it (a canyon country is about 16 km wide and 1.6 km deep, not 2 km and 300 m).
+- **Read colour and index layers from Unreal:** under **Unreal → Read from Unreal** a paint layer can now be read as **Colour: red**, **green** or **blue** (three layers that together hold a colour, as Final colour is sent: they become the colour of the surface in the app), or as an **Index map** (a layer holding slot ÷ 4: every slot is shown in its own colour, which you can change in the row).
+- **Send the index map as a paint layer:** under **Unreal → Send to Unreal**, a row can now send **Index map**: which colour layer is on top at each place, in one paint layer, as its number ÷ 4. Until now it could only go as a texture, or as five separate layers.
 
 ## New in 0.5.3
 - **Surface types:** how the terrain is coloured is no longer fixed in the app. A **surface type** is a node graph that turns the analysis (slope, water, wind, …) into colour, weights, masks and the index map, and the settings you see are read off that graph: its Slider nodes are your sliders, its Colour nodes your swatches. **Surface → Layer colours → Surface type** replaces the Colour model switch. **Desert** and **Sediment** are the two models as before, each one ready-made node, and look exactly as they did; **Alpine** is new and made of small nodes: rock, scree, grass, meadows, and snow above a line. The base and each surface over it has its own type, so one terrain can mix them. Exports and Send to Unreal work with every type and use its names for the weights and index slots.

@@ -41,6 +41,8 @@ The link starts with the editor on `127.0.0.1:30090`. You can change the port or
 6. Optional: under **Read from Unreal**, use paint layers you already have in Unreal to colour the surface in the app. For each layer choose what it colours as:
    - **Silt / Sand, Debris, Flow / Wadi (water), Rock:** the layer acts like surface paint of that kind, so the app colours it with its own model and it also shows up in the weights you send.
    - **Colour ramp:** the layer gets its own gradient over the albedo, from the first colour where the layer starts to the second where it is full.
+   - **Colour: red / green / blue:** a colour kept in three paint layers, as **Final colour** is sent. Read the three together and they become the colour of the surface in the app. The values are taken as linear.
+   - **Index map:** a paint layer that holds which colour slot each place is, as slot ÷ 4 (0, 25 %, 50 %, 75 %, 100 % for slots 0 to 4, as the index map is sent). Every slot is shown in its own colour; they start as the colours of the surface and can be changed in the row.
    - **Curve from … to …** sets which weights count as nothing and as full, for a harder or softer edge.
    - Layers are read when you choose a use, when you press **Read layers**, and with every pull. They are not saved in the project: they are read again from Unreal.
    - A layer cannot be both read and sent back.
@@ -48,6 +50,7 @@ The link starts with the editor on `127.0.0.1:30090`. You can change the port or
    - **Weights:** the three blended weights. They add up to 1.
    - **Masks:** single masks such as Flow (runoff channels), or dune sand and wadi floors in the desert model. They overlap the weights, so use them for layers without weight blending.
    - **Colour layers:** the five colour slots of the index map, each as a hard-edged mask. The five add up to 1.
+   - **Index map:** the same five in **one** paint layer, as slot ÷ 4 (0, 25 %, 50 %, 75 %, 100 %), the values the index texture holds. Send it to a layer **without weight blending**; in the landscape material `round(sample × 4)` is the layer. Unreal blends paint layers between vertices, so the value is only a whole slot at a vertex: round it in the material.
    - **Final colour** and **Lit colour:** the red, green and blue of the Albedo view, or of the Satellite view with sun and shadows. Send the three to three paint layers **without weight blending** and combine them in the landscape material (three Landscape Layer Sample nodes into an Append) to get the colour back. Values are linear.
    - Tick **Set the other paint layers to 0** so all layers add up to 1.
    - Tick the textures you want. They are written to `/Game/HeightmapPainter/`: **Weights RGB**, **Index map** (the topmost colour layer per texel as index / 4, uncompressed and unfiltered; in a material `round(sample × 4)` is the layer), **Albedo** and **Satellite**.

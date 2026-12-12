@@ -1,6 +1,6 @@
 [package]
 name = "heightmap-painter"
-version = "0.5.3"
+version = "0.5.4"
 description = "Heightmap Painter - sculpt, erode and texture terrain"
 edition = "2021"
 rust-version = "1.80"

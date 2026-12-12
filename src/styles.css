@@ -968,3 +968,20 @@ details summary .muted { font-weight: 500; overflow: hidden; text-overflow: elli
 .seg.wrap { flex-wrap: wrap; }
 .seg.wrap button { flex: 1 1 22%; }
 #shape-menu .menu-item small { white-space: normal; max-width: 300px; display: block; }
+
+/* true size: scale bar, map size and a height pole in 3D */
+.scale { position: absolute; inset: 0; pointer-events: none; }
+.scale[hidden] { display: none; }
+.scale svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.scale svg line { stroke: #fff; stroke-width: 2; stroke-linecap: round; filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, .9)); }
+.scale svg text { fill: #fff; font-size: 11.5px; font-weight: 600; paint-order: stroke; stroke: rgba(0, 0, 0, .65); stroke-width: 3px; }
+.scale-bar { position: absolute; left: 14px; bottom: 58px; display: flex; flex-direction: column; gap: 2px; color: var(--text); font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.scale-bar[hidden] { display: none; }
+.scale-bar i { display: block; height: 6px; border: 2px solid var(--text); border-top: 0; box-shadow: 0 1px 0 color-mix(in srgb, var(--panel) 70%, transparent); }
+#scale-map { position: absolute; left: 12px; bottom: 34px; color: var(--text-2); font-size: 11.5px; font-variant-numeric: tabular-nums; background: color-mix(in srgb, var(--panel) 80%, transparent); border-radius: 6px; padding: 2px 8px; }
+.is-empty .scale { display: none; }
+.viewbar #btn-eye.on { background: var(--accent); color: #fff; }
+.gen-size { margin: 2px 0 6px; font-size: 11.5px; color: var(--text-2); line-height: 1.45; }
+.gen-size b { color: var(--text); font-weight: 600; }
+.gen-size.warn { color: var(--warn, #b45309); }
+.gen-size button { margin-left: 6px; }

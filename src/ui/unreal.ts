@@ -6,10 +6,10 @@ import { modal } from './dialogs';
 import { icon } from './icons';
 import { esc } from './dom';
 import { TEXTURES, type TextureKind, type TileRow } from '../link/unreal';
-import { APP_EDIT_LAYER, gridRectFor, mapOverlaps, readUses, sources, type ReadUse } from '../link/protocol';
+import { APP_EDIT_LAYER, INDEX_SLOTS, gridRectFor, mapOverlaps, readUses, sources, type ReadUse } from '../link/protocol';
 
 /** Shown before a source's name, so "Weight · Debris" and "Colour layer · Debris" read apart when the list is closed. */
-const KIND = { Weights: 'Weight', Masks: 'Mask', 'Colour layers': 'Colour layer', Biomes: 'Biome', 'Final colour': 'Final colour', 'Lit colour': 'Lit colour' } as const;
+const KIND = { Weights: 'Weight', Masks: 'Mask', 'Colour layers': 'Colour layer', 'Index map': 'One layer', Biomes: 'Biome', 'Final colour': 'Final colour', 'Lit colour': 'Lit colour' } as const;
 
 type Tab = 'land' | 'read' | 'send';
 // kept while the app runs, so the dialog reopens where it was
@@ -107,7 +107,10 @@ export function openUnreal(app: App) {
       const r = L.rule(name), n = esc(name);
       return `<span class="ue-name" title="${n}">${n}</span><span class="muted">→</span>
         <select data-read="${n}" title="How this layer colours the surface"><option value="">Don't read</option>${uses.map(u => `<option value="${u.id}" title="${esc(u.tip)}" ${u.id === r.use ? 'selected' : ''}>${esc(u.label)}</option>`).join('')}</select>
-        ${r.use ? `<div class="ue-curve">
+        ${r.use === 'index' ? `<div class="ue-curve">
+          ${(r.slots ?? INDEX_SLOTS).map((c, i) => `<label title="Colour of slot ${i}${app.surfType.slots[i] ? `: ${esc(app.surfType.slots[i])}` : ''} (the layer holds ${i} ÷ 4 there)">${i} <input type="color" data-rk="slot${i}" data-layer="${n}" value="${esc(c)}"></label>`).join('')}
+          <label title="How much of the albedo the index colours cover">Opacity <input type="number" min="0" max="100" data-rk="opacity" data-layer="${n}" value="${pct(r.opacity)}">%</label>
+        </div>` : r.use ? `<div class="ue-curve">
           <label title="Weights at or below this count as nothing">Curve from <input type="number" min="0" max="99" data-rk="lo" data-layer="${n}" value="${pct(r.lo)}">%</label>
           <label title="Weights at or above this count as full">to <input type="number" min="1" max="100" data-rk="hi" data-layer="${n}" value="${pct(r.hi)}">%</label>
           ${r.use === 'ramp' ? `<label title="Colour where the layer starts"><input type="color" data-rk="from" data-layer="${n}" value="${esc(r.from)}"></label>
@@ -281,14 +284,17 @@ export function openUnreal(app: App) {
     else if (el.name === 'ue-ls') { L.cfg.landscape = el.value; void L.connect(); }
     else if (el.dataset.tile !== undefined) tick(el.dataset.tile, el.checked);
     else if (el.dataset.read !== undefined) {
-      L.setRule(el.dataset.read, { use: el.value as ReadUse });
+      const use = el.value as ReadUse, look = app.look.colors;
+      // an index layer starts in the colours the surface has for its slots
+      L.setRule(el.dataset.read, use === 'index' && !L.rule(el.dataset.read).slots ? { use, slots: look?.length === 5 ? look.slice() : INDEX_SLOTS.slice() } : { use });
       // read the newly chosen layer if we can; otherwise just show what there is
       if (L.status && L.status.protocol >= 2 && L.canRead) void L.readPaintLayers(false);
       else L.applyRead();
       return;
     } else if (el.dataset.rk) {
-      const name = el.dataset.layer!, k = el.dataset.rk as 'lo' | 'hi' | 'opacity' | 'from' | 'to', r = L.rule(name);
-      if (k === 'from' || k === 'to') L.setRule(name, { [k]: el.value });
+      const name = el.dataset.layer!, k = el.dataset.rk as string, r = L.rule(name);
+      if (k.startsWith('slot')) { const sl = (r.slots ?? INDEX_SLOTS).slice(); sl[Number(k.slice(4))] = el.value; L.setRule(name, { slots: sl }); }
+      else if (k === 'from' || k === 'to') L.setRule(name, { [k]: el.value });
       else {
         const v = Math.min(1, Math.max(0, Number(el.value) / 100));
         if (k === 'lo') L.setRule(name, { lo: Math.min(v, 0.99), hi: Math.max(r.hi, Math.min(v, 0.99) + 0.01) });

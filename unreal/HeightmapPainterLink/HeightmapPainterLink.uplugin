@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 7,
-	"VersionName": "0.5.3",
+	"Version": 8,
+	"VersionName": "0.5.4",
 	"FriendlyName": "Heightmap Painter Link",
 	"Description": "Live link with the Heightmap Painter desktop app: it reads landscape heights, also across World Composition tiles, and writes heights, paint-layer weights and textures back.",
 	"Category": "Editor",
